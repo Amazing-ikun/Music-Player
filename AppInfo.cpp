@@ -7,6 +7,12 @@ const wchar_t* APP_VERSION = APP_VERSION_STRING_W;
 
 // Changelog — shown in the About dialog
 const wchar_t* CHANGELOG =
+    L"v2.2.0\r\n"
+    L"  - 新增: 播放控制栏「从头开始」按钮, 当前歌曲无论进度都回到 00:00 并继续播放\r\n"
+    L"  - 修复: 自定义快捷键使用 F1~F12 等名称表之外的键时, 重启后绑定丢失; 解析未知键名时不再崩溃\r\n"
+    L"  - 修复: 部分 FLAC 因元数据区过大/畸形被 Media Foundation 拒绝而无法播放; 现优先使用 bassflac 解码并在失败时重试\r\n"
+    L"  - 重构: 播放编排抽成 PlaybackController, 状态文件读写抽成 StateStore; Logger/PathUtil/AppInfo 独立; 新增单元测试目标\r\n"
+    L"\r\n"
     L"v2.1.0\r\n"
     L"  - 调整: 状态文件不再散落成程序目录下的 .txt, 统一收进 Data\\ 子目录并改用 .mpdf 后缀, 系统因此不再把它们关联到文本编辑器, 避免用户随手双击改坏; 首次启动自动把旧的 .txt 原名搬进 Data\\(已存在新文件则不覆盖), .error.log 仍留在程序目录便于排查\r\n"
     L"  - 修复: 随机播放时「上一首」不是刚才那首 (根因: 上一首只做下标 -1、沿歌单顺序走, 完全没走随机序列, 而下一首与自动续播都走随机序列)。现改为记录播放历史, 上一首 = 真正刚播放过的那首; 回退后再点下一首则沿同一段历史返回, 即浏览器式前进/后退\r\n"

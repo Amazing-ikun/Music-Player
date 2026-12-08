@@ -89,6 +89,7 @@ set(SOURCES
     DialogHost.h
     DialogHost.cpp
     SpeedDialog.cpp
+    LyricsSettingsDialog.cpp
     app.rc
 )
 

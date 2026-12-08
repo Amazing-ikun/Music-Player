@@ -18,6 +18,29 @@
 
 // ---- 统计窗口 + 导出 ----
 
+namespace {
+
+constexpr int IDC_STATS_RADIO_7       = 300;
+constexpr int IDC_STATS_RADIO_30      = 301;
+constexpr int IDC_STATS_RADIO_CUSTOM  = 302;
+constexpr int IDC_STATS_RADIO_ALL     = 303;
+constexpr int IDC_STATS_REFRESH       = 304;
+constexpr int IDC_STATS_EXPORT        = 305;
+constexpr int IDC_STATS_DATE_START    = 310;
+constexpr int IDC_STATS_DATE_END      = 311;
+constexpr int IDC_STATS_LABEL_START   = 312;
+constexpr int IDC_STATS_LABEL_END     = 313;
+constexpr int IDC_STATS_TOTAL         = 400;
+
+constexpr int IDC_EXPORT_CSV          = 600;
+constexpr int IDC_EXPORT_JSON         = 601;
+constexpr int IDC_EXPORT_DAILY        = 602;
+constexpr int IDC_EXPORT_WEEKLY       = 603;
+constexpr int IDC_EXPORT_TOP          = 604;
+constexpr int IDC_EXPORT_TOTAL        = 605;
+
+}  // namespace
+
 struct StatsDlgCtx {
     StatsData data;
     HINSTANCE hInst;
@@ -169,7 +192,7 @@ static void LayoutStatsControls(StatsDlgCtx* c, int clientW, int clientH) {
     SetWindowPos(c->hTotalText, NULL, margin, c->yTotal + extraH, listW, 22, SWP_NOZORDER | SWP_NOACTIVATE);
 
     int btnY = c->yButtons + extraH;
-    SetWindowPos(GetDlgItem(c->hDlg, 305), NULL, clientW / 2 - 120, btnY, 120, 28, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(GetDlgItem(c->hDlg, IDC_STATS_EXPORT), NULL, clientW / 2 - 120, btnY, 120, 28, SWP_NOZORDER | SWP_NOACTIVATE);
     SetWindowPos(GetDlgItem(c->hDlg, IDCANCEL), NULL, clientW / 2 + 20, btnY, 90, 28, SWP_NOZORDER | SWP_NOACTIVATE);
 
     if (c->hDtpStart && c->hDtpEnd) {
@@ -183,10 +206,10 @@ static void LayoutStatsControls(StatsDlgCtx* c, int clientW, int clientH) {
         int dtpY = c->yDayList - 54;
         SetWindowPos(c->hDtpStart, NULL, dtpX, dtpY, dtpW, 26, SWP_NOZORDER | SWP_NOACTIVATE);
         SetWindowPos(c->hDtpEnd, NULL, dtp2X, dtpY, dtpW, 26, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(GetDlgItem(c->hDlg, 312), NULL, 15, dtpY + 3, 35, 20, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(GetDlgItem(c->hDlg, 313), NULL, dtp2X - 35, dtpY + 3, 35, 20, SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(GetDlgItem(c->hDlg, IDC_STATS_LABEL_START), NULL, 15, dtpY + 3, 35, 20, SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(GetDlgItem(c->hDlg, IDC_STATS_LABEL_END), NULL, dtp2X - 35, dtpY + 3, 35, 20, SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    SetWindowPos(GetDlgItem(c->hDlg, 304), NULL, clientW - 100, c->yDayList - 56, 80, 28, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(GetDlgItem(c->hDlg, IDC_STATS_REFRESH), NULL, clientW - 100, c->yDayList - 56, 80, 28, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 static void RefreshStatsDisplay(StatsDlgCtx* ctx) {
@@ -336,40 +359,36 @@ static LRESULT CALLBACK ExportStatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARA
 
 static void ShowExportStatsDialog(HINSTANCE hInst, StatsDlgCtx* statsCtx) {
     const wchar_t DLG_CLASS[] = L"ExportStatsDlg";
-    WNDCLASSEXW wc = {};
-    wc.cbSize        = sizeof(wc);
-    wc.style         = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc   = ExportStatsDlgProc;
-    wc.hInstance     = hInst;
-    wc.hIcon         = LoadIcon(NULL, IDI_APPLICATION);
-    wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    wc.lpszClassName = DLG_CLASS;
-    if (!RegisterClassExW(&wc)) return;
-
-    int dlgW = 380, dlgH = 300;
-    int sw = GetSystemMetrics(SM_CXSCREEN);
-    int sh = GetSystemMetrics(SM_CYSCREEN);
-    int x = (sw - dlgW) / 2, y = (sh - dlgH) / 2;
-
-    HWND hDlg = CreateWindowExW(0, DLG_CLASS, L"导出统计数据",
-        WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        x, y, dlgW, dlgH, statsCtx->hDlg, NULL, hInst, NULL);
-    if (!hDlg) { UnregisterClassW(DLG_CLASS, hInst); return; }
+    constexpr int dlgW = 380, dlgH = 300;
 
     ExportCtx* ctx = new ExportCtx();
+    DialogWindowSpec spec;
+    spec.hInst = hInst;
+    spec.owner = statsCtx->hDlg;
+    spec.className = DLG_CLASS;
+    spec.title = L"导出统计数据";
+    spec.proc = ExportStatsDlgProc;
+    spec.width = dlgW;
+    spec.height = dlgH;
+    spec.context = ctx;
+
+    HWND hDlg = CreateDialogWindow(spec);
+    if (!hDlg) {
+        delete ctx;
+        UnregisterDialogClass(hInst, DLG_CLASS);
+        return;
+    }
     ctx->hDlg = hDlg;
-    SetWindowLongPtrW(hDlg, GWLP_USERDATA, (LONG_PTR)ctx);
 
     CreateWindowExW(0, L"BUTTON", L"导出格式",
         WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
         15, 12, dlgW - 30, 52, hDlg, NULL, hInst, NULL);
     ctx->hRadioCsv = CreateWindowExW(0, L"BUTTON", L"CSV (Excel)",
         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
-        30, 32, 130, 22, hDlg, (HMENU)600, hInst, NULL);
+        30, 32, 130, 22, hDlg, (HMENU)IDC_EXPORT_CSV, hInst, NULL);
     ctx->hRadioJson = CreateWindowExW(0, L"BUTTON", L"JSON",
         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_TABSTOP,
-        170, 32, 100, 22, hDlg, (HMENU)601, hInst, NULL);
+        170, 32, 100, 22, hDlg, (HMENU)IDC_EXPORT_JSON, hInst, NULL);
     SendMessageW(ctx->hRadioCsv, BM_SETCHECK, BST_CHECKED, 0);
 
     CreateWindowExW(0, L"BUTTON", L"导出内容",
@@ -377,16 +396,16 @@ static void ShowExportStatsDialog(HINSTANCE hInst, StatsDlgCtx* statsCtx) {
         15, 72, dlgW - 30, 140, hDlg, NULL, hInst, NULL);
     ctx->hChkDaily = CreateWindowExW(0, L"BUTTON", L"每日听歌记录 (日期/星期/时长)",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-        30, 92, dlgW - 60, 22, hDlg, (HMENU)602, hInst, NULL);
+        30, 92, dlgW - 60, 22, hDlg, (HMENU)IDC_EXPORT_DAILY, hInst, NULL);
     ctx->hChkWeekly = CreateWindowExW(0, L"BUTTON", L"每周统计 (周次/日期范围/时长)",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-        30, 118, dlgW - 60, 22, hDlg, (HMENU)603, hInst, NULL);
+        30, 118, dlgW - 60, 22, hDlg, (HMENU)IDC_EXPORT_WEEKLY, hInst, NULL);
     ctx->hChkTop = CreateWindowExW(0, L"BUTTON", L"常听歌曲排行 (前 20)",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-        30, 144, dlgW - 60, 22, hDlg, (HMENU)604, hInst, NULL);
+        30, 144, dlgW - 60, 22, hDlg, (HMENU)IDC_EXPORT_TOP, hInst, NULL);
     ctx->hChkTotal = CreateWindowExW(0, L"BUTTON", L"总计",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-        30, 170, dlgW - 60, 22, hDlg, (HMENU)605, hInst, NULL);
+        30, 170, dlgW - 60, 22, hDlg, (HMENU)IDC_EXPORT_TOTAL, hInst, NULL);
     SendMessageW(ctx->hChkDaily, BM_SETCHECK, BST_CHECKED, 0);
     SendMessageW(ctx->hChkWeekly, BM_SETCHECK, BST_CHECKED, 0);
     SendMessageW(ctx->hChkTop, BM_SETCHECK, BST_CHECKED, 0);
@@ -400,23 +419,14 @@ static void ShowExportStatsDialog(HINSTANCE hInst, StatsDlgCtx* statsCtx) {
         dlgW / 2 + 25, 224, 90, 30, hDlg, (HMENU)IDCANCEL, hInst, NULL);
 
     HWND hOwner = GetWindow(statsCtx->hDlg, GW_OWNER);
-    EnableWindow(hOwner, FALSE);
-    EnableWindow(statsCtx->hDlg, FALSE);
-    MSG msg;
-    while (IsWindow(hDlg) && GetMessageW(&msg, NULL, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    EnableWindow(statsCtx->hDlg, TRUE);
-    EnableWindow(hOwner, TRUE);
-    SetForegroundWindow(statsCtx->hDlg);
+    RunModalDialog(hDlg, statsCtx->hDlg, hOwner);
 
     if (ctx->result == 1) {
         DoExportStats(statsCtx, ctx->asCsv,
             ctx->includeDaily, ctx->includeWeekly, ctx->includeTopSongs, ctx->includeTotal);
     }
     delete ctx;
-    UnregisterClassW(DLG_CLASS, hInst);
+    UnregisterDialogClass(hInst, DLG_CLASS);
 }
 
 static LRESULT CALLBACK StatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
@@ -448,12 +458,12 @@ static LRESULT CALLBACK StatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) 
     }
     if (msg == WM_NOTIFY) {
         LPNMHDR nm = (LPNMHDR)lp;
-        if (nm->code == DTN_DATETIMECHANGE && (nm->idFrom == 310 || nm->idFrom == 311)) {
+        if (nm->code == DTN_DATETIMECHANGE && (nm->idFrom == IDC_STATS_DATE_START || nm->idFrom == IDC_STATS_DATE_END)) {
             StatsDlgCtx* c = (StatsDlgCtx*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
             if (!c || c->dtpGuard) return 0;
             SYSTEMTIME st;
             if (SendMessageW(nm->hwndFrom, DTM_GETSYSTEMTIME, 0, (LPARAM)&st) != GDT_VALID) return 0;
-            if (nm->idFrom == 310) c->calStart = st;
+            if (nm->idFrom == IDC_STATS_DATE_START) c->calStart = st;
             else c->calEnd = st;
             c->useAllRange = false;
             c->useCalendarRange = true;
@@ -473,7 +483,7 @@ static LRESULT CALLBACK StatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) 
         int id = LOWORD(wp);
         if (id == IDCANCEL) { DestroyWindow(hDlg); return 0; }
 
-        if (id == 304) {
+        if (id == IDC_STATS_REFRESH) {
             if (SendMessageW(c->hRadioAll, BM_GETCHECK, 0, 0) == BST_CHECKED) {
                 c->useAllRange = true;
                 c->useCalendarRange = false;
@@ -498,11 +508,11 @@ static LRESULT CALLBACK StatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) 
             RefreshStatsDisplay(c);
             return 0;
         }
-        if (id == 300) { c->useAllRange = false; c->useCalendarRange = false; c->rangeDays = 7; SyncDtpToRange(c); RefreshStatsDisplay(c); return 0; }
-        if (id == 301) { c->useAllRange = false; c->useCalendarRange = false; c->rangeDays = 30; SyncDtpToRange(c); RefreshStatsDisplay(c); return 0; }
-        if (id == 302) { c->useAllRange = false; c->useCalendarRange = true; RefreshStatsDisplay(c); return 0; }
-        if (id == 303) { c->useAllRange = true; c->useCalendarRange = false; RefreshStatsDisplay(c); return 0; }
-        if (id == 305) { ShowExportStatsDialog(c->hInst, c); return 0; }
+        if (id == IDC_STATS_RADIO_7) { c->useAllRange = false; c->useCalendarRange = false; c->rangeDays = 7; SyncDtpToRange(c); RefreshStatsDisplay(c); return 0; }
+        if (id == IDC_STATS_RADIO_30) { c->useAllRange = false; c->useCalendarRange = false; c->rangeDays = 30; SyncDtpToRange(c); RefreshStatsDisplay(c); return 0; }
+        if (id == IDC_STATS_RADIO_CUSTOM) { c->useAllRange = false; c->useCalendarRange = true; RefreshStatsDisplay(c); return 0; }
+        if (id == IDC_STATS_RADIO_ALL) { c->useAllRange = true; c->useCalendarRange = false; RefreshStatsDisplay(c); return 0; }
+        if (id == IDC_STATS_EXPORT) { ShowExportStatsDialog(c->hInst, c); return 0; }
         return 0;
     }
     return DefWindowProcW(hDlg, msg, wp, lp);
@@ -510,26 +520,7 @@ static LRESULT CALLBACK StatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) 
 
 void ShowStatsWindow(HINSTANCE hInst, HWND owner, const StatsData& data) {
     const wchar_t STATS_CLASS[] = L"StatsWindow";
-    WNDCLASSEXW wc = {};
-    wc.cbSize        = sizeof(wc);
-    wc.style         = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc   = StatsDlgProc;
-    wc.hInstance     = hInst;
-    wc.hIcon         = LoadIcon(NULL, IDI_APPLICATION);
-    wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    wc.lpszClassName = STATS_CLASS;
-    RegisterClassExW(&wc);
-
-    int dlgW = 660, dlgH = 620;
-    int sw = GetSystemMetrics(SM_CXSCREEN);
-    int sh = GetSystemMetrics(SM_CYSCREEN);
-    int x = (sw - dlgW) / 2, y = (sh - dlgH) / 2;
-
-    HWND hDlg = CreateWindowExW(0, STATS_CLASS, L"听歌时长统计",
-        WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_VISIBLE,
-        x, y, dlgW, dlgH, owner, NULL, hInst, NULL);
-    if (!hDlg) return;
+    constexpr int dlgW = 660, dlgH = 620;
 
     StatsDlgCtx* ctx = new StatsDlgCtx();
     ctx->data = data;
@@ -540,17 +531,21 @@ void ShowStatsWindow(HINSTANCE hInst, HWND owner, const StatsData& data) {
     ctx->dtpGuard = false;
     memset(&ctx->calStart, 0, sizeof(SYSTEMTIME));
     memset(&ctx->calEnd, 0, sizeof(SYSTEMTIME));
-    ctx->hRadio7 = NULL;
-    ctx->hRadio30 = NULL;
-    ctx->hRadioAll = NULL;
-    ctx->hRadioCustom = NULL;
-    ctx->hDtpStart = NULL;
-    ctx->hDtpEnd = NULL;
-    ctx->hDayList = NULL;
-    ctx->hWeekList = NULL;
-    ctx->hTotalText = NULL;
+
+    DialogWindowSpec spec;
+    spec.hInst = hInst;
+    spec.owner = owner;
+    spec.className = STATS_CLASS;
+    spec.title = L"听歌时长统计";
+    spec.proc = StatsDlgProc;
+    spec.width = dlgW;
+    spec.height = dlgH;
+    spec.style = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_VISIBLE;
+    spec.context = ctx;
+
+    HWND hDlg = CreateDialogWindow(spec);
+    if (!hDlg) { delete ctx; return; }
     ctx->hDlg = hDlg;
-    SetWindowLongPtrW(hDlg, GWLP_USERDATA, (LONG_PTR)ctx);
 
     HFONT hGuiFont = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -568,46 +563,46 @@ void ShowStatsWindow(HINSTANCE hInst, HWND owner, const StatsData& data) {
 
     ctx->hRadioAll = CreateWindowExW(0, L"BUTTON", L"所有",
         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP,
-        25, rY, 55, 22, hDlg, (HMENU)303, hInst, NULL);
+        25, rY, 55, 22, hDlg, (HMENU)IDC_STATS_RADIO_ALL, hInst, NULL);
     SendMessageW(ctx->hRadioAll, WM_SETFONT, (WPARAM)hGuiFont, TRUE);
 
     ctx->hRadio7 = CreateWindowExW(0, L"BUTTON", L"7天",
         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        85, rY, 55, 22, hDlg, (HMENU)300, hInst, NULL);
+        85, rY, 55, 22, hDlg, (HMENU)IDC_STATS_RADIO_7, hInst, NULL);
     SendMessageW(ctx->hRadio7, WM_SETFONT, (WPARAM)hGuiFont, TRUE);
 
     ctx->hRadio30 = CreateWindowExW(0, L"BUTTON", L"30天",
         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        145, rY, 60, 22, hDlg, (HMENU)301, hInst, NULL);
+        145, rY, 60, 22, hDlg, (HMENU)IDC_STATS_RADIO_30, hInst, NULL);
     SendMessageW(ctx->hRadio30, WM_SETFONT, (WPARAM)hGuiFont, TRUE);
     SendMessageW(ctx->hRadio30, BM_SETCHECK, BST_CHECKED, 0);
 
     ctx->hRadioCustom = CreateWindowExW(0, L"BUTTON", L"自定义",
         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        210, rY, 65, 22, hDlg, (HMENU)302, hInst, NULL);
+        210, rY, 65, 22, hDlg, (HMENU)IDC_STATS_RADIO_CUSTOM, hInst, NULL);
     SendMessageW(ctx->hRadioCustom, WM_SETFONT, (WPARAM)hGuiFont, TRUE);
 
     yPos += 62;
     int dtpY = yPos;
 
     CreateWindowExW(0, L"STATIC", L"起始:",
-        WS_CHILD | WS_VISIBLE, 15, dtpY + 3, 35, 20, hDlg, (HMENU)312, hInst, NULL);
+        WS_CHILD | WS_VISIBLE, 15, dtpY + 3, 35, 20, hDlg, (HMENU)IDC_STATS_LABEL_START, hInst, NULL);
     ctx->hDtpStart = CreateWindowExW(0, DATETIMEPICK_CLASSW, NULL,
         WS_CHILD | WS_VISIBLE | DTS_SHORTDATEFORMAT,
-        50, dtpY, 130, 26, hDlg, (HMENU)310, hInst, NULL);
+        50, dtpY, 130, 26, hDlg, (HMENU)IDC_STATS_DATE_START, hInst, NULL);
     SendMessageW(ctx->hDtpStart, WM_SETFONT, (WPARAM)hGuiFont, TRUE);
 
     CreateWindowExW(0, L"STATIC", L"终止:",
-        WS_CHILD | WS_VISIBLE, 200, dtpY + 3, 35, 20, hDlg, (HMENU)313, hInst, NULL);
+        WS_CHILD | WS_VISIBLE, 200, dtpY + 3, 35, 20, hDlg, (HMENU)IDC_STATS_LABEL_END, hInst, NULL);
     ctx->hDtpEnd = CreateWindowExW(0, DATETIMEPICK_CLASSW, NULL,
         WS_CHILD | WS_VISIBLE | DTS_SHORTDATEFORMAT,
-        235, dtpY, 130, 26, hDlg, (HMENU)311, hInst, NULL);
+        235, dtpY, 130, 26, hDlg, (HMENU)IDC_STATS_DATE_END, hInst, NULL);
     SendMessageW(ctx->hDtpEnd, WM_SETFONT, (WPARAM)hGuiFont, TRUE);
 
     CreateWindowExW(0, L"BUTTON", L"刷新",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        dlgW - 100, dtpY - 2, 80, 28, hDlg, (HMENU)304, hInst, NULL);
-    SendMessageW(GetDlgItem(hDlg, 304), WM_SETFONT, (WPARAM)hGuiFont, TRUE);
+        dlgW - 100, dtpY - 2, 80, 28, hDlg, (HMENU)IDC_STATS_REFRESH, hInst, NULL);
+    SendMessageW(GetDlgItem(hDlg, IDC_STATS_REFRESH), WM_SETFONT, (WPARAM)hGuiFont, TRUE);
 
     SYSTEMTIME todayDtp;
     GetLocalTime(&todayDtp);
@@ -668,13 +663,13 @@ void ShowStatsWindow(HINSTANCE hInst, HWND owner, const StatsData& data) {
 
     ctx->hTotalText = CreateWindowExW(0, L"STATIC", L"",
         WS_CHILD | WS_VISIBLE | SS_CENTER,
-        15, yPos, dlgW - 30, 22, hDlg, (HMENU)400, hInst, NULL);
+        15, yPos, dlgW - 30, 22, hDlg, (HMENU)IDC_STATS_TOTAL, hInst, NULL);
     SendMessageW(ctx->hTotalText, WM_SETFONT, (WPARAM)hBoldFont, TRUE);
 
     yPos += 28;
     CreateWindowExW(0, L"BUTTON", L"导出数据...",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        dlgW / 2 - 120, yPos, 120, 28, hDlg, (HMENU)305, hInst, NULL);
+        dlgW / 2 - 120, yPos, 120, 28, hDlg, (HMENU)IDC_STATS_EXPORT, hInst, NULL);
     CreateWindowExW(0, L"BUTTON", L"关闭",
         WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
         dlgW / 2 + 20, yPos, 90, 28, hDlg, (HMENU)IDCANCEL, hInst, NULL);

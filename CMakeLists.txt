@@ -86,6 +86,9 @@ set(SOURCES
     LoudnessCache.cpp
     LoudnessAnalyzer.h
     LoudnessAnalyzer.cpp
+    DialogHost.h
+    DialogHost.cpp
+    SpeedDialog.cpp
     app.rc
 )
 

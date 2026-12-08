@@ -8,90 +8,12 @@
 #include "PlaylistManager.h"
 #include "Hotkey.h"
 #include "PathUtil.h"
+#include "DialogHost.h"
 #include <commctrl.h>
 #include <cstdlib>
 #include <algorithm>
 #include <ctime>
 #include <cwctype>
-
-// ---- 倍速输入对话框 ----
-
-static LRESULT CALLBACK SpeedInputDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_CLOSE) { DestroyWindow(hDlg); return 0; }
-    if (msg == WM_COMMAND) {
-        int id = LOWORD(wp);
-        if (id == IDOK) {
-            wchar_t buf[16];
-            GetWindowTextW(GetDlgItem(hDlg, 500), buf, 16);
-            double val = _wtof(buf);
-            if (val < 0.1 || val > 10.0) {
-                MessageBoxW(hDlg, L"请输入 0.1 ~ 10.0 之间的数值", L"无效输入", MB_OK | MB_ICONWARNING);
-                return 0;
-            }
-            double* result = (double*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
-            if (result) *result = val;
-            DestroyWindow(hDlg);
-            return 0;
-        }
-        if (id == IDCANCEL) { DestroyWindow(hDlg); return 0; }
-    }
-    return DefWindowProcW(hDlg, msg, wp, lp);
-}
-
-double ShowSpeedInputDialog(HINSTANCE hInst, HWND owner, double current) {
-    const wchar_t DLG_CLASS[] = L"SpeedInputDlg";
-    WNDCLASSEXW wc = {};
-    wc.cbSize        = sizeof(wc);
-    wc.style         = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc   = SpeedInputDlgProc;
-    wc.hInstance     = hInst;
-    wc.hIcon         = LoadIcon(NULL, IDI_APPLICATION);
-    wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    wc.lpszClassName = DLG_CLASS;
-    if (!RegisterClassExW(&wc)) return -1.0;
-
-    int dlgW = 280, dlgH = 140;
-    int sw = GetSystemMetrics(SM_CXSCREEN);
-    int sh = GetSystemMetrics(SM_CYSCREEN);
-    int x = (sw - dlgW) / 2, y = (sh - dlgH) / 2;
-
-    HWND hDlg = CreateWindowExW(0, DLG_CLASS, L"自定义倍速",
-        WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        x, y, dlgW, dlgH, owner, NULL, hInst, NULL);
-    if (!hDlg) return -1.0;
-
-    double result = -1.0;
-    SetWindowLongPtrW(hDlg, GWLP_USERDATA, (LONG_PTR)&result);
-
-    CreateWindowExW(0, L"STATIC", L"输入倍速 (0.1 ~ 10.0):",
-        WS_CHILD | WS_VISIBLE, 15, 15, 250, 20, hDlg, NULL, hInst, NULL);
-    wchar_t cur[16];
-    swprintf(cur, 16, L"%.2g", current);
-    CreateWindowExW(0, L"EDIT", cur,
-        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_CENTER,
-        15, 40, 250, 26, hDlg, (HMENU)500, hInst, NULL);
-    SendMessageW(GetDlgItem(hDlg, 500), EM_SETLIMITTEXT, 6, 0);
-
-    CreateWindowExW(0, L"BUTTON", L"确定",
-        WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-        dlgW / 2 - 95, 80, 80, 28, hDlg, (HMENU)IDOK, hInst, NULL);
-    CreateWindowExW(0, L"BUTTON", L"取消",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        dlgW / 2 + 15, 80, 80, 28, hDlg, (HMENU)IDCANCEL, hInst, NULL);
-
-    EnableWindow(owner, FALSE);
-    MSG msg;
-    while (IsWindow(hDlg) && GetMessageW(&msg, NULL, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    EnableWindow(owner, TRUE);
-    SetForegroundWindow(owner);
-
-    UnregisterClassW(DLG_CLASS, hInst);
-    return result;
-}
 
 // ---- 歌词设置对话框 ----
 

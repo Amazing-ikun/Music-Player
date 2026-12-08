@@ -63,6 +63,8 @@ set(SOURCES
     Settings.cpp
     TrayIcon.h
     TrayIcon.cpp
+    TrayController.h
+    TrayController.cpp
     Dialogs.h
     StatsDialog.cpp
     Hotkey.h
@@ -198,6 +200,8 @@ if (MUSICPLAYER_BUILD_TESTS)
         LoudnessAnalyzer.cpp
         Logger.cpp
         TimeFormat.cpp
+        TrayIcon.cpp
+        TrayController.cpp
     )
     target_include_directories(MusicPlayerTests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}

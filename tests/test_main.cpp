@@ -16,6 +16,7 @@
 #include "LoudnessCache.h"
 #include "TimeFormat.h"
 #include "LoudnessAnalyzer.h"
+#include "TrayController.h"
 
 #include <algorithm>
 #include <cmath>
@@ -358,6 +359,26 @@ void TestMetadataParser() {
     CHECK(!MetadataParser::ParseId3v1(notTag, t5));
 }
 
+void TestTrayTip() {
+    CHECK_W_EQ(BuildTrayTip(TrayNowPlaying{}), L"本地音乐播放器");
+
+    TrayNowPlaying info;
+    info.loaded = true;
+    info.playing = true;
+    info.name = L"Artist - Song";
+    CHECK_W_EQ(BuildTrayTip(info), L"正在播放: Artist - Song");
+
+    info.playing = false;
+    CHECK_W_EQ(BuildTrayTip(info), L"已暂停: Artist - Song");
+
+    info.name.clear();
+    CHECK_W_EQ(BuildTrayTip(info), L"本地音乐播放器");
+
+    TrayNowPlaying notLoaded;
+    notLoaded.name = L"Song";
+    CHECK_W_EQ(BuildTrayTip(notLoaded), L"本地音乐播放器");
+}
+
 void TestTimeFormat() {
     CHECK_W_EQ(FormatTime(0.0), L"00:00");
     CHECK_W_EQ(FormatTime(65.9), L"01:05");
@@ -558,6 +579,7 @@ int main() {
     TestAudioExtension();
     TestStateStore();
     TestMetadataParser();
+    TestTrayTip();
     TestTimeFormat();
     TestLoudnessCache();
     TestLoudnessAnalyzer();

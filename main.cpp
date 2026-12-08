@@ -36,6 +36,7 @@
 #include "PathUtil.h"
 #include "StateStore.h"
 #include "PlaybackController.h"
+#include "TrayController.h"
 #include "PlaylistView.h"
 #include "TimeFormat.h"
 #include <chrono>
@@ -64,15 +65,12 @@ public:
         , m_playlistView(m_playlist)
         , m_lastVol(80)
         , m_userDraggingSeek(false)
-        , m_taskbarCreatedMsg(0)
-        , m_trayReaddAttempts(0), m_trayReaddActive(false)
         , m_ctrlPanel(NULL)
         , m_listening(false), m_listenStartWall(0), m_saveTick(0)
         , m_undoValid(false)
     {
         srand((unsigned)time(NULL));
         InitDefaultHotkeys();
-        m_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
     }
 
     bool Create(HINSTANCE hInst, int nCmdShow) {
@@ -139,10 +137,7 @@ private:
     // ---- Settings / Tray ----
     Settings m_settings;
     StateStore m_stateStore;
-    TrayIcon m_trayIcon;
-    UINT m_taskbarCreatedMsg; // "TaskbarCreated" 注册消息, 用于探测资源管理器重启
-    UINT m_trayReaddAttempts; // 资源管理器重启后延迟重加托盘图标的尝试次数
-    bool m_trayReaddActive;   // 重试定时器当前是否在运行
+    TrayController m_tray;
 
     // ---- Desktop lyrics ----
     LyricsController m_lyricsCtl;
@@ -262,8 +257,7 @@ private:
             case WM_TIMER:
                 if (wp == TIMER_ID_SEEK) OnTimer();
                 else if (wp == TIMER_ID_DURATION_SCAN) OnTimerDurationScan();
-                else if (wp == TIMER_ID_TRAY_READD) OnTrayReaddTimer();
-                else if (wp == TIMER_ID_TRAY_WATCHDOG) OnTrayWatchdog();
+                else m_tray.HandleTimer(wp);
                 return 0;
             case WM_HOTKEY:            OnGlobalHotkey((int)wp);     return 0;
             case WM_POWERBROADCAST:
@@ -310,25 +304,13 @@ private:
             }
             default:
                 if (msg == WM_USER_SONG_END) { m_playback.HandleSongEnded(); return 0; }
-                if (msg == WM_APP_TRAY) { HandleTrayMessage(wp, lp); return 0; }
+                if (msg == WM_APP_TRAY) { OnTrayMessage(lp); return 0; }
                 if (msg == WM_APP_FADE_DONE) { m_playback.HandleFadeComplete(); return 0; }
                 if (msg == WM_APP_BRING_TO_TOP) {
                     SetForegroundWindow(m_hwnd);
                     return 0;
                 }
-                if (msg == m_taskbarCreatedMsg && m_taskbarCreatedMsg != 0) {
-                    // 资源管理器重启后托盘图标被系统清除。此时通知区往往尚未就绪,
-                    // 立即 NIM_ADD 容易失败或图标随后被再次清除, 故改为延迟重试。
-                    // 同一时间点的多次 TaskbarCreated 广播只启动一次重试定时器,
-                    // 避免反复重置定时器导致重加被无限推迟。
-                    if (!m_trayReaddActive) {
-                        m_trayReaddActive = true;
-                        m_trayReaddAttempts = 0;
-                        WriteLog(L"TaskbarCreated 消息已收到, 开始延迟重加托盘图标");
-                        SetTimer(m_hwnd, TIMER_ID_TRAY_READD, 1500, NULL);
-                    }
-                    return 0;
-                }
+                if (m_tray.HandleWindowMessage(msg)) return 0;
                 return DefWindowProcW(m_hwnd, msg, wp, lp);
         }
     }
@@ -351,7 +333,7 @@ private:
         if (GetDataDirectory() == GetExeDirectory())
             Log(L"数据目录 Data\\ 不可写, 状态文件回退到程序目录");
 
-        m_trayIcon.SetTarget(m_hInst, m_hwnd);
+        m_tray.Init(m_hInst, m_hwnd);
         m_playback.SetListener(this);
         INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_WIN95_CLASSES | ICC_DATE_CLASSES };
         InitCommonControlsEx(&icc);
@@ -413,8 +395,7 @@ private:
         }
 
         RegisterHotKeys();
-        AddTrayIcon();
-        SetTimer(m_hwnd, TIMER_ID_TRAY_WATCHDOG, 5000, NULL);  // 周期性心跳, 兜底恢复托盘图标
+        m_tray.Add();
         // 桌面歌词: 同步按钮状态, 并按上次状态恢复显示
         UpdateLyricButton();
         if (m_settings.lyricsShow) {
@@ -425,7 +406,7 @@ private:
 
     void OnCloseRequest() {
         if (m_settings.trayMinimize) {
-            MinimizeToTray();
+            m_tray.Minimize();
         } else {
             OnRealClose();
         }
@@ -440,7 +421,7 @@ private:
         SaveVolume();
         SaveSettings();
         UnregisterHotKeys();
-        RemoveTrayIcon();
+        m_tray.Remove();
         m_lyricsCtl.Destroy();
         m_audio.Cleanup();
         DestroyWindow(m_hwnd);
@@ -767,7 +748,7 @@ private:
                     SetForegroundWindow(m_hwnd);
                     break;
                 case ID_TRAY_MINIMIZE:
-                    MinimizeToTray();
+                    m_tray.Minimize();
                     break;
                 case ID_TRAY_EXIT:
                     OnRealClose();
@@ -1424,7 +1405,7 @@ private:
             case HKID_VOLUP:     AdjustVolume(5);   break;
             case HKID_VOLDN:     AdjustVolume(-5);  break;
             case HKID_RESTORE:   ShowWindow(m_hwnd, SW_RESTORE); SetForegroundWindow(m_hwnd); break;
-            case HKID_MINIMIZE:  MinimizeToTray(); break;
+            case HKID_MINIMIZE:  m_tray.Minimize(); break;
         }
     }
 
@@ -1759,91 +1740,25 @@ private:
 
     // Tray icon
 
-    // 资源管理器重启后延迟重加托盘图标: 通知区重建需要时间, 立即 NIM_ADD
-    // 可能失败或图标被系统随后清除, 因此每隔 1.5 秒强制重加一次, 最多 12 次
-    // (约 18 秒, 覆盖资源管理器 3~5 秒的重建/复位窗口)。
-    void OnTrayReaddTimer() {
-        if (++m_trayReaddAttempts >= 12) {
-            KillTimer(m_hwnd, TIMER_ID_TRAY_READD);
-            m_trayReaddActive = false;
-        }
-        if (!m_trayIcon.ReAdd(BuildTrayTipText()))
-            Log(L"[托盘] 重启后重加图标失败 (尝试 %d, err=%lu)", m_trayReaddAttempts, m_trayIcon.LastError());
-    }
-
-    // 周期性心跳: 不依赖 TaskbarCreated (Win11 及第三方任务栏可能不广播该消息),
-    // 每 5 秒用 NIM_MODIFY 重新断言图标存在并保持可见; 若图标已被系统清除则 NIM_MODIFY
-    // 失败, 借此探测并重新 NIM_ADD。
-    void OnTrayWatchdog() {
-        if (!m_trayIcon.Reassert(BuildTrayTipText()))
-            Log(L"[托盘] 心跳重断言失败 (added=%d err=%lu)", (int)m_trayIcon.IsAdded(), m_trayIcon.LastError());
-    }
-
-    void AddTrayIcon() {
-        if (!m_trayIcon.ReAdd(BuildTrayTipText()))
-            Log(L"[托盘] 添加图标失败 (err=%lu)", m_trayIcon.LastError());
-    }
-
-    void RemoveTrayIcon() {
-        m_trayIcon.Remove();
-    }
-
-    std::wstring BuildTrayTipText() {
+    void UpdateTrayTip() {
+        TrayNowPlaying info;
         int current = m_playback.CurrentIndex();
         if (current >= 0 && current < m_playlist.GetCount()) {
-            std::wstring meta = m_audio.GetFormattedMetadata();
-            std::wstring name = meta.empty() ? PathUtil::DisplayName(m_playlist.GetFile(current)) : meta;
-            if (m_audio.IsLoaded() && m_audio.IsPlaying())
-                return L"正在播放: " + name;
-            if (m_audio.IsLoaded())
-                return L"已暂停: " + name;
+            info.loaded = m_audio.IsLoaded();
+            info.playing = m_audio.IsPlaying();
+            info.name = m_audio.GetFormattedMetadata();
+            if (info.name.empty())
+                info.name = PathUtil::DisplayName(m_playlist.GetFile(current));
         }
-        return WINDOW_TITLE;
+        m_tray.UpdateNowPlaying(info);
     }
 
-    void UpdateTrayTip() {
-        if (!m_trayIcon.UpdateTip(BuildTrayTipText()))
-            Log(L"[托盘] 更新提示失败 (added=%d err=%lu)", (int)m_trayIcon.IsAdded(), m_trayIcon.LastError());
-    }
-
-    void MinimizeToTray() {
-        ShowWindow(m_hwnd, SW_HIDE);
-    }
-
-    void HandleTrayMessage(WPARAM, LPARAM lp) {
-        if (LOWORD(lp) == WM_LBUTTONUP) {
-            ShowWindow(m_hwnd, SW_RESTORE);
-            SetForegroundWindow(m_hwnd);
-        } else if (LOWORD(lp) == WM_RBUTTONDOWN) {
-            HMENU popup = CreatePopupMenu();
-            AppendMenuW(popup, MF_STRING, ID_TRAY_PREV, L"上一首");
-            AppendMenuW(popup, MF_STRING, ID_TRAY_NEXT, L"下一首");
-            AppendMenuW(popup, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(popup, MF_STRING, ID_TRAY_PLAYPAUSE,
-                m_audio.IsPlaying() ? L"暂停" : L"播放");
-            AppendMenuW(popup, MF_SEPARATOR, 0, NULL);
-            HMENU modeSub = CreatePopupMenu();
-            PlayMode pm = m_playback.Mode();
-            AppendMenuW(modeSub, MF_STRING | (pm == PlayMode::Sequential ? MF_CHECKED : MF_UNCHECKED),
-                ID_PLAY_SEQUENTIAL, L"顺序播放");
-            AppendMenuW(modeSub, MF_STRING | (pm == PlayMode::RepeatOne ? MF_CHECKED : MF_UNCHECKED),
-                ID_PLAY_REPEATONE, L"单曲循环");
-            AppendMenuW(modeSub, MF_STRING | (pm == PlayMode::Shuffle ? MF_CHECKED : MF_UNCHECKED),
-                ID_PLAY_SHUFFLE, L"随机播放");
-            AppendMenuW(popup, MF_POPUP, (UINT_PTR)modeSub, L"播放模式");
-            AppendMenuW(popup, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(popup, MF_STRING, ID_TRAY_RESTORE, L"显示窗口");
-            AppendMenuW(popup, MF_STRING, ID_TRAY_MINIMIZE, L"最小化到托盘");
-            AppendMenuW(popup, MF_STRING | (m_settings.lyricsShow ? MF_CHECKED : MF_UNCHECKED),
-                ID_SETTINGS_LYRICS, m_settings.lyricsShow ? L"关闭桌面歌词" : L"开启桌面歌词");
-            AppendMenuW(popup, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(popup, MF_STRING, ID_TRAY_EXIT, L"退出");
-            POINT pt;
-            GetCursorPos(&pt);
-            SetForegroundWindow(m_hwnd);
-            TrackPopupMenu(popup, TPM_RIGHTBUTTON, pt.x, pt.y, 0, m_hwnd, NULL);
-            DestroyMenu(popup);
-        }
+    void OnTrayMessage(LPARAM lp) {
+        TrayMenuState state;
+        state.playing = m_audio.IsPlaying();
+        state.mode = m_playback.Mode();
+        state.lyricsVisible = m_settings.lyricsShow;
+        m_tray.HandleClick(lp, state);
     }
 
     

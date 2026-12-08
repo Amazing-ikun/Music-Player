@@ -211,6 +211,7 @@ public:
         : m_hwnd(NULL), m_hInst(NULL)
         , m_playlistLV(NULL), m_searchEdit(NULL)
         , m_btnPrev(NULL), m_btnPlay(NULL), m_btnNext(NULL), m_btnMode(NULL), m_btnLocate(NULL)
+        , m_btnRestart(NULL)
         , m_btnMute(NULL)
         , m_btnLyrics(NULL)
         , m_trackSeek(NULL), m_sliderVol(NULL), m_staticVolPct(NULL)
@@ -277,7 +278,7 @@ private:
     HINSTANCE m_hInst;
     HWND m_playlistLV;
     HWND m_searchEdit;
-    HWND m_btnPrev, m_btnPlay, m_btnNext, m_btnMode, m_btnLocate;
+    HWND m_btnPrev, m_btnPlay, m_btnNext, m_btnMode, m_btnLocate, m_btnRestart;
     HWND m_btnMute;
     HWND m_btnLyrics;
     HWND m_trackSeek, m_sliderVol, m_staticVolPct;
@@ -766,6 +767,10 @@ private:
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_BTN_LOCATE, m_hInst, NULL);
 
+        m_btnRestart = CreateWindowExW(0, L"BUTTON", L"从头开始",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            0, 0, 0, 0, m_hwnd, (HMENU)IDC_BTN_RESTART, m_hInst, NULL);
+
         m_btnMute = CreateWindowExW(0, L"BUTTON", L"🔊",
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_BTN_MUTE, m_hInst, NULL);
@@ -803,7 +808,7 @@ private:
             WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_STAT_SONG, m_hInst, NULL);
 
-        HWND ctls[] = { m_btnMode, m_btnPrev, m_btnPlay, m_btnNext, m_btnLocate, m_btnMute, m_btnLyrics,
+        HWND ctls[] = { m_btnMode, m_btnPrev, m_btnPlay, m_btnNext, m_btnLocate, m_btnRestart, m_btnMute, m_btnLyrics,
                         m_sliderVol, m_trackSeek, m_staticVolPct,
                         m_staticTime, m_staticSong };
         for (auto c : ctls) SendMessageW(c, WM_SETFONT, (WPARAM)m_hFont, TRUE);
@@ -864,6 +869,8 @@ private:
         SetWindowPos(m_btnNext, NULL, bx, y + 4, 36, BH, SWP_NOZORDER);
         bx += 42;
         SetWindowPos(m_btnLocate, NULL, bx, y + 4, 36, BH, SWP_NOZORDER);
+        bx += 42;
+        SetWindowPos(m_btnRestart, NULL, bx, y + 4, 72, BH, SWP_NOZORDER);
 
         int muteW = 26;
         int lyricW = 36;
@@ -998,6 +1005,7 @@ private:
                 else if (hCtrl == m_btnNext) OnNext();
                 else if (hCtrl == m_btnMode) OnCycleMode();
                 else if (hCtrl == m_btnLocate) LocateCurrentSong();
+                else if (hCtrl == m_btnRestart) RestartCurrentSong();
                 else if (hCtrl == m_btnMute) ToggleMute();
                 else if (hCtrl == m_btnLyrics) m_lyricsCtl.SetVisible(SendMessageW(m_btnLyrics, BM_GETCHECK, 0, 0) == BST_CHECKED);
             } else if (code == EN_CHANGE && hCtrl == m_searchEdit) {
@@ -2030,6 +2038,7 @@ private:
         EnableWindow(m_btnPlay,  loaded);
         EnableWindow(m_btnPrev,  hasItems);
         EnableWindow(m_btnNext,  hasItems);
+        EnableWindow(m_btnRestart, loaded);
         EnableWindow(m_trackSeek, loaded);
         EnableWindow(m_sliderVol, loaded);
         EnableWindow(m_btnMute, loaded);
@@ -2042,6 +2051,17 @@ private:
             UpdateSeekDisplay();
             UpdateTimeDisplay();
         }
+    }
+
+    // 从头开始: 当前歌曲无论进度, 跳回 00:00 继续播放(若处于暂停/淡出中则恢复播放)
+    void RestartCurrentSong() {
+        if (!m_audio.IsLoaded()) return;
+        m_audio.SetPosition(0);
+        if (!m_audio.IsPlaying() || m_audio.IsFading())
+            OnPlayPause();  // 复用恢复播放的逻辑: 刷新状态栏、托盘提示与计时器
+        UpdateSeekDisplay();
+        UpdateTimeDisplay();
+        UpdateUI();
     }
 
     void LocateCurrentSong() {

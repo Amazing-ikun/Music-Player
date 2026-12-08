@@ -17,6 +17,7 @@ constexpr int IDC_CTRL_PANEL       = 1012;
 constexpr int IDC_BTN_LOCATE       = 1013;
 constexpr int IDC_BTN_MUTE         = 1014;
 constexpr int IDC_BTN_LYRICS       = 1015;
+constexpr int IDC_BTN_RESTART      = 1016;
 
 // Menu Command IDs
 constexpr int ID_FILE_OPENFOLDER   = 2001;

@@ -17,6 +17,8 @@
 #include "TimeFormat.h"
 #include "LoudnessAnalyzer.h"
 #include "TrayController.h"
+#include "DurationScanService.h"
+#include "DurationCache.h"
 
 #include <algorithm>
 #include <cmath>
@@ -496,6 +498,52 @@ void TestLoudnessAnalyzer() {
     CHECK(std::fabs((stereoLufs - singleLufs) - 3.0103) < 0.02);
 }
 
+void TestDurationScanService() {
+    PlaylistManager playlist;
+    playlist.AddFile(L"C:\\nonexistent_duration_a.mp3");
+    playlist.AddFile(L"C:\\nonexistent_duration_b.flac");
+
+    DurationCache cache;
+    DurationScanService::ProbeFn probe = [](const std::wstring& path) -> double {
+        if (path == L"C:\\nonexistent_duration_a.mp3") return 123.0;
+        return 0.0;
+    };
+    DurationScanService service(playlist, cache, probe);
+
+    struct Listener : DurationScanListener {
+        std::vector<int> updated;
+        void OnDurationUpdated(int index) override { updated.push_back(index); }
+    } listener;
+    service.SetListener(&listener);
+
+    CHECK(service.EnqueueMissing());
+    CHECK(service.PendingCount() == 2);
+
+    // 队列是后进先出: 先处理 b (探测失败), 再处理 a
+    CHECK(service.Step());
+    CHECK(service.PendingCount() == 1);
+    CHECK(playlist.GetSong(1).duration == 0.0);
+    CHECK(listener.updated.empty());
+
+    CHECK(!service.Step());
+    CHECK(service.PendingCount() == 0);
+    CHECK(playlist.GetSong(0).duration == 123.0);
+    CHECK(listener.updated.size() == 1);
+    CHECK(listener.updated[0] == 0);
+    CHECK(!service.IsRunning());
+
+    // 全量重扫: 已入队后再次启动返回 false
+    CHECK(service.StartFullRescan());
+    CHECK(service.IsFullScanRunning());
+    CHECK(!service.StartFullRescan());
+    CHECK(service.PendingCount() == 2);
+
+    // 处理完全部条目后全量标志自动清除
+    while (service.Step()) {}
+    CHECK(!service.IsFullScanRunning());
+    CHECK(!service.IsRunning());
+}
+
 void TestPlaybackControllerState() {
     AudioEngine audio;
     PlaylistManager playlist;
@@ -583,6 +631,7 @@ int main() {
     TestTimeFormat();
     TestLoudnessCache();
     TestLoudnessAnalyzer();
+    TestDurationScanService();
     TestPlaybackControllerState();
     TestStatsExport();
 

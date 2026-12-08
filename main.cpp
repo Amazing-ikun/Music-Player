@@ -37,6 +37,7 @@
 #include "StateStore.h"
 #include "PlaybackController.h"
 #include "TrayController.h"
+#include "DurationScanService.h"
 #include "PlaylistView.h"
 #include "TimeFormat.h"
 #include <chrono>
@@ -50,7 +51,9 @@ namespace {
 }
 
 // MainWindow
-class MainWindow : public PlaybackListener, public PlaylistViewListener {
+class MainWindow : public PlaybackListener,
+                   public PlaylistViewListener,
+                   public DurationScanListener {
 public:
     MainWindow()
         : m_hwnd(NULL), m_hInst(NULL)
@@ -67,6 +70,7 @@ public:
         , m_userDraggingSeek(false)
         , m_ctrlPanel(NULL)
         , m_listening(false), m_listenStartWall(0), m_saveTick(0)
+        , m_durationScan(m_playlist, m_durationCache, &AudioEngine::ProbeDuration)
         , m_undoValid(false)
     {
         srand((unsigned)time(NULL));
@@ -164,8 +168,7 @@ private:
 
     // ---- Duration cache & progressive scan ----
     DurationCache m_durationCache;
-    std::vector<int> m_pendingDurationScan;  // playlist indexes to scan (unknown durations, or all during full rescan)
-    bool m_fullDurationScan = false;         // 全量重扫进行中 (用于防重复执行)
+    DurationScanService m_durationScan;
 
     // ---- Undo remove ----
     SongInfo m_undoSong;
@@ -340,6 +343,7 @@ private:
         CreateMenuBar();
         CreateControls();
         m_playlistView.SetListener(this);
+        m_durationScan.SetListener(this);
 
         if (!m_audio.Initialize(m_hwnd)) {
             // BASS 是运行时加载的, 错误信息里已说明缺哪个 DLL 以及去哪下载
@@ -834,8 +838,17 @@ private:
         }
     }
 
-    void OnPlaylistRefreshStarting() override { ApplyDurationCache(); }
-    void OnPlaylistRefreshed() override { RebuildDurationScanQueue(); }
+    void OnPlaylistRefreshStarting() override { m_durationScan.ApplyCache(); }
+    void OnPlaylistRefreshed() override {
+        if (m_durationScan.EnqueueMissing())
+            SetTimer(m_hwnd, TIMER_ID_DURATION_SCAN, 500, NULL);
+        else
+            KillTimer(m_hwnd, TIMER_ID_DURATION_SCAN);
+    }
+
+    void OnDurationUpdated(int playlistIndex) override {
+        m_playlistView.UpdateRow(playlistIndex);
+    }
 
     void OnPlaylistContextMenu(int songIdx, POINT pt) override {
                     const std::wstring& path = m_playlist.GetFile(songIdx);
@@ -1557,89 +1570,20 @@ private:
 
     // ---- Duration cache (Data\durations.mpdf) & progressive scan ----
 
-    // 歌单中时长未知且缓存命中(文件未变)的歌曲, 直接恢复缓存时长
-    void ApplyDurationCache() {
-        for (int i = 0; i < m_playlist.GetCount(); i++) {
-            auto& song = m_playlist.GetSongs()[i];
-            if (song.duration > 0) continue;
-            double cached = m_durationCache.Get(song.filePath);
-            if (cached > 0) song.duration = cached;
-        }
-    }
-
-    // 将所有未知时长歌曲入队, 并确保扫描定时器运行
-    void RebuildDurationScanQueue() {
-        m_pendingDurationScan.clear();
-        for (int i = 0; i < m_playlist.GetCount(); i++) {
-            if (m_playlist.GetSong(i).duration <= 0)
-                m_pendingDurationScan.push_back(i);
-        }
-        if (!m_pendingDurationScan.empty())
-            SetTimer(m_hwnd, TIMER_ID_DURATION_SCAN, 500, NULL);
-        else
-            KillTimer(m_hwnd, TIMER_ID_DURATION_SCAN);
-    }
-
     // 重新统计歌曲时长: 全量重扫, 但逐首对比文件信息(size+mtime)与缓存, 一致则跳过
     void OnRescanDurations() {
-        if (m_fullDurationScan) {
+        if (m_durationScan.IsFullScanRunning()) {
             MessageBoxW(m_hwnd, L"正在统计歌曲时长，请稍候", L"提示", MB_OK | MB_ICONINFORMATION);
             return;
         }
-        m_pendingDurationScan.clear();
-        for (int i = 0; i < m_playlist.GetCount(); i++)
-            m_pendingDurationScan.push_back(i);
-        if (m_pendingDurationScan.empty()) return;
-        m_fullDurationScan = true;
+        if (!m_durationScan.StartFullRescan()) return;
         SetTimer(m_hwnd, TIMER_ID_DURATION_SCAN, 500, NULL);
     }
 
-    // 每个 tick 探测一个文件, 成功后更新该行时长并写缓存
+    // 每个 tick 处理一首歌
     void OnTimerDurationScan() {
-        if (m_pendingDurationScan.empty()) {
+        if (!m_durationScan.Step())
             KillTimer(m_hwnd, TIMER_ID_DURATION_SCAN);
-            m_fullDurationScan = false;
-            return;
-        }
-        int idx = m_pendingDurationScan.back();
-        m_pendingDurationScan.pop_back();
-        if (idx < 0 || idx >= m_playlist.GetCount()) {
-            if (m_pendingDurationScan.empty()) {
-                KillTimer(m_hwnd, TIMER_ID_DURATION_SCAN);
-                m_fullDurationScan = false;
-            }
-            return;
-        }
-        auto& song = m_playlist.GetSongs()[idx];
-        bool needProbe = true;
-
-        if (m_fullDurationScan) {
-            // 文件未变且缓存已有有效时长 → 跳过, 不重复探测
-            double cached = m_durationCache.Get(song.filePath);
-            if (cached > 0) {
-                needProbe = false;
-                if (song.duration <= 0) {
-                    song.duration = cached;
-                    m_playlistView.UpdateRow(idx);
-                }
-            }
-        } else if (song.duration > 0) {
-            needProbe = false;
-        }
-
-        if (needProbe) {
-            double dur = AudioEngine::ProbeDuration(song.filePath);
-            if (dur > 0) {
-                song.duration = dur;
-                m_durationCache.Put(song.filePath, dur);
-                m_playlistView.UpdateRow(idx);
-            }
-        }
-
-        if (m_pendingDurationScan.empty()) {
-            KillTimer(m_hwnd, TIMER_ID_DURATION_SCAN);
-            m_fullDurationScan = false;
-        }
     }
 
 

@@ -59,6 +59,8 @@ set(SOURCES
     LyricsController.cpp
     DurationCache.h
     DurationCache.cpp
+    DurationScanService.h
+    DurationScanService.cpp
     Settings.h
     Settings.cpp
     TrayIcon.h
@@ -202,6 +204,8 @@ if (MUSICPLAYER_BUILD_TESTS)
         TimeFormat.cpp
         TrayIcon.cpp
         TrayController.cpp
+        DurationCache.cpp
+        DurationScanService.cpp
     )
     target_include_directories(MusicPlayerTests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}

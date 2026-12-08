@@ -9,15 +9,6 @@
 // 句柄类型 HSTREAM / HSYNC 本质就是 DWORD, 故下面直接用 DWORD 代替。
 
 // ============================================
-// Playback Modes
-// ============================================
-enum class PlayMode {
-    Sequential,     // 顺序播放
-    RepeatOne,      // 单曲循环
-    Shuffle         // 随机播放
-};
-
-// ============================================
 // AudioEngine - BASS 音频引擎封装
 // ============================================
 // 职责: BASS初始化/清理、音频流加载/播放控制、
@@ -100,11 +91,6 @@ public:
     // 独立解码流探测文件时长(秒), 不发声, 不影响正在播放的流; 失败返回 0
     static double ProbeDuration(const std::wstring& filePath);
 
-    // 播放模式
-    void SetPlayMode(PlayMode mode) { m_playMode = mode; }
-    PlayMode GetPlayMode() const { return m_playMode; }
-    PlayMode CyclePlayMode();
-
     // 倍速播放 (0.1 ~ 10.0)
     void SetSpeed(double speed);
     double GetSpeed() const { return m_speed; }
@@ -146,7 +132,6 @@ private:
     double GetLoudnessLUFS(const std::wstring& filePath);
     bool    m_playing;      // 是否正在播放
     bool    m_paused;       // 是否已暂停
-    PlayMode m_playMode;    // 当前播放模式
     double m_speed;         // 当前倍速 (1.0 = 正常)
     HWND    m_notifyHwnd;   // 通知窗口
     HWND    m_fadeHwnd;     // 淡出通知窗口

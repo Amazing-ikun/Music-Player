@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #include "PlaybackController.h"
+#include "AudioEngine.h"
+#include "PlaylistManager.h"
 
 #include <algorithm>
 #include <cstdlib>
 
 PlaybackController::PlaybackController(AudioEngine& audio, PlaylistManager& playlist)
     : m_audio(audio), m_playlist(playlist) {}
+
+bool PlaybackController::IsLoaded() const { return m_audio.IsLoaded(); }
+double PlaybackController::Position() const { return m_audio.GetPosition(); }
+double PlaybackController::Length() const { return m_audio.GetLength(); }
 
 int PlaybackController::IndexOfPath(const std::wstring& path) const {
     for (int i = 0; i < m_playlist.GetCount(); i++) {

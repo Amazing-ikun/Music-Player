@@ -3,8 +3,10 @@
 #include <string>
 #include <vector>
 
-#include "AudioEngine.h"
-#include "PlaylistManager.h"
+#include "PlayMode.h"
+
+class AudioEngine;
+class PlaylistManager;
 
 // 播放编排的宿主回调。控制器不直接操作 UI/托盘/统计, 由宿主在约定时点完成。
 class PlaybackListener {
@@ -73,9 +75,9 @@ public:
     // ---- 查询 ----
     int CurrentIndex() const { return m_currentIndex; }
     int NextScheduled() const { return m_nextScheduled; }
-    bool IsLoaded() const { return m_audio.IsLoaded(); }
-    double Position() const { return m_audio.GetPosition(); }
-    double Length() const { return m_audio.GetLength(); }
+    bool IsLoaded() const;
+    double Position() const;
+    double Length() const;
 
 private:
     int IndexOfPath(const std::wstring& path) const;

@@ -79,6 +79,7 @@ set(SOURCES
     StateStore.cpp
     PlaybackController.h
     PlaybackController.cpp
+    PlayMode.h
     MetadataParser.h
     MetadataParser.cpp
     LoudnessCache.h

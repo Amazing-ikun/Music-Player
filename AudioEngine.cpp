@@ -140,7 +140,6 @@ AudioEngine::AudioEngine()
     , m_volume(80)
     , m_playing(false)
     , m_paused(false)
-    , m_playMode(PlayMode::Sequential)
     , m_speed(1.0)
     , m_notifyHwnd(NULL)
     , m_notifyMsg(0)
@@ -434,16 +433,6 @@ void AudioEngine::SetPosition(double seconds) {
     if (length > 0 && seconds > length) seconds = length;
     QWORD bytes = BASS_ChannelSeconds2Bytes(m_stream, seconds);
     BASS_ChannelSetPosition(m_stream, bytes, BASS_POS_BYTE);
-}
-
-// 循环切换播放模式
-PlayMode AudioEngine::CyclePlayMode() {
-    switch (m_playMode) {
-        case PlayMode::Sequential: m_playMode = PlayMode::RepeatOne; break;
-        case PlayMode::RepeatOne:  m_playMode = PlayMode::Shuffle;    break;
-        case PlayMode::Shuffle:    m_playMode = PlayMode::Sequential; break;
-    }
-    return m_playMode;
 }
 
 // 读取音频元数据（延迟加载策略：只在播放时读取）

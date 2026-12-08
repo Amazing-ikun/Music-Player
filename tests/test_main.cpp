@@ -11,6 +11,7 @@
 #include "StateStore.h"
 #include "TextFile.h"
 #include "PlaybackController.h"
+#include "AudioEngine.h"
 #include "MetadataParser.h"
 #include "LoudnessCache.h"
 #include "LoudnessAnalyzer.h"

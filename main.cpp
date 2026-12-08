@@ -36,6 +36,7 @@
 #include "PathUtil.h"
 #include "StateStore.h"
 #include "PlaybackController.h"
+#include "TimeFormat.h"
 #include <chrono>
 
 namespace {
@@ -45,23 +46,6 @@ namespace {
     constexpr int MIN_H = 400;
     constexpr int SEEK_RES = 10000;
     constexpr int LV_ROW_HEIGHT = 36;
-}
-
-static std::wstring FormatTime(double seconds) {
-    if (seconds < 0) seconds = 0;
-    int total = (int)seconds;
-    int h = total / 3600;
-    int m = (total % 3600) / 60;
-    int s = total % 60;
-    wchar_t buf[24];
-    if (h > 0) swprintf(buf, 24, L"%d:%02d:%02d", h, m, s);
-    else       swprintf(buf, 24, L"%02d:%02d", m, s);
-    return buf;
-}
-
-static std::wstring FormatDuration(double seconds) {
-    if (seconds <= 0) return L"--:--";
-    return FormatTime(seconds);
 }
 
 static const wchar_t* COL_LABELS[4] = { L"#", L"标题", L"专辑", L"时长" };

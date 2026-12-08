@@ -92,6 +92,8 @@ set(SOURCES
     LyricsSettingsDialog.cpp
     AboutDialog.cpp
     HotkeyDialog.cpp
+    TimeFormat.h
+    TimeFormat.cpp
     app.rc
 )
 
@@ -193,6 +195,7 @@ if (MUSICPLAYER_BUILD_TESTS)
         LoudnessCache.cpp
         LoudnessAnalyzer.cpp
         Logger.cpp
+        TimeFormat.cpp
     )
     target_include_directories(MusicPlayerTests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}

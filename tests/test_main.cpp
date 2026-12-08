@@ -14,6 +14,7 @@
 #include "AudioEngine.h"
 #include "MetadataParser.h"
 #include "LoudnessCache.h"
+#include "TimeFormat.h"
 #include "LoudnessAnalyzer.h"
 
 #include <algorithm>
@@ -357,6 +358,16 @@ void TestMetadataParser() {
     CHECK(!MetadataParser::ParseId3v1(notTag, t5));
 }
 
+void TestTimeFormat() {
+    CHECK_W_EQ(FormatTime(0.0), L"00:00");
+    CHECK_W_EQ(FormatTime(65.9), L"01:05");
+    CHECK_W_EQ(FormatTime(3661.0), L"1:01:01");
+    CHECK_W_EQ(FormatTime(-5.0), L"00:00");
+    CHECK_W_EQ(FormatDuration(0.0), L"--:--");
+    CHECK_W_EQ(FormatDuration(-1.0), L"--:--");
+    CHECK_W_EQ(FormatDuration(65.0), L"01:05");
+}
+
 void TestLoudnessCache() {
     std::wstring dir = MakeTempDir();
     CHECK(!dir.empty());
@@ -547,6 +558,7 @@ int main() {
     TestAudioExtension();
     TestStateStore();
     TestMetadataParser();
+    TestTimeFormat();
     TestLoudnessCache();
     TestLoudnessAnalyzer();
     TestPlaybackControllerState();

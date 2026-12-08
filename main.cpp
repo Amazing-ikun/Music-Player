@@ -34,6 +34,7 @@
 #include "TextFile.h"
 #include "Logger.h"
 #include "PathUtil.h"
+#include "StateStore.h"
 #include <chrono>
 
 namespace {
@@ -189,6 +190,7 @@ private:
 
     // ---- Settings / Tray ----
     Settings m_settings;
+    StateStore m_stateStore;
     TrayIcon m_trayIcon;
     UINT m_taskbarCreatedMsg; // "TaskbarCreated" 注册消息, 用于探测资源管理器重启
     UINT m_trayReaddAttempts; // 资源管理器重启后延迟重加托盘图标的尝试次数
@@ -416,7 +418,7 @@ private:
                 L"音频初始化失败", MB_OK | MB_ICONWARNING);
         }
 
-        LoadPlayCount();
+        m_playCount = m_stateStore.LoadPlayCount();
         LoadSettings();
         UpdateSettingsMenu();
         UpdateModeUI();
@@ -2347,41 +2349,34 @@ private:
     // Last song progress
     void SaveLastSong() {
         if (m_currentIndex < 0 || !m_audio.IsLoaded()) return;
-        wchar_t idxBuf[64], posBuf[64];
-        swprintf(idxBuf, 64, L"%d\n", m_currentIndex);
-        swprintf(posBuf, 64, L"%.3f\n", m_audio.GetPosition());
-        std::wstring text = std::wstring(idxBuf) + posBuf +
-                            m_playlist.GetFile(m_currentIndex) + L"\n";
-        WriteTextUtf8(DataFile(L"lastsong"), text);
+        PlaybackProgress progress;
+        progress.index = m_currentIndex;
+        progress.position = m_audio.GetPosition();
+        progress.path = m_playlist.GetFile(m_currentIndex);
+        m_stateStore.SaveProgress(progress);
     }
 
     bool LoadLastSong() {
-        std::vector<std::wstring> lines =
-            ReadLinesAuto(DataFile(L"lastsong"));
-        if (lines.size() < 2) return false;
-        int savedIndex = _wtoi(lines[0].c_str());
-        double savedPos = _wtof(lines[1].c_str());
-        std::wstring savedPath = (lines.size() >= 3) ? lines[2] : std::wstring();
+        auto saved = m_stateStore.LoadProgress();
+        if (!saved) return false;
 
-        const std::wstring* targetPath = nullptr;
         int targetIndex = -1;
-        if (!savedPath.empty()) {
+        if (!saved->path.empty()) {
             for (int i = 0; i < m_playlist.GetCount(); i++) {
-                if (m_playlist.GetFile(i) == savedPath) {
-                    targetPath = &savedPath;
+                if (m_playlist.GetFile(i) == saved->path) {
                     targetIndex = i;
                     break;
                 }
             }
         }
-        if (targetIndex < 0 && savedIndex >= 0 && savedIndex < m_playlist.GetCount()) {
-            targetPath = &m_playlist.GetFile(savedIndex);
-            targetIndex = savedIndex;
+        if (targetIndex < 0 && saved->index >= 0 &&
+            saved->index < m_playlist.GetCount()) {
+            targetIndex = saved->index;
         }
-        if (targetIndex >= 0 && targetPath) {
-            if (m_audio.Load(*targetPath)) {
+        if (targetIndex >= 0) {
+            if (m_audio.Load(m_playlist.GetFile(targetIndex))) {
                 m_currentIndex = targetIndex;
-                if (savedPos > 0) m_audio.SetPosition(savedPos);
+                if (saved->position > 0) m_audio.SetPosition(saved->position);
                 return true;
             }
         }
@@ -2391,41 +2386,23 @@ private:
     
     // Play count persistence
     void SavePlayCount() {
-        if (m_playCount.empty()) return;
-        std::wstring text;
-        for (const auto& entry : m_playCount)
-            text += entry.first + L"=" + std::to_wstring(entry.second) + L"\n";
-        WriteTextUtf8(DataFile(L"playcount"), text);
-    }
-
-    void LoadPlayCount() {
-        for (const std::wstring& line :
-                ReadLinesAuto(DataFile(L"playcount"))) {
-            size_t eq = line.find(L'=');
-            if (eq == std::wstring::npos) continue;
-            std::wstring path = line.substr(0, eq);
-            int count = _wtoi(line.substr(eq + 1).c_str());
-            if (count > 0) m_playCount[path] = count;
-        }
+        m_stateStore.SavePlayCount(m_playCount);
     }
 
     // Playlist persistence
     void SavePlaylist() {
-        if (m_playlist.IsEmpty()) return;
-        std::wstring text;
+        std::vector<std::wstring> paths;
+        paths.reserve(m_playlist.GetCount());
         for (int i = 0; i < m_playlist.GetCount(); i++)
-            text += m_playlist.GetFile(i) + L"\n";
-        WriteTextUtf8(DataFile(L"playlist"), text);
+            paths.push_back(m_playlist.GetFile(i));
+        m_stateStore.SavePlaylist(paths);
     }
 
     bool LoadPlaylist() {
         ClearHistory();
         m_playlist.Clear();
-        for (const std::wstring& line :
-                ReadLinesAuto(DataFile(L"playlist"))) {
-            if (GetFileAttributesW(line.c_str()) != INVALID_FILE_ATTRIBUTES)
-                m_playlist.AddFile(line);
-        }
+        for (const std::wstring& path : m_stateStore.LoadPlaylist())
+            m_playlist.AddFile(path);
         bool loaded = !m_playlist.IsEmpty();
         if (loaded) {
             m_playlist.Sort(1, true);
@@ -2442,14 +2419,13 @@ private:
 
     // Last folder persistence
     void SaveLastFolder(const std::wstring& folderPath) {
-        WriteTextUtf8(DataFile(L"lastfolder"), folderPath + L"\n");
+        m_stateStore.SaveLastFolder(folderPath);
     }
 
     bool LoadFromLastFolder() {
-        std::vector<std::wstring> lines =
-            ReadLinesAuto(DataFile(L"lastfolder"));
-        if (lines.empty()) return false;
-        const std::wstring& folder = lines[0];
+        auto savedFolder = m_stateStore.LoadLastFolder();
+        if (!savedFolder) return false;
+        const std::wstring& folder = *savedFolder;
         if (GetFileAttributesW(folder.c_str()) == INVALID_FILE_ATTRIBUTES ||
             !(GetFileAttributesW(folder.c_str()) & FILE_ATTRIBUTE_DIRECTORY)) {
             return false;
@@ -2467,36 +2443,15 @@ private:
 
     // Volume persistence
     void SaveVolume() {
-        std::wstring filePath = DataFile(L"volume");
         int vol = (int)SendMessageW(m_sliderVol, TBM_GETPOS, 0, 0);
-        HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_WRITE, 0, NULL,
-            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hFile == INVALID_HANDLE_VALUE) return;
-        DWORD written;
-        char buf[16];
-        int len = sprintf(buf, "%d\n", vol);
-        WriteFile(hFile, buf, (DWORD)len, &written, NULL);
-        CloseHandle(hFile);
+        m_stateStore.SaveVolume(vol);
     }
 
     void LoadVolume() {
-        std::wstring filePath = DataFile(L"volume");
-        HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ,
-            FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hFile == INVALID_HANDLE_VALUE) return;
-        DWORD size = GetFileSize(hFile, NULL);
-        if (size > 0 && size < 64) {
-            DWORD read = 0;
-            char buf[64] = {};
-            ReadFile(hFile, buf, size, &read, NULL);
-            int vol = atoi(buf);
-            if (vol >= 0 && vol <= 100) {
-                m_audio.SetVolume(vol);
-                SendMessageW(m_sliderVol, TBM_SETPOS, TRUE, vol);
-                UpdateVolLabel();
-            }
-        }
-        CloseHandle(hFile);
+        int vol = m_stateStore.LoadVolume(80);
+        m_audio.SetVolume(vol);
+        SendMessageW(m_sliderVol, TBM_SETPOS, TRUE, vol);
+        UpdateVolLabel();
     }
 };
 

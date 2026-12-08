@@ -74,6 +74,8 @@ set(SOURCES
     PathUtil.cpp
     AppInfo.h
     AppInfo.cpp
+    StateStore.h
+    StateStore.cpp
     app.rc
 )
 
@@ -160,6 +162,7 @@ if (MUSICPLAYER_BUILD_TESTS)
         TextFile.cpp
         PathUtil.cpp
         AppInfo.cpp
+        StateStore.cpp
     )
     target_include_directories(MusicPlayerTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(MusicPlayerTests PRIVATE

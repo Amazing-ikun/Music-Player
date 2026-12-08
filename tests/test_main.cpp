@@ -7,9 +7,15 @@
 #include "ListeningHistory.h"
 #include "PathUtil.h"
 #include "AppInfo.h"
+#include "StateStore.h"
+#include "TextFile.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <map>
 #include <string>
+#include <windows.h>
 
 namespace {
 
@@ -130,6 +136,108 @@ void TestAudioExtension() {
     CHECK(!PlaylistManager::IsAudioExtension(L""));
 }
 
+std::wstring MakeTempDir() {
+    wchar_t base[MAX_PATH] = {};
+    if (GetTempPathW(MAX_PATH, base) == 0) return L"";
+    std::wstring dir = std::wstring(base) + L"MusicPlayerStateTest_" +
+                       std::to_wstring(GetCurrentProcessId()) + L"_" +
+                       std::to_wstring(GetTickCount64());
+    if (!CreateDirectoryW(dir.c_str(), nullptr)) return L"";
+    return dir;
+}
+
+void TouchFile(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+}
+
+void RemoveTestDir(const std::wstring& dir) {
+    const wchar_t* stateFiles[] = {
+        L"playlist.mpdf", L"playcount.mpdf", L"lastsong.mpdf",
+        L"lastfolder.mpdf", L"volume.mpdf"
+    };
+    for (const wchar_t* name : stateFiles)
+        DeleteFileW((dir + L"\\" + name).c_str());
+    RemoveDirectoryW(dir.c_str());
+}
+
+void TestStateStore() {
+    std::wstring dir = MakeTempDir();
+    CHECK(!dir.empty());
+    if (dir.empty()) return;
+
+    std::wstring f1 = dir + L"\\歌曲一.mp3";
+    std::wstring f2 = dir + L"\\song2.flac";
+    TouchFile(f1);
+    TouchFile(f2);
+    StateStore store(dir);
+
+    CHECK(store.LoadPlaylist().empty());
+    store.SavePlaylist({ f1, f2 });
+    auto playlist = store.LoadPlaylist();
+    CHECK(playlist.size() == 2);
+    CHECK(std::find(playlist.begin(), playlist.end(), f1) != playlist.end());
+    CHECK(std::find(playlist.begin(), playlist.end(), f2) != playlist.end());
+
+    // 空歌单不覆盖旧文件 (保持旧行为)
+    store.SavePlaylist({});
+    CHECK(store.LoadPlaylist().size() == 2);
+
+    // 已不存在的文件在读取时被过滤
+    store.SavePlaylist({ f1, dir + L"\\missing.mp3" });
+    CHECK(store.LoadPlaylist().size() == 1);
+
+    std::map<std::wstring, int> counts{ { f1, 3 }, { f2, 1 } };
+    store.SavePlayCount(counts);
+    auto loadedCounts = store.LoadPlayCount();
+    CHECK(loadedCounts.size() == 2);
+    CHECK(loadedCounts[f1] == 3);
+    CHECK(loadedCounts[f2] == 1);
+
+    PlaybackProgress progress;
+    progress.index = 1;
+    progress.position = 12.345;
+    progress.path = f2;
+    store.SaveProgress(progress);
+    auto loadedProgress = store.LoadProgress();
+    CHECK(loadedProgress.has_value());
+    if (loadedProgress) {
+        CHECK(loadedProgress->index == 1);
+        CHECK(std::fabs(loadedProgress->position - 12.345) < 0.001);
+        CHECK_W_EQ(loadedProgress->path, f2);
+    }
+
+    // 无效进度不覆盖已有数据
+    store.SaveProgress(PlaybackProgress{ -1, 0.0, L"" });
+    auto stillThere = store.LoadProgress();
+    CHECK(stillThere.has_value());
+    if (stillThere) CHECK(stillThere->index == 1);
+
+    store.SaveLastFolder(L"C:\\Music\\中文");
+    auto folder = store.LoadLastFolder();
+    CHECK(folder.has_value());
+    if (folder) CHECK_W_EQ(*folder, L"C:\\Music\\中文");
+
+    store.SaveVolume(80);
+    CHECK(store.LoadVolume(50) == 80);
+    store.SaveVolume(0);
+    CHECK(store.LoadVolume(50) == 0);
+    store.SaveVolume(150);
+    CHECK(store.LoadVolume(50) == 100);
+
+    WriteTextUtf8(dir + L"\\volume.mpdf", L"abc");
+    CHECK(store.LoadVolume(50) == 0);   // 与旧 atoi 行为一致
+    WriteTextUtf8(dir + L"\\volume.mpdf", L"999");
+    CHECK(store.LoadVolume(50) == 50);
+    DeleteFileW((dir + L"\\volume.mpdf").c_str());
+    CHECK(store.LoadVolume(50) == 50);
+
+    DeleteFileW(f1.c_str());
+    DeleteFileW(f2.c_str());
+    RemoveTestDir(dir);
+}
+
 void TestStatsExport() {
     StatsExportData data;
     data.dailyRecords.push_back({ L"2026-12-08", L"周一", 125.0 });
@@ -173,6 +281,7 @@ int main() {
     TestAppInfo();
     TestPathUtil();
     TestAudioExtension();
+    TestStateStore();
     TestStatsExport();
 
     std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);

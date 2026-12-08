@@ -91,6 +91,7 @@ set(SOURCES
     SpeedDialog.cpp
     LyricsSettingsDialog.cpp
     AboutDialog.cpp
+    HotkeyDialog.cpp
     app.rc
 )
 

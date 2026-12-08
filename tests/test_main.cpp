@@ -6,6 +6,7 @@
 #include "PlaylistManager.h"
 #include "ListeningHistory.h"
 #include "PathUtil.h"
+#include "AppInfo.h"
 
 #include <cstdio>
 #include <string>
@@ -90,6 +91,13 @@ void TestHotkeyEncoding() {
     CHECK(mod == MOD_CONTROL);
 }
 
+void TestAppInfo() {
+    CHECK(APP_VERSION != nullptr);
+    CHECK(CHANGELOG != nullptr);
+    CHECK_W_EQ(std::wstring(APP_VERSION ? APP_VERSION : L""), L"2.1.0");
+    CHECK(std::wstring(CHANGELOG ? CHANGELOG : L"").find(L"v2.1.0") != std::wstring::npos);
+}
+
 void TestPathUtil() {
     CHECK_W_EQ(PathUtil::DisplayName(L"C:\\Music\\Artist - Song.mp3"), L"Artist - Song");
     CHECK_W_EQ(PathUtil::DisplayName(L"/home/user/song.FLAC"), L"song");
@@ -162,6 +170,7 @@ int main() {
     TestParseColor();
     TestColorToHex();
     TestHotkeyEncoding();
+    TestAppInfo();
     TestPathUtil();
     TestAudioExtension();
     TestStatsExport();

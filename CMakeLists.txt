@@ -70,6 +70,8 @@ set(SOURCES
     TextFile.cpp
     Logger.h
     Logger.cpp
+    PathUtil.h
+    PathUtil.cpp
     app.rc
 )
 
@@ -154,6 +156,7 @@ if (MUSICPLAYER_BUILD_TESTS)
         PlaylistManager.cpp
         ListeningHistory.cpp
         TextFile.cpp
+        PathUtil.cpp
     )
     target_include_directories(MusicPlayerTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(MusicPlayerTests PRIVATE

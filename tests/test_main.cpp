@@ -5,6 +5,7 @@
 #include "Hotkey.h"
 #include "PlaylistManager.h"
 #include "ListeningHistory.h"
+#include "PathUtil.h"
 
 #include <cstdio>
 #include <string>
@@ -89,6 +90,28 @@ void TestHotkeyEncoding() {
     CHECK(mod == MOD_CONTROL);
 }
 
+void TestPathUtil() {
+    CHECK_W_EQ(PathUtil::DisplayName(L"C:\\Music\\Artist - Song.mp3"), L"Artist - Song");
+    CHECK_W_EQ(PathUtil::DisplayName(L"/home/user/song.FLAC"), L"song");
+    CHECK_W_EQ(PathUtil::DisplayName(L"song.wav"), L"song");
+    CHECK_W_EQ(PathUtil::DisplayName(L"song.ogg"), L"song.ogg");
+    CHECK_W_EQ(PathUtil::DisplayName(L"C:\\dir.name\\file"), L"file");
+    CHECK_W_EQ(PathUtil::DisplayName(L"noext"), L"noext");
+    CHECK_W_EQ(PathUtil::DisplayName(L""), L"");
+
+    CHECK_W_EQ(PathUtil::BaseNameNoExt(L"a.b.mp3"), L"a.b");
+    CHECK_W_EQ(PathUtil::BaseNameNoExt(L"C:\\x\\y.flac"), L"y");
+    CHECK_W_EQ(PathUtil::BaseNameNoExt(L"C:\\dir.with.dot\\file"), L"file");
+    CHECK_W_EQ(PathUtil::BaseNameNoExt(L"noext"), L"noext");
+
+    CHECK(PathUtil::HasExtension(L"a.mp3", L".mp3"));
+    CHECK(PathUtil::HasExtension(L"a.MP3", L".mp3"));
+    CHECK(PathUtil::HasExtension(L"a.mp3", L".MP3"));
+    CHECK(!PathUtil::HasExtension(L"a.mp3.bak", L".mp3"));
+    CHECK(!PathUtil::HasExtension(L"a", L".mp3"));
+    CHECK(!PathUtil::HasExtension(L"a", L""));
+}
+
 void TestAudioExtension() {
     CHECK(PlaylistManager::IsAudioExtension(L".mp3"));
     CHECK(PlaylistManager::IsAudioExtension(L".MP3"));
@@ -139,6 +162,7 @@ int main() {
     TestParseColor();
     TestColorToHex();
     TestHotkeyEncoding();
+    TestPathUtil();
     TestAudioExtension();
     TestStatsExport();
 

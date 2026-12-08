@@ -3,18 +3,10 @@
 #include "Settings.h"
 #include "TextFile.h"
 #include "Dialogs.h"
+#include "PathUtil.h"
 #include <commdlg.h>
 
 namespace {
-
-// 取文件名 (去目录、去任意扩展名)
-std::wstring BaseNameNoExt(const std::wstring& path) {
-    size_t slash = path.find_last_of(L"\\/");
-    std::wstring file = (slash == std::wstring::npos) ? path : path.substr(slash + 1);
-    size_t dot = file.rfind(L'.');
-    if (dot != std::wstring::npos) file = file.substr(0, dot);
-    return file;
-}
 
 // 忽略大小写, 只要一方文件名包含另一方即视为「匹配」(不弹确认)
 bool NamesDifferTooMuch(const std::wstring& song, const std::wstring& lrc) {
@@ -136,7 +128,7 @@ void LyricsController::MatchForSong(int songIdx) {
 
     std::wstring lrcPath = file;
 
-    if (NamesDifferTooMuch(BaseNameNoExt(songPath), BaseNameNoExt(lrcPath))) {
+    if (NamesDifferTooMuch(PathUtil::BaseNameNoExt(songPath), PathUtil::BaseNameNoExt(lrcPath))) {
         int r = MessageBoxW(m_host.owner,
             L"您选择的歌词文件名与歌曲名似乎不匹配，要继续吗？",
             L"匹配歌词", MB_YESNO | MB_ICONQUESTION);

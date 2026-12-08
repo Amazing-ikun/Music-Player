@@ -7,27 +7,12 @@
 #include "ListeningHistory.h"
 #include "PlaylistManager.h"
 #include "Hotkey.h"
+#include "PathUtil.h"
 #include <commctrl.h>
 #include <cstdlib>
 #include <algorithm>
 #include <ctime>
 #include <cwctype>
-
-namespace {
-    std::wstring GetDisplayName(const std::wstring& path) {
-        size_t pos = path.rfind(L'\\');
-        if (pos == std::wstring::npos) pos = path.rfind(L'/');
-        std::wstring file = (pos == std::wstring::npos) ? path : path.substr(pos + 1);
-        size_t dot = file.rfind(L'.');
-        if (dot != std::wstring::npos) {
-            std::wstring ext = file.substr(dot);
-            for (auto& c : ext) c = towlower(c);
-            if (ext == L".mp3" || ext == L".flac" || ext == L".wav")
-                file = file.substr(0, dot);
-        }
-        return file;
-    }
-}
 
 // ---- 倍速输入对话框 ----
 
@@ -613,7 +598,7 @@ static void RefreshStatsDisplay(StatsDlgCtx* ctx) {
         item.iItem = i;
         item.pszText = rank;
         ListView_InsertItem(ctx->hPlayCountList, &item);
-        ListView_SetItemText(ctx->hPlayCountList, i, 1, (LPWSTR)GetDisplayName(sorted[i].first).c_str());
+        ListView_SetItemText(ctx->hPlayCountList, i, 1, (LPWSTR)PathUtil::DisplayName(sorted[i].first).c_str());
         wchar_t cnt[16];
         swprintf(cnt, 16, L"%d", sorted[i].second);
         ListView_SetItemText(ctx->hPlayCountList, i, 2, cnt);
@@ -642,7 +627,7 @@ static void DoExportStats(StatsDlgCtx* statsCtx, bool asCsv,
         [](const auto& a, const auto& b) { return a.second > b.second; });
     int limit = (int)sorted.size() < 20 ? (int)sorted.size() : 20;
     for (int i = 0; i < limit; i++) {
-        data.topSongs.push_back({ GetDisplayName(sorted[i].first), sorted[i].second });
+        data.topSongs.push_back({ PathUtil::DisplayName(sorted[i].first), sorted[i].second });
     }
 
     ExportOptions opt;

@@ -137,6 +137,7 @@ static const wchar_t* CHANGELOG =
 #include "Hotkey.h"
 #include "TextFile.h"
 #include "Logger.h"
+#include "PathUtil.h"
 #include <chrono>
 
 namespace {
@@ -163,20 +164,6 @@ static std::wstring FormatTime(double seconds) {
 static std::wstring FormatDuration(double seconds) {
     if (seconds <= 0) return L"--:--";
     return FormatTime(seconds);
-}
-
-static std::wstring GetDisplayName(const std::wstring& path) {
-    size_t pos = path.rfind(L'\\');
-    if (pos == std::wstring::npos) pos = path.rfind(L'/');
-    std::wstring file = (pos == std::wstring::npos) ? path : path.substr(pos + 1);
-    size_t dot = file.rfind(L'.');
-    if (dot != std::wstring::npos) {
-        std::wstring ext = file.substr(dot);
-        for (auto& c : ext) c = towlower(c);
-        if (ext == L".mp3" || ext == L".flac" || ext == L".wav")
-            file = file.substr(0, dot);
-    }
-    return file;
 }
 
 static const wchar_t* COL_LABELS[4] = { L"#", L"标题", L"专辑", L"时长" };
@@ -587,7 +574,7 @@ private:
                         if (!meta.empty())
                             text = L"正在播放: " + meta;
                         else
-                            text = L"正在播放: " + GetDisplayName(path);
+                            text = L"正在播放: " + PathUtil::DisplayName(path);
                         double speed = m_audio.GetSpeed();
                         if (speed != 1.0) {
                             wchar_t sb[16];
@@ -1566,7 +1553,7 @@ private:
                 if (!meta.empty())
                     text = L"正在播放: " + meta;
                 else
-                    text = L"正在播放: " + GetDisplayName(path);
+                    text = L"正在播放: " + PathUtil::DisplayName(path);
                 double speed = m_audio.GetSpeed();
                 if (speed != 1.0) {
                     wchar_t sb[16];
@@ -1689,7 +1676,7 @@ private:
             if (!meta.empty())
                 text = L"正在播放: " + meta;
             else
-                text = L"正在播放: " + GetDisplayName(path);
+                text = L"正在播放: " + PathUtil::DisplayName(path);
             if (speed != 1.0) {
                 wchar_t speedBuf[16];
                 swprintf(speedBuf, 16, L" (%.2gx)", speed);
@@ -1967,7 +1954,7 @@ private:
 
         if (!m_audio.Load(path)) {
             std::wstring errMsg = m_audio.GetErrorMessage();
-            std::wstring displayName = GetDisplayName(path);
+            std::wstring displayName = PathUtil::DisplayName(path);
             WriteLog(L"加载文件失败 [%ls]: %ls", errMsg.c_str(), path.c_str());
             SetWindowTextW(m_staticSong,
                 (L"无法加载: " + displayName + L" (" + errMsg + L")").c_str());
@@ -2013,7 +2000,7 @@ private:
             if (!meta.empty())
                 status = L"正在播放: " + meta;
             else
-                status = L"正在播放: " + GetDisplayName(path);
+                status = L"正在播放: " + PathUtil::DisplayName(path);
             double speed = m_audio.GetSpeed();
             if (speed != 1.0) {
                 wchar_t sb[16];
@@ -2406,7 +2393,7 @@ private:
     std::wstring BuildTrayTipText() {
         if (m_currentIndex >= 0 && m_currentIndex < m_playlist.GetCount()) {
             std::wstring meta = m_audio.GetFormattedMetadata();
-            std::wstring name = meta.empty() ? GetDisplayName(m_playlist.GetFile(m_currentIndex)) : meta;
+            std::wstring name = meta.empty() ? PathUtil::DisplayName(m_playlist.GetFile(m_currentIndex)) : meta;
             if (m_audio.IsLoaded() && m_audio.IsPlaying())
                 return L"正在播放: " + name;
             if (m_audio.IsLoaded())

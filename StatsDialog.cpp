@@ -2,18 +2,19 @@
 #define UNICODE
 #define _UNICODE
 #include "Dialogs.h"
-#include "Resource.h"
-#include "Settings.h"
-#include "ListeningHistory.h"
-#include "PlaylistManager.h"
-#include "Hotkey.h"
-#include "PathUtil.h"
 #include "DialogHost.h"
+#include "ListeningHistory.h"
+#include "PathUtil.h"
+#include "Resource.h"
+
 #include <commctrl.h>
-#include <cstdlib>
+#include <windows.h>
 #include <algorithm>
+#include <cstdio>
 #include <ctime>
-#include <cwctype>
+#include <string>
+#include <utility>
+#include <vector>
 
 // ---- 统计窗口 + 导出 ----
 

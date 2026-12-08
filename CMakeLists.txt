@@ -64,7 +64,7 @@ set(SOURCES
     TrayIcon.h
     TrayIcon.cpp
     Dialogs.h
-    Dialogs.cpp
+    StatsDialog.cpp
     Hotkey.h
     Hotkey.cpp
     TextFile.h

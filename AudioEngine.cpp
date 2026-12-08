@@ -196,7 +196,6 @@ AudioEngine::AudioEngine()
     , m_error(AudioError::Success)
     , m_balanceEnabled(false)
     , m_songGain(1.0f)
-    , m_cacheLoaded(false)
 {
 }
 
@@ -400,79 +399,8 @@ float AudioEngine::ComputeGainFromLUFS(double lufs) {
     return (float)lin;
 }
 
-// 读取 Data\loudness.mpdf 响度缓存
-void AudioEngine::LoadLoudnessCache() {
-    m_loudnessCache.clear();
-    std::wstring filePath = DataFile(L"loudness");
-    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ,
-        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return;
-
-    DWORD size = GetFileSize(hFile, NULL);
-    if (size > 0 && size < 16 * 1024 * 1024) {
-        std::vector<char> buf(size + 1, 0);
-        DWORD read;
-        if (ReadFile(hFile, buf.data(), size, &read, NULL)) {
-            char* p = buf.data();
-            while (*p) {
-                char* nl = strchr(p, '\n');
-                if (!nl) nl = p + strlen(p);
-                *nl = '\0';
-                if (*p && *p != '\r') {
-                    // 格式: lufs<TAB>size<TAB>timeHigh<TAB>timeLow<TAB>path(UTF-8)
-                    std::string line(p);
-                    size_t t1 = line.find('\t');
-                    size_t t2 = line.find('\t', t1 + 1);
-                    size_t t3 = line.find('\t', t2 + 1);
-                    size_t t4 = line.find('\t', t3 + 1);
-                    if (t4 != std::string::npos) {
-                        LoudnessEntry e;
-                        e.lufs  = atof(line.substr(0, t1).c_str());
-                        e.size  = (ULONGLONG)strtoull(line.substr(t1 + 1, t2 - t1 - 1).c_str(), NULL, 10);
-                        e.mtime.dwHighDateTime = (DWORD)strtoul(line.substr(t2 + 1, t3 - t2 - 1).c_str(), NULL, 10);
-                        e.mtime.dwLowDateTime  = (DWORD)strtoul(line.substr(t3 + 1, t4 - t3 - 1).c_str(), NULL, 10);
-                        std::wstring path = Utf8ToWide(line.substr(t4 + 1));
-                        if (!path.empty()) m_loudnessCache[path] = e;
-                    }
-                }
-                p = nl + 1;
-            }
-        }
-    }
-    CloseHandle(hFile);
-}
-
-// 写回整个 Data\loudness.mpdf 缓存
-void AudioEngine::SaveLoudnessCache() {
-    std::wstring filePath = DataFile(L"loudness");
-    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_WRITE, 0, NULL,
-        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return;
-
-    std::string all;
-    all.reserve(m_loudnessCache.size() * 96);
-    char tmp[128];
-    for (const auto& kv : m_loudnessCache) {
-        sprintf(tmp, "%.2f\t%llu\t%lu\t%lu\t", kv.second.lufs,
-                (unsigned long long)kv.second.size,
-                (unsigned long)kv.second.mtime.dwHighDateTime,
-                (unsigned long)kv.second.mtime.dwLowDateTime);
-        all += tmp;
-        all += WideToUtf8(kv.first);
-        all += "\n";
-    }
-    DWORD written;
-    WriteFile(hFile, all.data(), (DWORD)all.size(), &written, NULL);
-    CloseHandle(hFile);
-}
-
 // 取歌曲响度: 缓存命中(且文件未变)直接返回, 否则测量并写回缓存
 double AudioEngine::GetLoudnessLUFS(const std::wstring& filePath) {
-    if (!m_cacheLoaded) {
-        LoadLoudnessCache();
-        m_cacheLoaded = true;
-    }
-
     WIN32_FILE_ATTRIBUTE_DATA fad;
     ULONGLONG sz = 0;
     FILETIME mt = {};
@@ -482,20 +410,16 @@ double AudioEngine::GetLoudnessLUFS(const std::wstring& filePath) {
         mt = fad.ftLastWriteTime;
     }
 
-    auto it = m_loudnessCache.find(filePath);
-    if (fileOk && it != m_loudnessCache.end()
-        && it->second.size == sz
-        && it->second.mtime.dwHighDateTime == mt.dwHighDateTime
-        && it->second.mtime.dwLowDateTime == mt.dwLowDateTime) {
-        return it->second.lufs;
+    double cached = 0.0;
+    if (fileOk && m_loudnessCache.Get(filePath, (uint64_t)sz,
+                                      mt.dwHighDateTime, mt.dwLowDateTime, cached)) {
+        return cached;
     }
 
     double lufs = MeasureLoudnessLUFS(filePath);
     if (fileOk) {
-        LoudnessEntry e;
-        e.lufs = lufs; e.size = sz; e.mtime = mt;
-        m_loudnessCache[filePath] = e;
-        SaveLoudnessCache();
+        m_loudnessCache.Put(filePath, lufs, (uint64_t)sz,
+                            mt.dwHighDateTime, mt.dwLowDateTime);
     }
     return lufs;
 }

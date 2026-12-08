@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #pragma once
 #include <string>
-#include <map>
 #include <windows.h>
+#include "LoudnessCache.h"
 // 注意: 这里刻意不包含 bass.h / bass_fx.h。
 // BASS 改为运行时加载后, AudioEngine.cpp 用 BASSDEF 技巧把函数声明变成函数指针,
 // 那些指针属于"定义", 因此 bass.h 只能被 AudioEngine.cpp 这一个编译单元包含。
@@ -140,16 +140,8 @@ private:
     float       m_songGain;         // 当前歌曲的平衡增益 (线性 0~1, 乘在单曲音量上)
     std::wstring m_currentPath;     // 当前已加载歌曲路径
 
-    struct LoudnessEntry {
-        double    lufs;             // 集成响度 (LUFS, 负数)
-        ULONGLONG size;             // 文件大小, 用于缓存失效判断
-        FILETIME  mtime;            // 文件修改时间, 用于缓存失效判断
-    };
-    std::map<std::wstring, LoudnessEntry> m_loudnessCache;  // 路径 → 响度缓存
-    bool m_cacheLoaded;
+    LoudnessCache m_loudnessCache;  // 路径 → 响度缓存
 
-    void LoadLoudnessCache();
-    void SaveLoudnessCache();
     double MeasureLoudnessLUFS(const std::wstring& filePath);
     double GetLoudnessLUFS(const std::wstring& filePath);
     float ComputeGainFromLUFS(double lufs);

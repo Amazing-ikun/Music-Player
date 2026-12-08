@@ -12,6 +12,7 @@
 #include "TextFile.h"
 #include "PlaybackController.h"
 #include "MetadataParser.h"
+#include "LoudnessCache.h"
 
 #include <algorithm>
 #include <cmath>
@@ -354,6 +355,51 @@ void TestMetadataParser() {
     CHECK(!MetadataParser::ParseId3v1(notTag, t5));
 }
 
+void TestLoudnessCache() {
+    std::wstring dir = MakeTempDir();
+    CHECK(!dir.empty());
+    if (dir.empty()) return;
+    std::wstring file = dir + L"\\loudness.mpdf";
+
+    LoudnessCache cache(file);
+    double lufs = 0.0;
+    CHECK(!cache.Get(L"C:\\a.mp3", 100, 1, 2, lufs));
+
+    cache.Put(L"C:\\a.mp3", -13.5, 100, 1, 2);
+    CHECK(cache.Size() == 1);
+    CHECK(cache.Get(L"C:\\a.mp3", 100, 1, 2, lufs));
+    CHECK(std::fabs(lufs + 13.5) < 0.01);
+
+    // 大小/时间任一变化都不命中
+    CHECK(!cache.Get(L"C:\\a.mp3", 101, 1, 2, lufs));
+    CHECK(!cache.Get(L"C:\\a.mp3", 100, 2, 2, lufs));
+    CHECK(!cache.Get(L"C:\\a.mp3", 100, 1, 3, lufs));
+
+    // 重新从磁盘加载
+    LoudnessCache reloaded(file);
+    CHECK(reloaded.Load());
+    CHECK(reloaded.Get(L"C:\\a.mp3", 100, 1, 2, lufs));
+    CHECK(std::fabs(lufs + 13.5) < 0.01);
+
+    // 中文路径
+    const std::wstring unicodePath = L"C:\\音乐\\歌曲.flac";
+    cache.Put(unicodePath, -20.25, 999, 5, 6);
+    LoudnessCache unicodeCache(file);
+    CHECK(unicodeCache.Load());
+    CHECK(unicodeCache.Get(unicodePath, 999, 5, 6, lufs));
+    CHECK(std::fabs(lufs + 20.25) < 0.01);
+
+    // 兼容旧格式
+    WriteTextUtf8(file, L"-14.50\t123\t111\t222\tC:\\legacy.mp3\n");
+    LoudnessCache legacy(file);
+    CHECK(legacy.Load());
+    CHECK(legacy.Get(L"C:\\legacy.mp3", 123, 111, 222, lufs));
+    CHECK(std::fabs(lufs + 14.5) < 0.01);
+
+    DeleteFileW(file.c_str());
+    RemoveDirectoryW(dir.c_str());
+}
+
 void TestPlaybackControllerState() {
     AudioEngine audio;
     PlaylistManager playlist;
@@ -437,6 +483,7 @@ int main() {
     TestAudioExtension();
     TestStateStore();
     TestMetadataParser();
+    TestLoudnessCache();
     TestPlaybackControllerState();
     TestStatsExport();
 

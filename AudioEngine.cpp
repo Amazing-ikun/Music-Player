@@ -17,6 +17,8 @@
 #include <bass_fx.h>
 
 #include "AudioEngine.h"
+#include "MetadataParser.h"
+#include "PathUtil.h"
 #include "TextFile.h"
 #include <cstring>
 #include <cmath>
@@ -130,14 +132,6 @@ bool EnsureBassLoaded() {
 
 }  // namespace
 
-static bool HasExtension(const std::wstring& path, const wchar_t* ext) {
-    size_t dot = path.rfind(L'.');
-    if (dot == std::wstring::npos) return false;
-    std::wstring e = path.substr(dot);
-    for (auto& c : e) c = towlower(c);
-    return e == ext;
-}
-
 // ============================================
 // EBU R128 / BS.1770 响度测量
 // 每个声道级联 K-weighting 高通 + 高频搁架两个双二阶滤波器,
@@ -181,107 +175,6 @@ static void MakeKHighShelf(Biquad& f, double fs) {
     f.b2 = A * (t1 + t2 * cs - 2.0 * sqrtA * alpha) / a0;
     f.a1 = 2.0 * (t2 - t1 * cs) / a0;
     f.a2 = (t1 - t2 * cs - 2.0 * sqrtA * alpha) / a0;
-}
-
-// ID3v1 tag reader via BASS
-struct ID3Reader {
-    struct Result {
-        std::string artist;
-        std::string title;
-        bool valid = false;
-    };
-
-    static Result Read(DWORD stream) {
-        Result r;
-        const char* id3 = (const char*)BASS_ChannelGetTags(stream, BASS_TAG_ID3);
-        if (!id3 || memcmp(id3, "TAG", 3) != 0) return r;
-
-        auto trimField = [](const char* data, int maxLen) {
-            std::string s;
-            s.reserve(maxLen);
-            for (int i = 0; i < maxLen && data[i] && data[i] != '\0'; ++i) {
-                if (data[i] != ' ' || !s.empty()) s += data[i];
-            }
-            while (!s.empty() && s.back() == ' ') s.pop_back();
-            return s;
-        };
-
-        r.artist = trimField(id3 + 33, 30);
-        r.title  = trimField(id3 + 3, 30);
-        r.valid  = !r.artist.empty() || !r.title.empty();
-        return r;
-    }
-};
-
-// 解码 ID3v2 文本帧内容 (data[0] 为编码字节)
-static std::wstring DecodeId3Text(const char* data, DWORD size) {
-    if (size == 0) return L"";
-    BYTE enc = (BYTE)data[0];
-    const char* p = data + 1;
-    DWORD n = size - 1;
-    std::wstring out;
-
-    if (enc == 0x01 || enc == 0x02) {          // UTF-16: 01 带 BOM, 02 大端
-        bool be = (enc == 0x02);
-        if (enc == 0x01 && n >= 2) {
-            if ((BYTE)p[0] == 0xFF && (BYTE)p[1] == 0xFE) { be = false; p += 2; n -= 2; }
-            else if ((BYTE)p[0] == 0xFE && (BYTE)p[1] == 0xFF) { be = true; p += 2; n -= 2; }
-        }
-        out.resize(n / 2);
-        for (size_t i = 0; i < out.size(); ++i) {
-            BYTE a = (BYTE)p[i * 2], b = (BYTE)p[i * 2 + 1];
-            out[i] = be ? (wchar_t)((a << 8) | b) : (wchar_t)((b << 8) | a);
-        }
-        while (!out.empty() && out.back() == L'\0') out.pop_back();
-        return out;
-    }
-
-    // 单字节编码: 03 = UTF-8; 00 规范上是 ISO-8859-1, 但实际文件多为系统编码,
-    // 与 ID3v1 的处理保持一致按 ANSI 解
-    std::string s(p, n);
-    size_t nul = s.find('\0');
-    if (nul != std::string::npos) s.resize(nul);
-    if (s.empty()) return L"";
-    UINT cp = (enc == 0x03) ? CP_UTF8 : CP_ACP;
-    int len = MultiByteToWideChar(cp, 0, s.data(), (int)s.size(), NULL, 0);
-    if (len <= 0) return L"";
-    out.resize(len);
-    MultiByteToWideChar(cp, 0, s.data(), (int)s.size(), &out[0], len);
-    return out;
-}
-
-// 解析 ID3v2.3/2.4 标签块, 取标题(TIT2)与歌手(TPE1); 结果以 UTF-8 写回
-static void ParseId3v2(const char* tag, std::string& artist, std::string& title) {
-    if (!tag || memcmp(tag, "ID3", 3) != 0) return;
-    BYTE version = (BYTE)tag[3];
-    DWORD size = ((DWORD)(BYTE)tag[6] << 21) | ((DWORD)(BYTE)tag[7] << 14)
-               | ((DWORD)(BYTE)tag[8] << 7) | (BYTE)tag[9];
-    const char* p = tag + 10;
-    const char* end = p + size;
-
-    while (p + 10 <= end) {
-        if (p[0] == '\0') break;                       // 其后为填充
-        char id[5] = { p[0], p[1], p[2], p[3], '\0' };
-        DWORD fsz;
-        if (version >= 4)                              // v2.4: syncsafe
-            fsz = ((DWORD)(BYTE)p[4] << 21) | ((DWORD)(BYTE)p[5] << 14)
-                | ((DWORD)(BYTE)p[6] << 7) | (BYTE)p[7];
-        else                                           // v2.3: 大端
-            fsz = ((DWORD)(BYTE)p[4] << 24) | ((DWORD)(BYTE)p[5] << 16)
-                | ((DWORD)(BYTE)p[6] << 8) | (BYTE)p[7];
-        const char* data = p + 10;
-        if (fsz == 0 || data + fsz > end) break;
-
-        if (strcmp(id, "TIT2") == 0 || strcmp(id, "TPE1") == 0) {
-            std::wstring text = DecodeId3Text(data, fsz);
-            if (!text.empty()) {
-                std::string utf8 = WideToUtf8(text);
-                if (strcmp(id, "TIT2") == 0) title = utf8;
-                else                         artist = utf8;
-            }
-        }
-        p = data + fsz;
-    }
 }
 
 // 构造函数
@@ -385,7 +278,7 @@ bool AudioEngine::Load(const std::wstring& filePath) {
         m_error = MapBassError(BASS_ErrorGetCode());
         // FLAC 失败时改走 bassflac 再试一次: 它能容忍 MF 拒绝的超大/畸形元数据
         if ((m_error == AudioError::UnsupportedFormat || m_error == AudioError::UnsupportedParam)
-            && HasExtension(filePath, L".flac")) {
+            && PathUtil::HasExtension(filePath, L".flac")) {
             // 注意: 用 BASSDEF 函数指针后 NOBASSOVERLOADS 生效, 宽字符重载版不存在,
             // 故这里传窄字符串(插件名为固定 ASCII, 无影响)
             bool pluginReady = BASS_PluginLoad("bassflac.dll", 0) != 0;
@@ -724,43 +617,27 @@ PlayMode AudioEngine::CyclePlayMode() {
 std::wstring AudioEngine::GetFormattedMetadata() const {
     if (!m_stream) return L"";
 
-    std::string artist, title;
+    MetadataParser::TrackTags tags;
 
-    // --- FLAC / Ogg 的 Vorbis 注释 (UTF-8) ---
-    const char* meta = (const char*)BASS_ChannelGetTags(m_stream, BASS_TAG_OGG);
-    if (meta && *meta) {
-        while (*meta) {
-            const char* eq = strchr(meta, '=');
-            if (eq) {
-                std::string key(meta, eq - meta);
-                std::string val(eq + 1);
-                if (_stricmp(key.c_str(), "ARTIST") == 0 && artist.empty()) {
-                    artist = val;
-                } else if (_stricmp(key.c_str(), "TITLE") == 0 && title.empty()) {
-                    title = val;
-                }
-            }
-            meta += strlen(meta) + 1;
-        }
+    // FLAC / Ogg 的 Vorbis 注释 (UTF-8)
+    MetadataParser::ParseVorbis(
+        (const char*)BASS_ChannelGetTags(m_stream, BASS_TAG_OGG), tags);
+
+    // ID3v2 (MP3): TIT2/TPE1
+    if (tags.artist.empty() || tags.title.empty()) {
+        MetadataParser::ParseId3v2(
+            (const char*)BASS_ChannelGetTags(m_stream, BASS_TAG_ID3V2), tags);
     }
 
-    // --- ID3v2 (MP3): TIT2/TPE1 ---
-    if (artist.empty() || title.empty()) {
-        ParseId3v2((const char*)BASS_ChannelGetTags(m_stream, BASS_TAG_ID3V2), artist, title);
+    // ID3v1 兜底 (系统编码，中文环境下为 GBK)
+    if (tags.artist.empty() || tags.title.empty()) {
+        MetadataParser::ParseId3v1(
+            (const char*)BASS_ChannelGetTags(m_stream, BASS_TAG_ID3), tags);
     }
 
-    // --- ID3v1 兜底 (系统编码，中文环境下为 GBK) ---
-    if (artist.empty() || title.empty()) {
-        auto r = ID3Reader::Read(m_stream);
-        if (r.valid) {
-            if (artist.empty()) artist = r.artist;
-            if (title.empty())  title = r.title;
-        }
-    }
-
-    // --- 编码转换：UTF-8/ANSI → UTF-16 ---
-    std::wstring wa = Utf8OrAnsiToWide(artist);
-    std::wstring wt = Utf8OrAnsiToWide(title);
+    // 编码转换：UTF-8/ANSI → UTF-16
+    std::wstring wa = Utf8OrAnsiToWide(tags.artist);
+    std::wstring wt = Utf8OrAnsiToWide(tags.title);
 
     if (!wa.empty() && !wt.empty()) return wa + L" - " + wt;
     if (!wt.empty())  return wt;

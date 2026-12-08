@@ -79,6 +79,8 @@ set(SOURCES
     StateStore.cpp
     PlaybackController.h
     PlaybackController.cpp
+    MetadataParser.h
+    MetadataParser.cpp
     app.rc
 )
 
@@ -176,6 +178,7 @@ if (MUSICPLAYER_BUILD_TESTS)
         StateStore.cpp
         AudioEngine.cpp
         PlaybackController.cpp
+        MetadataParser.cpp
         Logger.cpp
     )
     target_include_directories(MusicPlayerTests PRIVATE

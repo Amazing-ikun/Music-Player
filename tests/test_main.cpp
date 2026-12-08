@@ -11,12 +11,15 @@
 #include "StateStore.h"
 #include "TextFile.h"
 #include "PlaybackController.h"
+#include "MetadataParser.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <string>
+#include <vector>
 #include <windows.h>
 
 namespace {
@@ -251,6 +254,106 @@ void TestStateStore() {
     RemoveTestDir(dir);
 }
 
+std::vector<char> MakeId3Frame(const char* id, const std::vector<char>& payload) {
+    std::vector<char> frame;
+    frame.insert(frame.end(), id, id + 4);
+    uint32_t size = (uint32_t)payload.size();
+    frame.push_back((char)((size >> 24) & 0xFF));
+    frame.push_back((char)((size >> 16) & 0xFF));
+    frame.push_back((char)((size >> 8) & 0xFF));
+    frame.push_back((char)(size & 0xFF));
+    frame.push_back(0);   // flags
+    frame.push_back(0);
+    frame.insert(frame.end(), payload.begin(), payload.end());
+    return frame;
+}
+
+std::vector<char> MakeId3v2Tag(uint8_t version,
+                               const std::vector<std::vector<char>>& frames) {
+    std::vector<char> body;
+    for (const auto& frame : frames)
+        body.insert(body.end(), frame.begin(), frame.end());
+
+    std::vector<char> tag = { 'I', 'D', '3', (char)version, 0, 0 };
+    uint32_t size = (uint32_t)body.size();
+    tag.push_back((char)((size >> 21) & 0x7F));
+    tag.push_back((char)((size >> 14) & 0x7F));
+    tag.push_back((char)((size >> 7) & 0x7F));
+    tag.push_back((char)(size & 0x7F));
+    tag.insert(tag.end(), body.begin(), body.end());
+    return tag;
+}
+
+void TestMetadataParser() {
+    // Vorbis comments: KEY=VALUE，以 '\0' 分隔，双 '\0' 结束
+    const char vorbis[] = "ARTIST=Artist\0TITLE=Song\0\0";
+    MetadataParser::TrackTags t;
+    MetadataParser::ParseVorbis(vorbis, t);
+    CHECK(t.artist == "Artist");
+    CHECK(t.title == "Song");
+
+    // Vorbis 不应覆盖已有字段
+    t.artist = "Keep";
+    MetadataParser::ParseVorbis(vorbis, t);
+    CHECK(t.artist == "Keep");
+
+    // ID3v2.3 UTF-8 帧
+    std::vector<char> utf8Title = { 0x03, 'S', 'o', 'n', 'g' };
+    std::vector<char> utf8Artist = { 0x03, 'A', 'r', 't', 'i', 's', 't' };
+    auto id3v23 = MakeId3v2Tag(3, {
+        MakeId3Frame("TIT2", utf8Title),
+        MakeId3Frame("TPE1", utf8Artist),
+    });
+    MetadataParser::TrackTags t2;
+    CHECK(MetadataParser::ParseId3v2(id3v23.data(), t2));
+    CHECK(t2.title == "Song");
+    CHECK(t2.artist == "Artist");
+
+    // ID3v2.4 UTF-16LE (带 BOM)
+    std::vector<char> utf16Title = {
+        0x01, (char)0xFF, (char)0xFE,
+        'S', 0, 'o', 0, 'n', 0, 'g', 0
+    };
+    auto id3v24 = MakeId3v2Tag(4, { MakeId3Frame("TIT2", utf16Title) });
+    MetadataParser::TrackTags t3;
+    CHECK(MetadataParser::ParseId3v2(id3v24.data(), t3));
+    CHECK(t3.title == "Song");
+
+    // ID3v2.3 UTF-16BE (无 BOM, 编码 0x02)
+    std::vector<char> utf16beTitle = {
+        0x02, 0, 'S', 0, 'o', 0, 'n', 0, 'g'
+    };
+    auto id3v23be = MakeId3v2Tag(3, { MakeId3Frame("TIT2", utf16beTitle) });
+    MetadataParser::TrackTags t4;
+    CHECK(MetadataParser::ParseId3v2(id3v23be.data(), t4));
+    CHECK(t4.title == "Song");
+
+    // 无效头
+    char bad[10] = { 'X', 'X', 'X', 3, 0, 0, 0, 0, 0, 0 };
+    CHECK(!MetadataParser::ParseId3v2(bad, t4));
+
+    // ID3v1: TAG + 标题(30) + 歌手(30)
+    std::vector<char> id3v1(128, ' ');
+    memcpy(id3v1.data(), "TAG", 3);
+    memcpy(id3v1.data() + 3, "Song", 4);
+    memcpy(id3v1.data() + 33, "Artist", 6);
+    MetadataParser::TrackTags t5;
+    CHECK(MetadataParser::ParseId3v1(id3v1.data(), t5));
+    CHECK(t5.title == "Song");
+    CHECK(t5.artist == "Artist");
+
+    // ID3v1 只填空字段, 不覆盖已有标签
+    t5.artist = "Keep";
+    t5.title.clear();
+    CHECK(MetadataParser::ParseId3v1(id3v1.data(), t5));
+    CHECK(t5.artist == "Keep");
+    CHECK(t5.title == "Song");
+
+    // 无效 ID3v1
+    char notTag[4] = { 'X', 'X', 'X', 0 };
+    CHECK(!MetadataParser::ParseId3v1(notTag, t5));
+}
+
 void TestPlaybackControllerState() {
     AudioEngine audio;
     PlaylistManager playlist;
@@ -333,6 +436,7 @@ int main() {
     TestPathUtil();
     TestAudioExtension();
     TestStateStore();
+    TestMetadataParser();
     TestPlaybackControllerState();
     TestStatsExport();
 

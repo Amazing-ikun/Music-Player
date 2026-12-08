@@ -37,8 +37,9 @@ Data/
 # Claude
 .claude/
 
-# 本地架构审查文档 (不提交)
+# 本地架构审查与更新计划文档 (不提交)
 MusicPlayer架构审查.md
+更新计划.md
 
 # BASS SDK — 第三方专有软件, 不在本仓库中分发, 需自行从 un4seen.com 下载
 # 见 README.md; bass/ 是 CMake 期望的放置位置

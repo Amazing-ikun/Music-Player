@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #include "Hotkey.h"
 #include <cstdio>
+#include <cstdlib>
 
 const char* HK_KEY_NAMES[7] = {
     "playpause", "prev", "next", "volup", "voldn", "restore", "minimize"
@@ -20,14 +21,27 @@ static const struct { int vk; const wchar_t* name; } VK_NAMES[] = {
 };
 
 static std::wstring VkToName(int vk) {
-    for (auto& e : VK_NAMES) { if (e.vk == vk) return e.name; }
+    for (auto& e : VK_NAMES) {
+        if (!e.name) break;              // 哨兵项 name 为 nullptr, 不能参与比较
+        if (e.vk == vk) return e.name;
+    }
     if (vk >= '0' && vk <= '9') return std::wstring(1, (wchar_t)vk);
     if (vk >= 'A' && vk <= 'Z') return std::wstring(1, (wchar_t)vk);
     wchar_t buf[16]; swprintf(buf, 16, L"VK_%d", vk); return buf;
 }
 
 static int NameToVk(const std::wstring& name) {
-    for (auto& e : VK_NAMES) { if (name == e.name) return e.vk; }
+    for (auto& e : VK_NAMES) {
+        if (!e.name) break;              // 哨兵项 name 为 nullptr, 不能参与比较
+        if (name == e.name) return e.vk;
+    }
+    // VkToName 对未列入名称表的虚拟键输出 "VK_<十进制>", 这里必须能解回来,
+    // 否则 F1~F12 等自定义快捷键保存后重启会静默丢失。
+    if (name.size() > 3 && name.compare(0, 3, L"VK_") == 0) {
+        wchar_t* end = nullptr;
+        long v = wcstol(name.c_str() + 3, &end, 10);
+        if (end && *end == L'\0' && v > 0 && v < 256) return (int)v;
+    }
     if (name.size() == 1) {
         wchar_t c = name[0];
         if (c >= '0' && c <= '9') return (int)c;

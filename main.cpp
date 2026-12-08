@@ -36,6 +36,7 @@
 #include "PathUtil.h"
 #include "StateStore.h"
 #include "PlaybackController.h"
+#include "PlaylistView.h"
 #include "TimeFormat.h"
 #include <chrono>
 
@@ -45,40 +46,14 @@ namespace {
     constexpr int MIN_W = 680;
     constexpr int MIN_H = 400;
     constexpr int SEEK_RES = 10000;
-    constexpr int LV_ROW_HEIGHT = 36;
-}
-
-static const wchar_t* COL_LABELS[4] = { L"#", L"标题", L"专辑", L"时长" };
-// 列宽: # / 标题 / 专辑 / 时长; 标题列为自适应列(在 LayoutControls 中随窗口宽度伸缩), 其余为固定值
-static const int COL_WIDTHS[4] = { 40, 280, 180, 80 };
-
-// Hotkey key names by array position (0-6)
-// Pure search logic: check if song text fields match a query
-static bool SearchMatchesText(const std::wstring& query,
-                               const std::wstring& title,
-                               const std::wstring& artist,
-                               const std::wstring& album) {
-    if (title.empty() && artist.empty() && album.empty())
-        return true;
-    if (query.empty()) return true;
-
-    std::wstring q = query;
-    for (auto& c : q) c = towlower(c);
-
-    auto contains = [&](const std::wstring& s) -> bool {
-        std::wstring ls = s;
-        for (auto& c : ls) c = towlower(c);
-        return ls.find(q) != std::wstring::npos;
-    };
-    return contains(title) || contains(artist) || contains(album);
 }
 
 // MainWindow
-class MainWindow : public PlaybackListener {
+class MainWindow : public PlaybackListener, public PlaylistViewListener {
 public:
     MainWindow()
         : m_hwnd(NULL), m_hInst(NULL)
-        , m_playlistLV(NULL), m_searchEdit(NULL)
+        , m_searchEdit(NULL)
         , m_btnPrev(NULL), m_btnPlay(NULL), m_btnNext(NULL), m_btnMode(NULL), m_btnLocate(NULL)
         , m_btnRestart(NULL)
         , m_btnMute(NULL)
@@ -86,9 +61,9 @@ public:
         , m_trackSeek(NULL), m_sliderVol(NULL), m_staticVolPct(NULL)
         , m_staticTime(NULL), m_staticSong(NULL)
         , m_playback(m_audio, m_playlist)
+        , m_playlistView(m_playlist)
         , m_lastVol(80)
         , m_userDraggingSeek(false)
-        , m_sortColumn(-1), m_sortAscending(true)
         , m_taskbarCreatedMsg(0)
         , m_trayReaddAttempts(0), m_trayReaddActive(false)
         , m_ctrlPanel(NULL)
@@ -145,7 +120,6 @@ private:
     // ---- Controls ----
     HWND m_hwnd;
     HINSTANCE m_hInst;
-    HWND m_playlistLV;
     HWND m_searchEdit;
     HWND m_btnPrev, m_btnPlay, m_btnNext, m_btnMode, m_btnLocate, m_btnRestart;
     HWND m_btnMute;
@@ -158,11 +132,9 @@ private:
     AudioEngine      m_audio;
     PlaylistManager  m_playlist;
     PlaybackController m_playback;
+    PlaylistView       m_playlistView;
     int              m_lastVol;   // volume restored on unmute
     bool             m_userDraggingSeek;
-    int              m_sortColumn;
-    bool             m_sortAscending;
-    std::vector<int> m_filterMap;  // display row → playlist index
 
     // ---- Settings / Tray ----
     Settings m_settings;
@@ -314,7 +286,7 @@ private:
                         (int)m_audio.IsPlaying(), (int)m_audio.IsPaused(), (int)m_audio.IsLoaded());
                 }
                 return TRUE;
-            case WM_NOTIFY:            return OnNotify(wp, lp);
+            case WM_NOTIFY:            m_playlistView.HandleNotify(lp); return 0;
             case WM_CTLCOLORSTATIC: {
                 HWND hCtrl = (HWND)lp;
                 if (hCtrl == m_ctrlPanel || hCtrl == m_staticVolPct ||
@@ -385,6 +357,7 @@ private:
         InitCommonControlsEx(&icc);
         CreateMenuBar();
         CreateControls();
+        m_playlistView.SetListener(this);
 
         if (!m_audio.Initialize(m_hwnd)) {
             // BASS 是运行时加载的, 错误信息里已说明缺哪个 DLL 以及去哪下载
@@ -542,25 +515,7 @@ private:
         SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
         m_hFont = CreateFontIndirectW(&ncm.lfMenuFont);
 
-        m_playlistLV = CreateWindowExW(0, WC_LISTVIEWW, NULL,
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER |
-            LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL,
-            0, 0, 0, 0, m_hwnd, (HMENU)IDC_PLAYLIST, m_hInst, NULL);
-
-        ListView_SetExtendedListViewStyle(m_playlistLV,
-            LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT | LVS_EX_HEADERDRAGDROP);
-
-        HIMAGELIST himl = ImageList_Create(1, LV_ROW_HEIGHT, ILC_COLOR32, 1, 1);
-        ListView_SetImageList(m_playlistLV, himl, LVSIL_SMALL);
-
-        LVCOLUMNW lc = {};
-        lc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
-        lc.fmt  = LVCFMT_LEFT;
-        for (int i = 0; i < 4; i++) {
-            lc.cx = COL_WIDTHS[i];
-            lc.pszText = (LPWSTR)COL_LABELS[i];
-            ListView_InsertColumn(m_playlistLV, i, &lc);
-        }
+        m_playlistView.Create(m_hwnd, m_hInst);
 
         // ---- Search ----
         CreateWindowExW(0, L"STATIC", L"搜索:",
@@ -637,7 +592,7 @@ private:
                         m_sliderVol, m_trackSeek, m_staticVolPct,
                         m_staticTime, m_staticSong };
         for (auto c : ctls) SendMessageW(c, WM_SETFONT, (WPARAM)m_hFont, TRUE);
-        SendMessageW(m_playlistLV, WM_SETFONT, (WPARAM)m_hFont, TRUE);
+        m_playlistView.SetFont(m_hFont);
 
         LayoutControls();
     }
@@ -666,17 +621,7 @@ private:
             SendMessageW(m_searchEdit, WM_SETFONT, (WPARAM)m_hFont, TRUE);
         }
 
-        // Listview
-        SetWindowPos(m_playlistLV, NULL, M, lvY, w - 2 * M, listH, SWP_NOZORDER);
-
-        // 标题列(索引 1)自适应填满剩余宽度, # / 专辑 / 时长保持固定
-        {
-            RECT lvrc;
-            GetClientRect(m_playlistLV, &lvrc);
-            int titleW = (lvrc.right - lvrc.left) - (COL_WIDTHS[0] + COL_WIDTHS[2] + COL_WIDTHS[3]);
-            if (titleW < 120) titleW = 120;
-            ListView_SetColumnWidth(m_playlistLV, 1, titleW);
-        }
+        m_playlistView.Layout(M, lvY, w - 2 * M, listH);
 
         // Control panel at bottom (created before buttons, so naturally behind them)
         SetWindowPos(m_ctrlPanel, NULL, 0, panelY, w, ctrlPanelH, SWP_NOZORDER);
@@ -889,35 +834,29 @@ private:
         UpdateVolLabel();
     }
 
-    // WM_NOTIFY
-    LRESULT OnNotify(WPARAM, LPARAM lp) {
-        LPNMHDR nmh = (LPNMHDR)lp;
-        if (nmh->hwndFrom == m_playlistLV) {
-            switch (nmh->code) {
-                case LVN_COLUMNCLICK: {
-                    LPNMLISTVIEW lv = (LPNMLISTVIEW)lp;
-                    OnLVColumnClick(lv->iSubItem);
-                    return 0;
-                }
-                case NM_DBLCLK: {
-                    LPNMITEMACTIVATE ia = (LPNMITEMACTIVATE)lp;
-                    if (ia->iItem >= 0 && ia->iItem < (int)m_filterMap.size()) {
-                        m_playback.PlayFromList(m_filterMap[ia->iItem]);
-                    }
-                    return 0;
-                }
-                case NM_RCLICK: {
-                    LPNMITEMACTIVATE ia = (LPNMITEMACTIVATE)lp;
-                    int row = ia->iItem;
-                    if (row < 0 || row >= (int)m_filterMap.size()) return 0;
-                    int songIdx = m_filterMap[row];
+    // ---- PlaylistViewListener ----
+    void OnPlaylistItemActivated(int playlistIndex) override {
+        m_playback.PlayFromList(playlistIndex);
+    }
 
-                    ListView_SetItemState(m_playlistLV, row,
-                        LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    void OnPlaylistColumnClicked(int column) override {
+        std::wstring curPath;
+        int curIndex = m_playback.CurrentIndex();
+        if (curIndex >= 0 && curIndex < m_playlist.GetCount())
+            curPath = m_playlist.GetFile(curIndex);
 
-                    POINT pt;
-                    GetCursorPos(&pt);
+        m_playlistView.ApplyColumnClick(column);
 
+        if (!curPath.empty()) {
+            m_playback.RemapCurrentIndex(curPath);
+            m_playlistView.SelectPlaylistIndex(m_playback.CurrentIndex());
+        }
+    }
+
+    void OnPlaylistRefreshStarting() override { ApplyDurationCache(); }
+    void OnPlaylistRefreshed() override { RebuildDurationScanQueue(); }
+
+    void OnPlaylistContextMenu(int songIdx, POINT pt) override {
                     const std::wstring& path = m_playlist.GetFile(songIdx);
 
                     HMENU hMenu = CreatePopupMenu();
@@ -986,9 +925,8 @@ private:
                                     KillTimer(m_hwnd, TIMER_ID_SEEK);
                                     StopListening();
                                 }
-                                RebuildFilter();
-                                RefreshPlaylistUI();
-                                UpdatePlaylistSelection();
+                                m_playlistView.Refresh();
+                                m_playlistView.SelectPlaylistIndex(m_playback.CurrentIndex());
                                 UpdateUI();
                                 UpdateUndoMenuState();
                                 UpdateTrayTip();  // 若移除的正是当前歌曲, 托盘需同步清掉
@@ -1023,48 +961,6 @@ private:
                                 break;
                         }
                     }
-                    return 0;
-                }
-            }
-        }
-        return 0;
-    }
-
-    // Sort
-    void UpdateColumnHeaders(int activeColumn) {
-        for (int i = 0; i < 4; i++) {
-            std::wstring label = COL_LABELS[i];
-            if (i == activeColumn)
-                label += m_sortAscending ? L" ▲" : L" ▼";
-            LVCOLUMNW lc = {};
-            lc.mask = LVCF_TEXT;
-            lc.pszText = &label[0];
-            ListView_SetColumn(m_playlistLV, i, &lc);
-        }
-    }
-
-    void OnLVColumnClick(int column) {
-        if (column == m_sortColumn)
-            m_sortAscending = !m_sortAscending;
-        else {
-            m_sortColumn = column;
-            m_sortAscending = (column != 3);
-        }
-
-        std::wstring curPath;
-        int curIndex = m_playback.CurrentIndex();
-        if (curIndex >= 0 && curIndex < m_playlist.GetCount())
-            curPath = m_playlist.GetFile(curIndex);
-
-        m_playlist.Sort(column, m_sortAscending);
-        UpdateColumnHeaders(column);
-
-        RefreshPlaylistUI();
-
-        if (!curPath.empty()) {
-            m_playback.RemapCurrentIndex(curPath);
-            UpdatePlaylistSelection();
-        }
     }
 
     // Timer
@@ -1118,7 +1014,7 @@ private:
         m_playCount[path]++;
 
         UpdateUI();
-        UpdatePlaylistSelection();
+        m_playlistView.SelectPlaylistIndex(index);
 
         double len = m_audio.GetLength();
         std::wstring meta = m_audio.GetFormattedMetadata();
@@ -1134,7 +1030,7 @@ private:
         // 播放已知时长, 写入缓存供下次启动直接恢复
         if (len > 0)
             m_durationCache.Put(path, len);
-        UpdateLVItemForPlaylistIndex(index);
+        m_playlistView.UpdateRow(index);
 
         UpdateNowPlayingStatus(index);
         SetTimer(m_hwnd, TIMER_ID_SEEK, 500, NULL);
@@ -1191,7 +1087,7 @@ private:
 
     void OnPlaybackRestored(int index, bool playing) override {
         UpdateUI();
-        UpdatePlaylistSelection();
+        m_playlistView.SelectPlaylistIndex(index);
         if (playing) {
             StartListening();
             UpdateNowPlayingStatus(index);
@@ -1237,10 +1133,8 @@ private:
 
             SaveLastFolder(path);
             m_playlist.ScanFolder(path);
-            m_sortColumn = 1;
-            m_sortAscending = true;
-            UpdateColumnHeaders(1);
-            RefreshPlaylistUI();
+            m_playlistView.SetSortState(1, true);
+            m_playlistView.Refresh();
 
             m_playback.EnsureShuffleValid();
 
@@ -1309,12 +1203,10 @@ private:
             if (curIndex >= 0 && curIndex < m_playlist.GetCount())
                 curPath = m_playlist.GetFile(curIndex);
             m_playlist.Sort(1, true);
-            m_sortColumn = 1;
-            m_sortAscending = true;
-            UpdateColumnHeaders(1);
+            m_playlistView.SetSortState(1, true);
             m_playback.OnPlaylistReordered(curPath);
-            RefreshPlaylistUI();
-            UpdatePlaylistSelection();
+            m_playlistView.Refresh();
+            m_playlistView.SelectPlaylistIndex(m_playback.CurrentIndex());
             if (!hadItems) m_playback.PlayAt(0);
             else {
                 SetWindowTextW(m_staticSong,
@@ -1457,9 +1349,8 @@ private:
         m_playlist.InsertAt(m_undoIndex, m_undoSong);
         m_playback.OnSongInserted(m_undoIndex);
         m_undoValid = false;
-        RebuildFilter();
-        RefreshPlaylistUI();
-        UpdatePlaylistSelection();
+        m_playlistView.Refresh();
+        m_playlistView.SelectPlaylistIndex(m_playback.CurrentIndex());
         UpdateUndoMenuState();
     }
 
@@ -1488,41 +1379,13 @@ private:
 
 
     // Search / Filter
-    
-    bool SearchMatches(int playlistIdx) {
-        const auto& song = m_playlist.GetSong(playlistIdx);
-        if (!m_searchEdit) return true;
-        wchar_t searchBuf[256] = {};
-        GetWindowTextW(m_searchEdit, searchBuf, 256);
-        return SearchMatchesText(searchBuf, song.title, song.artist, song.album);
-    }
-
-    void RebuildFilter() {
-        m_filterMap.clear();
-        m_filterMap.reserve(m_playlist.GetCount());
-        for (int i = 0; i < m_playlist.GetCount(); i++) {
-            m_filterMap.push_back(i);
-        }
-        if (m_searchEdit) {
-            wchar_t searchBuf[256] = {};
-            GetWindowTextW(m_searchEdit, searchBuf, 256);
-            if (searchBuf[0] != L'\0') {
-                std::vector<int> filtered;
-                for (int idx : m_filterMap) {
-                    if (SearchMatches(idx)) filtered.push_back(idx);
-                }
-                m_filterMap.swap(filtered);
-            }
-        }
-    }
-
     void OnSearchChanged() {
-        RebuildFilter();
-        RefreshPlaylistUI();
+        wchar_t searchBuf[256] = {};
+        if (m_searchEdit) GetWindowTextW(m_searchEdit, searchBuf, 256);
+        m_playlistView.SetFilterQuery(searchBuf);
         // Try to keep current song selected if visible
-        if (m_playback.CurrentIndex() >= 0) {
-            UpdatePlaylistSelection();
-        }
+        if (m_playback.CurrentIndex() >= 0)
+            m_playlistView.SelectPlaylistIndex(m_playback.CurrentIndex());
     }
 
     
@@ -1671,17 +1534,7 @@ private:
     }
 
     void LocateCurrentSong() {
-        int current = m_playback.CurrentIndex();
-        if (current < 0 || current >= m_playlist.GetCount()) return;
-        for (int i = 0; i < (int)m_filterMap.size(); i++) {
-            if (m_filterMap[i] == current) {
-                ListView_SetItemState(m_playlistLV, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-                ListView_SetItemState(m_playlistLV, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-                ListView_EnsureVisible(m_playlistLV, i, FALSE);
-                UpdatePlaylistSelection();
-                break;
-            }
-        }
+        m_playlistView.SelectPlaylistIndex(m_playback.CurrentIndex());
     }
 
 
@@ -1719,75 +1572,6 @@ private:
         double pos = m_audio.GetPosition();
         SetWindowTextW(m_staticTime,
             (FormatTime(pos) + L" / " + FormatTime(len)).c_str());
-    }
-
-    void UpdatePlaylistSelection() {
-        int displayIdx = -1;
-        for (int i = 0; i < (int)m_filterMap.size(); i++) {
-            if (m_filterMap[i] == m_playback.CurrentIndex()) { displayIdx = i; break; }
-        }
-        if (displayIdx >= 0) {
-            ListView_SetItemState(m_playlistLV, displayIdx,
-                LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-            ListView_EnsureVisible(m_playlistLV, displayIdx, FALSE);
-        }
-    }
-
-    void UpdateLVItem(int displayIdx) {
-        if (displayIdx < 0 || displayIdx >= (int)m_filterMap.size()) return;
-        int playlistIdx = m_filterMap[displayIdx];
-        const auto& song = m_playlist.GetSong(playlistIdx);
-
-        wchar_t num[16];
-        swprintf(num, 16, L"%d", displayIdx + 1);
-        ListView_SetItemText(m_playlistLV, displayIdx, 0, num);
-
-        std::wstring display = song.title;
-        if (!song.artist.empty())
-            display = song.title + L" - " + song.artist;
-        ListView_SetItemText(m_playlistLV, displayIdx, 1, &display[0]);
-
-        std::wstring alb = song.album.empty() ? L"" : song.album;
-        ListView_SetItemText(m_playlistLV, displayIdx, 2, &alb[0]);
-
-        std::wstring dur = FormatDuration(song.duration);
-        ListView_SetItemText(m_playlistLV, displayIdx, 3, &dur[0]);
-    }
-
-    void RefreshPlaylistUI() {
-        // 先应用缓存时长到数据模型, 再渲染列表行; 否则 UpdateLVItem 读到 0 会一直显示 --:--
-        ApplyDurationCache();
-
-        SendMessageW(m_playlistLV, WM_SETREDRAW, FALSE, 0);
-        ListView_DeleteAllItems(m_playlistLV);
-
-        RebuildFilter();
-
-        LVITEMW li = {};
-        li.mask = LVIF_TEXT;
-        for (int i = 0; i < (int)m_filterMap.size(); i++) {
-            li.iItem = i;
-            ListView_InsertItem(m_playlistLV, &li);
-            UpdateLVItem(i);
-        }
-
-        if (m_sortColumn >= 0) {
-            for (int i = 0; i < 4; i++) {
-                std::wstring label = COL_LABELS[i];
-                if (i == m_sortColumn)
-                    label += m_sortAscending ? L" ▲" : L" ▼";
-                LVCOLUMNW lc = {};
-                lc.mask = LVCF_TEXT;
-                lc.pszText = &label[0];
-                ListView_SetColumn(m_playlistLV, i, &lc);
-            }
-        }
-
-        SendMessageW(m_playlistLV, WM_SETREDRAW, TRUE, 0);
-        InvalidateRect(m_playlistLV, NULL, TRUE);
-
-        // 将真正未知时长 (未命中缓存) 的歌曲入队渐进扫描
-        RebuildDurationScanQueue();
     }
 
     // ---- Duration cache (Data\durations.mpdf) & progressive scan ----
@@ -1829,12 +1613,6 @@ private:
         SetTimer(m_hwnd, TIMER_ID_DURATION_SCAN, 500, NULL);
     }
 
-    void UpdateLVItemForPlaylistIndex(int idx) {
-        for (int di = 0; di < (int)m_filterMap.size(); di++) {
-            if (m_filterMap[di] == idx) { UpdateLVItem(di); break; }
-        }
-    }
-
     // 每个 tick 探测一个文件, 成功后更新该行时长并写缓存
     void OnTimerDurationScan() {
         if (m_pendingDurationScan.empty()) {
@@ -1861,7 +1639,7 @@ private:
                 needProbe = false;
                 if (song.duration <= 0) {
                     song.duration = cached;
-                    UpdateLVItemForPlaylistIndex(idx);
+                    m_playlistView.UpdateRow(idx);
                 }
             }
         } else if (song.duration > 0) {
@@ -1873,7 +1651,7 @@ private:
             if (dur > 0) {
                 song.duration = dur;
                 m_durationCache.Put(song.filePath, dur);
-                UpdateLVItemForPlaylistIndex(idx);
+                m_playlistView.UpdateRow(idx);
             }
         }
 
@@ -2126,10 +1904,9 @@ private:
         bool loaded = !m_playlist.IsEmpty();
         if (loaded) {
             m_playlist.Sort(1, true);
-            m_sortColumn = 1;
-            m_sortAscending = true;
+            m_playlistView.SetSortState(1, true);
         }
-        RefreshPlaylistUI();
+        m_playlistView.Refresh();
         if (loaded)
             SetWindowTextW(m_staticSong,
                 (L"已加载 " + std::to_wstring(m_playlist.GetCount()) + L" 首歌曲").c_str());
@@ -2152,9 +1929,8 @@ private:
         }
         m_playback.ClearHistory();
         m_playlist.ScanFolder(folder);
-        m_sortColumn = 1;
-        m_sortAscending = true;
-        RefreshPlaylistUI();
+        m_playlistView.SetSortState(1, true);
+        m_playlistView.Refresh();
         if (m_playlist.IsEmpty()) return false;
         SetWindowTextW(m_staticSong,
             (L"已加载 " + std::to_wstring(m_playlist.GetCount()) + L" 首歌曲").c_str());

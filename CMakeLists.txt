@@ -80,6 +80,8 @@ set(SOURCES
     PlaybackController.h
     PlaybackController.cpp
     PlayMode.h
+    PlaylistView.h
+    PlaylistView.cpp
     MetadataParser.h
     MetadataParser.cpp
     LoudnessCache.h

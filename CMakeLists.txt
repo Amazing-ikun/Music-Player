@@ -42,79 +42,105 @@ endif()
 include_directories("${BASS_DIR}/include")
 link_directories("${BASS_LIB_DIR}")
 
+# 模块目录同时作为头文件搜索路径, 源文件之间继续使用裸文件名 include
+set(MUSICPLAYER_INCLUDE_DIRS
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/app
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/audio
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/playback
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/playlist
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/lyrics
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/settings
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/infra
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ui
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ui/dialogs
+)
+
 # Sources
 set(SOURCES
-    main.cpp
-    AudioEngine.h
-    AudioEngine.cpp
-    PlaylistManager.h
-    PlaylistManager.cpp
-    ListeningHistory.h
-    ListeningHistory.cpp
-    LyricParser.h
-    LyricParser.cpp
-    LyricWindow.h
-    LyricWindow.cpp
-    LyricsController.h
-    LyricsController.cpp
-    DurationCache.h
-    DurationCache.cpp
-    DurationScanService.h
-    DurationScanService.cpp
-    Settings.h
-    Settings.cpp
-    TrayIcon.h
-    TrayIcon.cpp
-    TrayController.h
-    TrayController.cpp
-    Dialogs.h
-    StatsDialog.cpp
-    Hotkey.h
-    Hotkey.cpp
-    TextFile.h
-    TextFile.cpp
-    Logger.h
-    Logger.cpp
-    PathUtil.h
-    PathUtil.cpp
-    AppInfo.h
-    AppInfo.cpp
-    StateStore.h
-    StateStore.cpp
-    PlaybackController.h
-    PlaybackController.cpp
-    PlayMode.h
-    PlaylistView.h
-    PlaylistView.cpp
-    MetadataParser.h
-    MetadataParser.cpp
-    LoudnessCache.h
-    LoudnessCache.cpp
-    LoudnessAnalyzer.h
-    LoudnessAnalyzer.cpp
-    DialogHost.h
-    DialogHost.cpp
-    SpeedDialog.cpp
-    LyricsSettingsDialog.cpp
-    AboutDialog.cpp
-    HotkeyDialog.cpp
-    TimeFormat.h
-    TimeFormat.cpp
-    app.rc
+    src/main.cpp
+
+    src/app/AppInfo.h
+    src/app/AppInfo.cpp
+    src/app/Resource.h
+    src/app/app.rc
+
+    src/audio/AudioEngine.h
+    src/audio/AudioEngine.cpp
+    src/audio/MetadataParser.h
+    src/audio/MetadataParser.cpp
+    src/audio/LoudnessCache.h
+    src/audio/LoudnessCache.cpp
+    src/audio/LoudnessAnalyzer.h
+    src/audio/LoudnessAnalyzer.cpp
+
+    src/playback/PlaybackController.h
+    src/playback/PlaybackController.cpp
+    src/playback/PlayMode.h
+    src/playback/ListeningHistory.h
+    src/playback/ListeningHistory.cpp
+
+    src/playlist/PlaylistManager.h
+    src/playlist/PlaylistManager.cpp
+    src/playlist/PlaylistView.h
+    src/playlist/PlaylistView.cpp
+    src/playlist/DurationCache.h
+    src/playlist/DurationCache.cpp
+    src/playlist/DurationScanService.h
+    src/playlist/DurationScanService.cpp
+
+    src/lyrics/LyricParser.h
+    src/lyrics/LyricParser.cpp
+    src/lyrics/LyricWindow.h
+    src/lyrics/LyricWindow.cpp
+    src/lyrics/LyricsController.h
+    src/lyrics/LyricsController.cpp
+
+    src/settings/Settings.h
+    src/settings/Settings.cpp
+    src/settings/StateStore.h
+    src/settings/StateStore.cpp
+    src/settings/Hotkey.h
+    src/settings/Hotkey.cpp
+
+    src/infra/Logger.h
+    src/infra/Logger.cpp
+    src/infra/PathUtil.h
+    src/infra/PathUtil.cpp
+    src/infra/TimeFormat.h
+    src/infra/TimeFormat.cpp
+    src/infra/TextFile.h
+    src/infra/TextFile.cpp
+
+    src/ui/TrayIcon.h
+    src/ui/TrayIcon.cpp
+    src/ui/TrayController.h
+    src/ui/TrayController.cpp
+
+    src/ui/dialogs/Dialogs.h
+    src/ui/dialogs/DialogHost.h
+    src/ui/dialogs/DialogHost.cpp
+    src/ui/dialogs/SpeedDialog.cpp
+    src/ui/dialogs/LyricsSettingsDialog.cpp
+    src/ui/dialogs/AboutDialog.cpp
+    src/ui/dialogs/StatsDialog.cpp
+    src/ui/dialogs/HotkeyDialog.cpp
 )
 
 # 单一版本源: Version.h.in → <build>/Version.h, 供 app.rc 与 AppInfo.cpp 共用
 configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/Version.h.in"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/app/Version.h.in"
     "${CMAKE_CURRENT_BINARY_DIR}/Version.h"
     @ONLY)
 
-add_executable(MusicPlayer WIN32 ${SOURCES} icon.ico)
-target_include_directories(MusicPlayer PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+add_executable(MusicPlayer WIN32 ${SOURCES} src/app/icon.ico)
+target_include_directories(MusicPlayer PRIVATE
+    ${MUSICPLAYER_INCLUDE_DIRS}
+    ${CMAKE_CURRENT_BINARY_DIR})
 
-# Ensure resource recompilation when icon changes
-set_source_files_properties(app.rc PROPERTIES OBJECT_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/icon.ico;${CMAKE_CURRENT_BINARY_DIR}/Version.h")
+# Ensure resource recompilation when icon/version changes
+set_source_files_properties(src/app/app.rc PROPERTIES OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/app/icon.ico;${CMAKE_CURRENT_BINARY_DIR}/Version.h")
 
 # MSVC: UTF-8 source encoding (supports Chinese chars in string literals)
 if (MSVC)
@@ -187,28 +213,28 @@ if (MUSICPLAYER_BUILD_TESTS)
     enable_testing()
     add_executable(MusicPlayerTests
         tests/test_main.cpp
-        Settings.cpp
-        Hotkey.cpp
-        PlaylistManager.cpp
-        ListeningHistory.cpp
-        TextFile.cpp
-        PathUtil.cpp
-        AppInfo.cpp
-        StateStore.cpp
-        AudioEngine.cpp
-        PlaybackController.cpp
-        MetadataParser.cpp
-        LoudnessCache.cpp
-        LoudnessAnalyzer.cpp
-        Logger.cpp
-        TimeFormat.cpp
-        TrayIcon.cpp
-        TrayController.cpp
-        DurationCache.cpp
-        DurationScanService.cpp
+        src/settings/Settings.cpp
+        src/settings/Hotkey.cpp
+        src/settings/StateStore.cpp
+        src/playlist/PlaylistManager.cpp
+        src/playlist/DurationCache.cpp
+        src/playlist/DurationScanService.cpp
+        src/playback/ListeningHistory.cpp
+        src/playback/PlaybackController.cpp
+        src/audio/AudioEngine.cpp
+        src/audio/MetadataParser.cpp
+        src/audio/LoudnessCache.cpp
+        src/audio/LoudnessAnalyzer.cpp
+        src/infra/TextFile.cpp
+        src/infra/PathUtil.cpp
+        src/infra/Logger.cpp
+        src/infra/TimeFormat.cpp
+        src/app/AppInfo.cpp
+        src/ui/TrayIcon.cpp
+        src/ui/TrayController.cpp
     )
     target_include_directories(MusicPlayerTests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${MUSICPLAYER_INCLUDE_DIRS}
         ${CMAKE_CURRENT_BINARY_DIR})
     target_link_libraries(MusicPlayerTests PRIVATE
         winmm comctl32 ole32 shell32 user32 gdi32 gdiplus oleaut32)

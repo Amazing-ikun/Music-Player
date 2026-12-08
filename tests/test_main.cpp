@@ -9,6 +9,7 @@
 #include "AppInfo.h"
 #include "StateStore.h"
 #include "TextFile.h"
+#include "PlaybackController.h"
 
 #include <algorithm>
 #include <cmath>
@@ -238,6 +239,44 @@ void TestStateStore() {
     RemoveTestDir(dir);
 }
 
+void TestPlaybackControllerState() {
+    AudioEngine audio;
+    PlaylistManager playlist;
+    playlist.AddFile(L"a.mp3");
+    playlist.AddFile(L"b.mp3");
+    playlist.AddFile(L"c.mp3");
+
+    PlaybackController playback(audio, playlist);
+    CHECK(playback.CurrentIndex() == -1);
+    CHECK(playback.Mode() == PlayMode::Sequential);
+
+    playback.CycleMode();
+    CHECK(playback.Mode() == PlayMode::RepeatOne);
+    playback.CycleMode();
+    CHECK(playback.Mode() == PlayMode::Shuffle);
+    playback.CycleMode();
+    CHECK(playback.Mode() == PlayMode::Sequential);
+
+    playback.SetMode(PlayMode::Shuffle);
+    CHECK(playback.Mode() == PlayMode::Shuffle);
+    playback.SetMode(PlayMode::Sequential);
+
+    playback.ScheduleNext(2);
+    CHECK(playback.NextScheduled() == 2);
+
+    playlist.RemoveAt(0);
+    CHECK(!playback.OnSongRemoved(0));      // 当前下标为 -1, 没有移除"正在播放"的歌
+    CHECK(playback.NextScheduled() == 1);   // 预约下标随删除前移
+
+    playlist.InsertAt(0, SongInfo{ L"a.mp3", L"a", L"", L"", 0.0 });
+    playback.OnSongInserted(0);
+    CHECK(playback.NextScheduled() == 2);   // 撤销插入后预约下标恢复
+
+    playback.Reset();
+    CHECK(playback.CurrentIndex() == -1);
+    CHECK(playback.NextScheduled() == -1);
+}
+
 void TestStatsExport() {
     StatsExportData data;
     data.dailyRecords.push_back({ L"2026-12-08", L"周一", 125.0 });
@@ -282,6 +321,7 @@ int main() {
     TestPathUtil();
     TestAudioExtension();
     TestStateStore();
+    TestPlaybackControllerState();
     TestStatsExport();
 
     std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);

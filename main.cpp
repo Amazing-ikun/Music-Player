@@ -35,6 +35,7 @@
 #include "Logger.h"
 #include "PathUtil.h"
 #include "StateStore.h"
+#include "PlaybackController.h"
 #include <chrono>
 
 namespace {
@@ -89,7 +90,7 @@ static bool SearchMatchesText(const std::wstring& query,
 }
 
 // MainWindow
-class MainWindow {
+class MainWindow : public PlaybackListener {
 public:
     MainWindow()
         : m_hwnd(NULL), m_hInst(NULL)
@@ -99,15 +100,15 @@ public:
         , m_btnMute(NULL)
         , m_btnLyrics(NULL)
         , m_trackSeek(NULL), m_sliderVol(NULL), m_staticVolPct(NULL)
-        , m_lastVol(80)
         , m_staticTime(NULL), m_staticSong(NULL)
-        , m_currentIndex(-1), m_userDraggingSeek(false)
+        , m_playback(m_audio, m_playlist)
+        , m_lastVol(80)
+        , m_userDraggingSeek(false)
         , m_sortColumn(-1), m_sortAscending(true)
-        , m_shufflePos(0)
         , m_taskbarCreatedMsg(0)
         , m_trayReaddAttempts(0), m_trayReaddActive(false)
         , m_ctrlPanel(NULL)
-        , m_listening(false), m_listenStartWall(0), m_saveTick(0), m_nextScheduled(-1)
+        , m_listening(false), m_listenStartWall(0), m_saveTick(0)
         , m_undoValid(false)
     {
         srand((unsigned)time(NULL));
@@ -172,21 +173,12 @@ private:
     // ---- State ----
     AudioEngine      m_audio;
     PlaylistManager  m_playlist;
-    int              m_currentIndex;
+    PlaybackController m_playback;
     int              m_lastVol;   // volume restored on unmute
     bool             m_userDraggingSeek;
     int              m_sortColumn;
     bool             m_sortAscending;
     std::vector<int> m_filterMap;  // display row → playlist index
-
-    // ---- Shuffle ----
-    std::vector<int> m_shuffleOrder;
-    int              m_shufflePos;
-
-    // ---- 播放历史 (浏览器式 后退/前进) ----
-    // 存路径而不是下标: 歌单排序、增删都不会让历史失效; 已被移除的歌在回退时查不到会跳过
-    std::vector<std::wstring> m_playHistory;     // 后退栈, 末尾 = 最近播放过的那首
-    std::vector<std::wstring> m_forwardHistory;  // 前进栈, 回退后由此返回
 
     // ---- Settings / Tray ----
     Settings m_settings;
@@ -215,7 +207,6 @@ private:
     std::chrono::steady_clock::time_point m_listenStart;
     time_t m_listenStartWall;
     int m_saveTick;
-    int m_nextScheduled;  // index to play after current song ends, -1 = none
 
     // ---- Play count tracking ----
     std::map<std::wstring, int> m_playCount;
@@ -362,9 +353,9 @@ private:
                 return DefWindowProcW(m_hwnd, msg, wp, lp);
             }
             default:
-                if (msg == WM_USER_SONG_END) { OnSongEnd(); return 0; }
+                if (msg == WM_USER_SONG_END) { m_playback.HandleSongEnded(); return 0; }
                 if (msg == WM_APP_TRAY) { HandleTrayMessage(wp, lp); return 0; }
-                if (msg == WM_APP_FADE_DONE) { OnFadeDone(); return 0; }
+                if (msg == WM_APP_FADE_DONE) { m_playback.HandleFadeComplete(); return 0; }
                 if (msg == WM_APP_BRING_TO_TOP) {
                     SetForegroundWindow(m_hwnd);
                     return 0;
@@ -405,6 +396,7 @@ private:
             Log(L"数据目录 Data\\ 不可写, 状态文件回退到程序目录");
 
         m_trayIcon.SetTarget(m_hInst, m_hwnd);
+        m_playback.SetListener(this);
         INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_WIN95_CLASSES | ICC_DATE_CLASSES };
         InitCommonControlsEx(&icc);
         CreateMenuBar();
@@ -438,12 +430,13 @@ private:
         lyricsHost.hInst = m_hInst;
         lyricsHost.owner = m_hwnd;
         lyricsHost.currentSongPath = [this]() -> std::wstring {
-            if (m_currentIndex >= 0 && m_currentIndex < m_playlist.GetCount())
-                return m_playlist.GetFile(m_currentIndex);
+            int index = m_playback.CurrentIndex();
+            if (index >= 0 && index < m_playlist.GetCount())
+                return m_playlist.GetFile(index);
             return L"";
         };
         lyricsHost.playbackPosition = [this]() { return m_audio.GetPosition(); };
-        lyricsHost.navigate = [this](bool next) { if (next) OnNext(); else OnPrev(); };
+        lyricsHost.navigate = [this](bool next) { if (next) m_playback.Next(); else m_playback.Prev(); };
         lyricsHost.persistSettings = [this]() { SaveSettings(); };
         lyricsHost.visibilityChanged = [this]() { UpdateLyricButton(); UpdateSettingsMenu(); };
         lyricsHost.songCount = [this]() { return m_playlist.GetCount(); };
@@ -456,47 +449,10 @@ private:
 
         bool startPlay = (m_settings.autoplay == 1);
         if (m_settings.rememberProgress && !m_playlist.IsEmpty()) {
-            if (LoadLastSong()) {
-                m_lyricsCtl.LoadForCurrentSong();
-                if (m_audio.IsBalanceEnabled()) {
-                    m_audio.ApplyBalance();
-                }
-                // Stream loaded and seeked, now start playback if configured.
-                if (startPlay) {
-                    m_audio.Play();
-                    StartListening();
-                    if (m_currentIndex >= 0) {
-                        const std::wstring& path = m_playlist.GetFile(m_currentIndex);
-                        std::wstring meta = m_audio.GetFormattedMetadata();
-                        std::wstring text;
-                        if (!meta.empty())
-                            text = L"正在播放: " + meta;
-                        else
-                            text = L"正在播放: " + PathUtil::DisplayName(path);
-                        double speed = m_audio.GetSpeed();
-                        if (speed != 1.0) {
-                            wchar_t sb[16];
-                            swprintf(sb, 16, L" (%.2gx)", speed);
-                            text += sb;
-                        }
-                        SetWindowTextW(m_staticSong, text.c_str());
-                    }
-                    UpdateUI();
-                    UpdatePlaylistSelection();
-                    UpdateTrayTip();
-                    SetTimer(m_hwnd, TIMER_ID_SEEK, 500, NULL);
-                    m_saveTick = 0;
-                } else {
-                    UpdateUI();
-                    UpdatePlaylistSelection();
-                    SetWindowTextW(m_staticSong, L"已暂停");
-                    UpdateTrayTip();
-                }
-            } else if (startPlay) {
-                PlayFile(0);
-            }
+            if (!LoadLastSong() && startPlay)
+                m_playback.PlayAt(0);
         } else if (startPlay) {
-            PlayFile(0);
+            m_playback.PlayAt(0);
         }
 
         RegisterHotKeys();
@@ -852,11 +808,17 @@ private:
                 case ID_SETTINGS_ABOUT:
                     ShowAboutWindow();
                     break;
-                case ID_PLAY_SEQUENTIAL: SetPlayMode(PlayMode::Sequential); break;
-                case ID_PLAY_REPEATONE:  SetPlayMode(PlayMode::RepeatOne);  break;
+                case ID_PLAY_SEQUENTIAL:
+                    m_playback.SetMode(PlayMode::Sequential);
+                    UpdateModeUI();
+                    break;
+                case ID_PLAY_REPEATONE:
+                    m_playback.SetMode(PlayMode::RepeatOne);
+                    UpdateModeUI();
+                    break;
                 case ID_PLAY_SHUFFLE:
-                    SetPlayMode(PlayMode::Shuffle);
-                    Reshuffle();
+                    m_playback.SetMode(PlayMode::Shuffle);
+                    UpdateModeUI();
                     break;
                 case ID_SPEED_025: ApplySpeed(0.25); break;
                 case ID_SPEED_050: ApplySpeed(0.5);  break;
@@ -868,9 +830,9 @@ private:
                 case ID_SPEED_CUSTOM:
                     ShowSpeedInputDialog();
                     break;
-                case ID_TRAY_PLAYPAUSE: OnPlayPause(); break;
-                case ID_TRAY_PREV:      OnPrev();      break;
-                case ID_TRAY_NEXT:      OnNext();      break;
+                case ID_TRAY_PLAYPAUSE: m_playback.TogglePause(); break;
+                case ID_TRAY_PREV:      m_playback.Prev();        break;
+                case ID_TRAY_NEXT:      m_playback.Next();        break;
                 case ID_TRAY_RESTORE:
                     ShowWindow(m_hwnd, SW_RESTORE);
                     SetForegroundWindow(m_hwnd);
@@ -885,10 +847,10 @@ private:
         } else {
             WORD code = HIWORD(wp);
             if (code == BN_CLICKED) {
-                if      (hCtrl == m_btnPlay) OnPlayPause();
-                else if (hCtrl == m_btnPrev) OnPrev();
-                else if (hCtrl == m_btnNext) OnNext();
-                else if (hCtrl == m_btnMode) OnCycleMode();
+                if      (hCtrl == m_btnPlay) m_playback.TogglePause();
+                else if (hCtrl == m_btnPrev) m_playback.Prev();
+                else if (hCtrl == m_btnNext) m_playback.Next();
+                else if (hCtrl == m_btnMode) { m_playback.CycleMode(); UpdateModeUI(); }
                 else if (hCtrl == m_btnLocate) LocateCurrentSong();
                 else if (hCtrl == m_btnRestart) RestartCurrentSong();
                 else if (hCtrl == m_btnMute) ToggleMute();
@@ -956,7 +918,7 @@ private:
                 case NM_DBLCLK: {
                     LPNMITEMACTIVATE ia = (LPNMITEMACTIVATE)lp;
                     if (ia->iItem >= 0 && ia->iItem < (int)m_filterMap.size()) {
-                        PlayFromList(m_filterMap[ia->iItem]);
+                        m_playback.PlayFromList(m_filterMap[ia->iItem]);
                     }
                     return 0;
                 }
@@ -1016,12 +978,12 @@ private:
 
                     if (cmd > 0) {
                         switch (cmd) {
-                            case 3101: PlayFromList(songIdx); break;
+                            case 3101: m_playback.PlayFromList(songIdx); break;
                             case 3102:
                                 if (!m_audio.IsLoaded() || !m_audio.IsPlaying())
-                                    PlayFromList(songIdx);
+                                    m_playback.PlayFromList(songIdx);
                                 else
-                                    m_nextScheduled = songIdx;
+                                    m_playback.ScheduleNext(songIdx);
                                 break;
                             case 3103: {
                                 std::wstring param = L"/select,\"" + path + L"\"";
@@ -1030,26 +992,16 @@ private:
                             }
                             case 3106: m_lyricsCtl.MatchForSong(songIdx); break;
                             case 3104: {
-                                if (m_nextScheduled == songIdx)
-                                    m_nextScheduled = -1;
-                                else if (m_nextScheduled > songIdx)
-                                    m_nextScheduled--;
-
-                                if (m_currentIndex == songIdx) {
-                                    KillTimer(m_hwnd, TIMER_ID_SEEK);
-                                    m_audio.Unload();
-                                    m_currentIndex = -1;
-                                    StopListening();
-                                } else if (m_currentIndex > songIdx) {
-                                    m_currentIndex--;
-                                }
                                 // Save undo info before removal
                                 m_undoSong = m_playlist.GetSong(songIdx);
                                 m_undoIndex = songIdx;
                                 m_undoValid = true;
                                 m_playlist.RemoveAt(songIdx);
-                                if (m_audio.GetPlayMode() == PlayMode::Shuffle || !m_shuffleOrder.empty())
-                                    Reshuffle();
+                                bool removedCurrent = m_playback.OnSongRemoved(songIdx);
+                                if (removedCurrent) {
+                                    KillTimer(m_hwnd, TIMER_ID_SEEK);
+                                    StopListening();
+                                }
                                 RebuildFilter();
                                 RefreshPlaylistUI();
                                 UpdatePlaylistSelection();
@@ -1081,7 +1033,7 @@ private:
                                             break;
                                         }
                                     }
-                                    PlayFile(songIdx);
+                                    m_playback.PlayAt(songIdx);
                                     ApplySpeed(chosenSpeed);
                                 }
                                 break;
@@ -1116,8 +1068,9 @@ private:
         }
 
         std::wstring curPath;
-        if (m_currentIndex >= 0 && m_currentIndex < m_playlist.GetCount())
-            curPath = m_playlist.GetFile(m_currentIndex);
+        int curIndex = m_playback.CurrentIndex();
+        if (curIndex >= 0 && curIndex < m_playlist.GetCount())
+            curPath = m_playlist.GetFile(curIndex);
 
         m_playlist.Sort(column, m_sortAscending);
         UpdateColumnHeaders(column);
@@ -1125,13 +1078,7 @@ private:
         RefreshPlaylistUI();
 
         if (!curPath.empty()) {
-            m_currentIndex = -1;
-            for (int i = 0; i < m_playlist.GetCount(); i++) {
-                if (m_playlist.GetFile(i) == curPath) {
-                    m_currentIndex = i;
-                    break;
-                }
-            }
+            m_playback.RemapCurrentIndex(curPath);
             UpdatePlaylistSelection();
         }
     }
@@ -1171,64 +1118,120 @@ private:
         }
     }
 
-    // Fisher-Yates shuffle
-    void Reshuffle() {
-        int count = m_playlist.GetCount();
-        if (count == 0) return;
-        m_shuffleOrder.resize(count);
-        for (int i = 0; i < count; i++) m_shuffleOrder[i] = i;
-        for (int i = count - 1; i > 0; i--) {
-            int j = rand() % (i + 1);
-            std::swap(m_shuffleOrder[i], m_shuffleOrder[j]);
-        }
-        m_shufflePos = 0;
+    // ---- PlaybackListener ----
+    void OnPlaybackLoadStarted(int) override {
+        KillTimer(m_hwnd, TIMER_ID_SEEK);
+        StopListening();  // 关闭上一段计时，避免换歌/加载间隙被计入听歌时长
     }
 
-    // Song end
-    void OnSongEnd() {
-        KillTimer(m_hwnd, TIMER_ID_SEEK);
-        m_audio.NotifyEndOfSong();
+    void OnSongLoaded(int) override {
+        m_lyricsCtl.LoadForCurrentSong();
+    }
 
-        int count = m_playlist.GetCount();
-        if (count == 0) return;
+    void OnPlaybackStarted(int index) override {
+        StartListening();
+        const std::wstring& path = m_playlist.GetFile(index);
+        m_playCount[path]++;
 
-        int next = -1;
-        switch (m_audio.GetPlayMode()) {
-            case PlayMode::RepeatOne:
-                next = m_currentIndex;
-                break;
-            case PlayMode::Shuffle:
-                m_shufflePos++;
-                if (m_shufflePos >= (int)m_shuffleOrder.size())
-                    Reshuffle();
-                if (!m_shuffleOrder.empty())
-                    next = m_shuffleOrder[m_shufflePos];
-                break;
-            case PlayMode::Sequential:
-            default:
-                if (m_currentIndex + 1 < count)
-                    next = m_currentIndex + 1;
-                break;
+        UpdateUI();
+        UpdatePlaylistSelection();
+
+        double len = m_audio.GetLength();
+        std::wstring meta = m_audio.GetFormattedMetadata();
+
+        std::wstring artist, title;
+        size_t dash = meta.find(L" - ");
+        if (dash != std::wstring::npos) {
+            artist = meta.substr(0, dash);
+            title  = meta.substr(dash + 3);
         }
 
-        // Override with next scheduled if set
-        if (m_nextScheduled >= 0 && m_nextScheduled < count) {
-            next = m_nextScheduled;
-            m_nextScheduled = -1;
-        }
+        m_playlist.UpdateMetadata(index, artist, title, L"", len);
+        // 播放已知时长, 写入缓存供下次启动直接恢复
+        if (len > 0)
+            m_durationCache.Put(path, len);
+        UpdateLVItemForPlaylistIndex(index);
 
-        if (next >= 0 && next < count) {
-            PlayFile(next);
+        UpdateNowPlayingStatus(index);
+        SetTimer(m_hwnd, TIMER_ID_SEEK, 500, NULL);
+        m_saveTick = 0;
+        UpdateTrayTip();
+    }
+
+    void OnPlaybackStateChanged() override {
+        if (m_audio.IsFading() || !m_audio.IsPlaying()) {
+            // 暂停淡出进行中: 状态先按"已暂停"显示, 托盘等淡出完成再刷
+            SetWindowTextW(m_staticSong, L"已暂停");
         } else {
-            StopListening();  // 播放完毕，关闭计时，避免空闲时间被计入
-            m_currentIndex = -1;
-            SetWindowTextW(m_staticSong, L"播放完毕");
-            SetWindowTextW(m_staticTime, L"00:00 / 00:00");
-            SendMessageW(m_trackSeek, TBM_SETPOS, TRUE, 0);
-            EnableWindow(m_trackSeek, FALSE);
-            UpdateUI();
-            UpdateTrayTip();  // 否则托盘会一直挂着刚放完的那首歌
+            StartListening();
+            UpdateNowPlayingStatus(m_playback.CurrentIndex());
+            SetTimer(m_hwnd, TIMER_ID_SEEK, 500, NULL);
+            UpdateTrayTip();
         }
+        UpdateUI();
+    }
+
+    void OnFadeCompleted() override {
+        StopListening();
+        SetWindowTextW(m_staticSong, L"已暂停");
+        UpdateUI();
+        UpdateTrayTip();
+    }
+
+    void OnPlaybackEnded() override {
+        KillTimer(m_hwnd, TIMER_ID_SEEK);
+    }
+
+    void OnPlaybackStopped() override {
+        StopListening();  // 播放完毕，关闭计时，避免空闲时间被计入
+        SetWindowTextW(m_staticSong, L"播放完毕");
+        SetWindowTextW(m_staticTime, L"00:00 / 00:00");
+        SendMessageW(m_trackSeek, TBM_SETPOS, TRUE, 0);
+        EnableWindow(m_trackSeek, FALSE);
+        UpdateUI();
+        UpdateTrayTip();  // 否则托盘会一直挂着刚放完的那首歌
+    }
+
+    void OnPlaybackFailed(int index, const std::wstring& error) override {
+        std::wstring path;
+        if (index >= 0 && index < m_playlist.GetCount())
+            path = m_playlist.GetFile(index);
+        std::wstring displayName = PathUtil::DisplayName(path);
+        WriteLog(L"加载文件失败 [%ls]: %ls", error.c_str(), path.c_str());
+        SetWindowTextW(m_staticSong,
+            (L"无法加载: " + displayName + L" (" + error + L")").c_str());
+        MessageBoxW(m_hwnd,
+            (L"无法加载文件:\n" + path + L"\n\n错误原因: " + error).c_str(),
+            L"播放失败", MB_OK | MB_ICONWARNING);
+    }
+
+    void OnPlaybackRestored(int index, bool playing) override {
+        UpdateUI();
+        UpdatePlaylistSelection();
+        if (playing) {
+            StartListening();
+            UpdateNowPlayingStatus(index);
+            SetTimer(m_hwnd, TIMER_ID_SEEK, 500, NULL);
+            m_saveTick = 0;
+        } else {
+            SetWindowTextW(m_staticSong, L"已暂停");
+        }
+        UpdateTrayTip();
+    }
+
+    void UpdateNowPlayingStatus(int index) {
+        if (index < 0 || index >= m_playlist.GetCount()) return;
+        const std::wstring& path = m_playlist.GetFile(index);
+        std::wstring meta = m_audio.GetFormattedMetadata();
+        std::wstring text = L"正在播放: " +
+            (meta.empty() ? PathUtil::DisplayName(path) : meta);
+        double speed = m_audio.GetSpeed();
+        if (speed != 1.0) {
+            wchar_t sb[16];
+            swprintf(sb, 16, L" (%.2gx)", speed);
+            text += sb;
+        }
+        SetWindowTextW(m_staticSong, text.c_str());
     }
 
     // Open folder
@@ -1243,13 +1246,11 @@ private:
 
         wchar_t path[MAX_PATH];
         if (SHGetPathFromIDListW(pidl, path)) {
-            m_audio.Unload();
             StopListening();  // 卸载当前歌曲后停止计时，避免扫描新文件夹期间被计入
             KillTimer(m_hwnd, TIMER_ID_SEEK);
-            m_currentIndex = -1;
+            m_playback.Reset();
             m_userDraggingSeek = false;
 
-            ClearHistory();
             SaveLastFolder(path);
             m_playlist.ScanFolder(path);
             m_sortColumn = 1;
@@ -1257,11 +1258,10 @@ private:
             UpdateColumnHeaders(1);
             RefreshPlaylistUI();
 
-            if (m_shuffleOrder.size() != (size_t)m_playlist.GetCount())
-                Reshuffle();
+            m_playback.EnsureShuffleValid();
 
             if (!m_playlist.IsEmpty()) {
-                PlayFile(0);
+                m_playback.PlayAt(0);
             } else {
                 SetWindowTextW(m_staticSong, L"所选文件夹中没有找到音频文件 (MP3/FLAC/WAV)");
                 UpdateUI();
@@ -1321,26 +1321,17 @@ private:
         if (added) {
             // Sort by title after adding files
             std::wstring curPath;
-            if (m_currentIndex >= 0 && m_currentIndex < m_playlist.GetCount())
-                curPath = m_playlist.GetFile(m_currentIndex);
+            int curIndex = m_playback.CurrentIndex();
+            if (curIndex >= 0 && curIndex < m_playlist.GetCount())
+                curPath = m_playlist.GetFile(curIndex);
             m_playlist.Sort(1, true);
             m_sortColumn = 1;
             m_sortAscending = true;
             UpdateColumnHeaders(1);
-            // Restore current index after sort
-            if (!curPath.empty()) {
-                m_currentIndex = -1;
-                for (int i = 0; i < m_playlist.GetCount(); i++) {
-                    if (m_playlist.GetFile(i) == curPath) {
-                        m_currentIndex = i;
-                        break;
-                    }
-                }
-            }
+            m_playback.OnPlaylistReordered(curPath);
             RefreshPlaylistUI();
             UpdatePlaylistSelection();
-            if (m_audio.GetPlayMode() == PlayMode::Shuffle) Reshuffle();
-            if (!hadItems) PlayFile(0);
+            if (!hadItems) m_playback.PlayAt(0);
             else {
                 SetWindowTextW(m_staticSong,
                     (L"已添加 " + std::to_wstring(m_playlist.GetCount()) + L" 首歌曲").c_str());
@@ -1433,107 +1424,9 @@ private:
         return out;
     }
 
-    // Playback controls
-    void OnPlayPause() {
-        if (!m_audio.IsLoaded()) return;
-        if (m_audio.IsPlaying() && !m_audio.IsFading()) {
-            // 此刻只是开始淡出, 播放状态尚未改变, 托盘留到 OnFadeDone() 里再刷,
-            // 否则会先显示"正在播放"、与窗口里的"已暂停"自相矛盾
-            m_audio.PauseFade(500);
-            SetWindowTextW(m_staticSong, L"已暂停");
-        } else {
-            m_audio.PlayFade();
-            StartListening();
-            if (m_currentIndex >= 0 && m_currentIndex < m_playlist.GetCount()) {
-                std::wstring meta = m_audio.GetFormattedMetadata();
-                const auto& path = m_playlist.GetFile(m_currentIndex);
-                std::wstring text;
-                if (!meta.empty())
-                    text = L"正在播放: " + meta;
-                else
-                    text = L"正在播放: " + PathUtil::DisplayName(path);
-                double speed = m_audio.GetSpeed();
-                if (speed != 1.0) {
-                    wchar_t sb[16];
-                    swprintf(sb, 16, L" (%.2gx)", speed);
-                    text += sb;
-                }
-                SetWindowTextW(m_staticSong, text.c_str());
-                UpdateTrayTip();
-            }
-            SetTimer(m_hwnd, TIMER_ID_SEEK, 500, NULL);
-        }
-        UpdateUI();
-    }
-
-    void OnPrev() {
-        int count = m_playlist.GetCount();
-        if (count == 0) return;
-        // 后退: 回到"刚才播放过的那首", 而不是歌单里的前一格
-        // (随机模式下后者根本不是刚才那首)
-        while (!m_playHistory.empty()) {
-            std::wstring path = m_playHistory.back();
-            m_playHistory.pop_back();
-            int idx = IndexOfPath(path);
-            if (idx < 0 || idx == m_currentIndex) continue;  // 已移除/即当前这首, 跳过
-            if (m_currentIndex >= 0 && m_currentIndex < count)
-                m_forwardHistory.push_back(m_playlist.GetFile(m_currentIndex));
-            PlayFile(idx, false);
-            return;
-        }
-        // 没有历史可回退(如刚启动): 维持原有的"回到歌单前一首/末尾"
-        int idx = (m_currentIndex <= 0) ? count - 1 : m_currentIndex - 1;
-        PlayFile(idx);
-    }
-
-    void OnNext() {
-        int count = m_playlist.GetCount();
-        if (count == 0) return;
-        // 前进: 回退过之后再点下一首, 先沿前进栈返回(浏览器式), 而不是重新随机一首
-        while (!m_forwardHistory.empty()) {
-            std::wstring path = m_forwardHistory.back();
-            m_forwardHistory.pop_back();
-            int idx = IndexOfPath(path);
-            if (idx < 0 || idx == m_currentIndex) continue;
-            if (m_currentIndex >= 0 && m_currentIndex < count)
-                PushPlayHistory(m_playlist.GetFile(m_currentIndex));
-            PlayFile(idx, false);
-            return;
-        }
-        int idx;
-        if (m_audio.GetPlayMode() == PlayMode::Shuffle) {
-            m_shufflePos++;
-            if (m_shufflePos >= (int)m_shuffleOrder.size()) Reshuffle();
-            idx = m_shuffleOrder[m_shufflePos];
-        } else {
-            idx = (m_currentIndex + 1) % count;
-        }
-        PlayFile(idx);
-    }
-
-    void OnCycleMode() {
-        PlayMode old = m_audio.GetPlayMode();
-        m_audio.CyclePlayMode();
-        if (m_audio.GetPlayMode() == PlayMode::Shuffle && old != PlayMode::Shuffle)
-            Reshuffle();
-        UpdateModeUI();
-    }
-
-    void OnFadeDone() {
-        m_audio.OnFadeComplete();
-        StopListening();
-        UpdateUI();
-        UpdateTrayTip();   // 暂停状态到这一刻才真正生效, 此时刷新托盘才是正确的
-    }
-
-    void SetPlayMode(PlayMode mode) {
-        m_audio.SetPlayMode(mode);
-        if (mode == PlayMode::Shuffle) Reshuffle();
-        UpdateModeUI();
-    }
-
+    // 播放控制逻辑已迁移到 PlaybackController; 这里只保留模式对应的界面刷新。
     void UpdateModeUI() {
-        PlayMode pm = m_audio.GetPlayMode();
+        PlayMode pm = m_playback.Mode();
         const wchar_t* labels[] = { L"顺序播放", L"单曲循环", L"随机播放" };
         SetWindowTextW(m_btnMode, labels[(int)pm]);
 
@@ -1566,22 +1459,7 @@ private:
     void ApplySpeed(double speed) {
         m_audio.SetSpeed(speed);
         UpdateSpeedMenu();
-        // Update status bar if currently playing
-        if (m_currentIndex >= 0 && m_currentIndex < m_playlist.GetCount()) {
-            const std::wstring& path = m_playlist.GetFile(m_currentIndex);
-            std::wstring meta = m_audio.GetFormattedMetadata();
-            std::wstring text;
-            if (!meta.empty())
-                text = L"正在播放: " + meta;
-            else
-                text = L"正在播放: " + PathUtil::DisplayName(path);
-            if (speed != 1.0) {
-                wchar_t speedBuf[16];
-                swprintf(speedBuf, 16, L" (%.2gx)", speed);
-                text += speedBuf;
-            }
-            SetWindowTextW(m_staticSong, text.c_str());
-        }
+        UpdateNowPlayingStatus(m_playback.CurrentIndex());
         SaveSettings();
     }
 
@@ -1593,12 +1471,7 @@ private:
     void UndoRemove() {
         if (!m_undoValid) return;
         m_playlist.InsertAt(m_undoIndex, m_undoSong);
-        if (m_currentIndex >= m_undoIndex)
-            m_currentIndex++;
-        if (m_nextScheduled >= m_undoIndex)
-            m_nextScheduled++;
-        if (m_audio.GetPlayMode() == PlayMode::Shuffle || !m_shuffleOrder.empty())
-            Reshuffle();
+        m_playback.OnSongInserted(m_undoIndex);
         m_undoValid = false;
         RebuildFilter();
         RefreshPlaylistUI();
@@ -1663,7 +1536,7 @@ private:
         RebuildFilter();
         RefreshPlaylistUI();
         // Try to keep current song selected if visible
-        if (m_currentIndex >= 0) {
+        if (m_playback.CurrentIndex() >= 0) {
             UpdatePlaylistSelection();
         }
     }
@@ -1698,9 +1571,9 @@ private:
 
     void ExecuteHotkey(int idx) {
         switch (m_hotkeys[idx].id) {
-            case HKID_PLAYPAUSE: OnPlayPause();  break;
-            case HKID_PREV:      OnPrev();        break;
-            case HKID_NEXT:      OnNext();        break;
+            case HKID_PLAYPAUSE: m_playback.TogglePause(); break;
+            case HKID_PREV:      m_playback.Prev();        break;
+            case HKID_NEXT:      m_playback.Next();        break;
             case HKID_VOLUP:     AdjustVolume(5);   break;
             case HKID_VOLDN:     AdjustVolume(-5);  break;
             case HKID_RESTORE:   ShowWindow(m_hwnd, SW_RESTORE); SetForegroundWindow(m_hwnd); break;
@@ -1781,140 +1654,6 @@ private:
     }
 
 
-    // 查歌单中某路径的下标, 不存在(已被移除/不在当前歌单)返回 -1
-    int IndexOfPath(const std::wstring& path) const {
-        for (int i = 0; i < m_playlist.GetCount(); i++)
-            if (m_playlist.GetFile(i) == path) return i;
-        return -1;
-    }
-
-    void PushPlayHistory(const std::wstring& path) {
-        constexpr size_t kMaxHistory = 200;
-        m_playHistory.push_back(path);
-        if (m_playHistory.size() > kMaxHistory)
-            m_playHistory.erase(m_playHistory.begin());
-    }
-
-    // 一次"前进式"换歌(下一首/自动续播/手动选歌)时记一笔:
-    // 当前歌入后退栈, 并清空前进栈(相当于浏览器里跳到了新页面, 旧的前进路径作废)
-    void RecordHistory(int newIndex) {
-        if (m_currentIndex >= 0 && m_currentIndex < m_playlist.GetCount() &&
-            m_currentIndex != newIndex) {
-            PushPlayHistory(m_playlist.GetFile(m_currentIndex));
-        }
-        m_forwardHistory.clear();
-    }
-
-    void ClearHistory() {
-        m_playHistory.clear();
-        m_forwardHistory.clear();
-    }
-
-    // 把 idx 从随机序列原位置摘出来、插到当前歌之后, 游标随之指向它。
-    // 目的: 手动选歌后随机序列依然连续(不跳歌、不重复)
-    void MoveNextInShuffle(int idx) {
-        if (m_shuffleOrder.size() != (size_t)m_playlist.GetCount())
-            Reshuffle();
-        // 游标对齐到当前正在播放的歌(双击/历史回退都可能让它脱节); 没有播放中的歌则视为插到最前
-        int anchor = -1;
-        if (m_currentIndex >= 0) {
-            for (size_t i = 0; i < m_shuffleOrder.size(); i++) {
-                if (m_shuffleOrder[i] == m_currentIndex) { anchor = (int)i; break; }
-            }
-        }
-        auto it = std::find(m_shuffleOrder.begin(), m_shuffleOrder.end(), idx);
-        if (it == m_shuffleOrder.end()) return;
-        m_shuffleOrder.erase(it);
-        int insertAt = anchor + 1;
-        if (insertAt > (int)m_shuffleOrder.size()) insertAt = (int)m_shuffleOrder.size();
-        if (insertAt < 0) insertAt = 0;
-        m_shuffleOrder.insert(m_shuffleOrder.begin() + insertAt, idx);
-        m_shufflePos = insertAt;
-    }
-
-    // 从列表/右键菜单直接选歌播放: 随机模式下先把它挪到当前歌之后, 再立即播放
-    void PlayFromList(int idx) {
-        if (idx < 0 || idx >= m_playlist.GetCount()) return;
-        if (m_audio.GetPlayMode() == PlayMode::Shuffle && idx != m_currentIndex)
-            MoveNextInShuffle(idx);
-        PlayFile(idx);
-    }
-
-    // Play file
-    // recordHistory: 是否把这次换歌计入播放历史(后退/前进用)。
-    // 由历史本身发起的导航传 false, 否则会把刚回退掉的那首又推回去
-    void PlayFile(int index, bool recordHistory = true) {
-        if (index < 0 || index >= m_playlist.GetCount()) return;
-
-        KillTimer(m_hwnd, TIMER_ID_SEEK);
-        StopListening();  // 关闭上一段计时，避免换歌/加载间隙被计入听歌时长
-        const std::wstring& path = m_playlist.GetFile(index);
-
-        if (!m_audio.Load(path)) {
-            std::wstring errMsg = m_audio.GetErrorMessage();
-            std::wstring displayName = PathUtil::DisplayName(path);
-            WriteLog(L"加载文件失败 [%ls]: %ls", errMsg.c_str(), path.c_str());
-            SetWindowTextW(m_staticSong,
-                (L"无法加载: " + displayName + L" (" + errMsg + L")").c_str());
-            MessageBoxW(m_hwnd,
-                (L"无法加载文件:\n" + path + L"\n\n错误原因: " + errMsg).c_str(),
-                L"播放失败", MB_OK | MB_ICONWARNING);
-            return;
-        }
-
-        if (recordHistory) RecordHistory(index);
-        m_currentIndex = index;
-        m_lyricsCtl.LoadForCurrentSong();
-        if (m_audio.IsBalanceEnabled()) {
-            m_audio.ApplyBalance();   // 首次播放该歌曲时测量响度, 之后命中缓存
-        }
-        m_audio.Play();
-        StartListening();
-        m_playCount[path]++;
-        UpdateUI();
-        UpdatePlaylistSelection();
-
-        double len = m_audio.GetLength();
-        std::wstring meta = m_audio.GetFormattedMetadata();
-
-        std::wstring artist, title;
-        size_t dash = meta.find(L" - ");
-        if (dash != std::wstring::npos) {
-            artist = meta.substr(0, dash);
-            title  = meta.substr(dash + 3);
-        }
-
-        m_playlist.UpdateMetadata(index, artist, title, L"", len);
-        // 播放已知时长, 写入缓存供下次启动直接恢复
-        if (len > 0)
-            m_durationCache.Put(path, len);
-        // Find display index for this playlist index
-        for (int di = 0; di < (int)m_filterMap.size(); di++) {
-            if (m_filterMap[di] == index) { UpdateLVItem(di); break; }
-        }
-
-        {
-            std::wstring status;
-            if (!meta.empty())
-                status = L"正在播放: " + meta;
-            else
-                status = L"正在播放: " + PathUtil::DisplayName(path);
-            double speed = m_audio.GetSpeed();
-            if (speed != 1.0) {
-                wchar_t sb[16];
-                swprintf(sb, 16, L" (%.2gx)", speed);
-                status += sb;
-            }
-            SetWindowTextW(m_staticSong, status.c_str());
-        }
-
-        SetTimer(m_hwnd, TIMER_ID_SEEK, 500, NULL);
-        m_saveTick = 0;
-
-        UpdateTrayTip();
-    }
-
-    
     // UI helpers
     
     void UpdateUI() {
@@ -1941,18 +1680,17 @@ private:
     // 从头开始: 当前歌曲无论进度, 跳回 00:00 继续播放(若处于暂停/淡出中则恢复播放)
     void RestartCurrentSong() {
         if (!m_audio.IsLoaded()) return;
-        m_audio.SetPosition(0);
-        if (!m_audio.IsPlaying() || m_audio.IsFading())
-            OnPlayPause();  // 复用恢复播放的逻辑: 刷新状态栏、托盘提示与计时器
+        m_playback.Restart();
         UpdateSeekDisplay();
         UpdateTimeDisplay();
         UpdateUI();
     }
 
     void LocateCurrentSong() {
-        if (m_currentIndex < 0 || m_currentIndex >= m_playlist.GetCount()) return;
+        int current = m_playback.CurrentIndex();
+        if (current < 0 || current >= m_playlist.GetCount()) return;
         for (int i = 0; i < (int)m_filterMap.size(); i++) {
-            if (m_filterMap[i] == m_currentIndex) {
+            if (m_filterMap[i] == current) {
                 ListView_SetItemState(m_playlistLV, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
                 ListView_SetItemState(m_playlistLV, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
                 ListView_EnsureVisible(m_playlistLV, i, FALSE);
@@ -2002,7 +1740,7 @@ private:
     void UpdatePlaylistSelection() {
         int displayIdx = -1;
         for (int i = 0; i < (int)m_filterMap.size(); i++) {
-            if (m_filterMap[i] == m_currentIndex) { displayIdx = i; break; }
+            if (m_filterMap[i] == m_playback.CurrentIndex()) { displayIdx = i; break; }
         }
         if (displayIdx >= 0) {
             ListView_SetItemState(m_playlistLV, displayIdx,
@@ -2233,7 +1971,7 @@ private:
     
     void SaveSettings() {
         SaveHotkeyBindings();
-        m_settings.playMode = (int)m_audio.GetPlayMode();
+        m_settings.playMode = (int)m_playback.Mode();
         m_settings.playSpeed = m_audio.GetSpeed();
         m_settings.Save(DataFile(L"settings"));
     }
@@ -2242,7 +1980,7 @@ private:
         LoadHotkeyBindings();
         m_settings.Load(DataFile(L"settings"));
         m_audio.SetBalanceEnabled(m_settings.balanceEnabled);
-        m_audio.SetPlayMode(static_cast<PlayMode>(m_settings.playMode));
+        m_playback.SetMode(static_cast<PlayMode>(m_settings.playMode));
         m_audio.SetSpeed(m_settings.playSpeed);
     }
 
@@ -2289,9 +2027,10 @@ private:
     }
 
     std::wstring BuildTrayTipText() {
-        if (m_currentIndex >= 0 && m_currentIndex < m_playlist.GetCount()) {
+        int current = m_playback.CurrentIndex();
+        if (current >= 0 && current < m_playlist.GetCount()) {
             std::wstring meta = m_audio.GetFormattedMetadata();
-            std::wstring name = meta.empty() ? PathUtil::DisplayName(m_playlist.GetFile(m_currentIndex)) : meta;
+            std::wstring name = meta.empty() ? PathUtil::DisplayName(m_playlist.GetFile(current)) : meta;
             if (m_audio.IsLoaded() && m_audio.IsPlaying())
                 return L"正在播放: " + name;
             if (m_audio.IsLoaded())
@@ -2322,7 +2061,7 @@ private:
                 m_audio.IsPlaying() ? L"暂停" : L"播放");
             AppendMenuW(popup, MF_SEPARATOR, 0, NULL);
             HMENU modeSub = CreatePopupMenu();
-            PlayMode pm = m_audio.GetPlayMode();
+            PlayMode pm = m_playback.Mode();
             AppendMenuW(modeSub, MF_STRING | (pm == PlayMode::Sequential ? MF_CHECKED : MF_UNCHECKED),
                 ID_PLAY_SEQUENTIAL, L"顺序播放");
             AppendMenuW(modeSub, MF_STRING | (pm == PlayMode::RepeatOne ? MF_CHECKED : MF_UNCHECKED),
@@ -2348,11 +2087,12 @@ private:
     
     // Last song progress
     void SaveLastSong() {
-        if (m_currentIndex < 0 || !m_audio.IsLoaded()) return;
+        int current = m_playback.CurrentIndex();
+        if (current < 0 || !m_audio.IsLoaded()) return;
         PlaybackProgress progress;
-        progress.index = m_currentIndex;
+        progress.index = current;
         progress.position = m_audio.GetPosition();
-        progress.path = m_playlist.GetFile(m_currentIndex);
+        progress.path = m_playlist.GetFile(current);
         m_stateStore.SaveProgress(progress);
     }
 
@@ -2373,13 +2113,9 @@ private:
             saved->index < m_playlist.GetCount()) {
             targetIndex = saved->index;
         }
-        if (targetIndex >= 0) {
-            if (m_audio.Load(m_playlist.GetFile(targetIndex))) {
-                m_currentIndex = targetIndex;
-                if (saved->position > 0) m_audio.SetPosition(saved->position);
-                return true;
-            }
-        }
+        if (targetIndex >= 0)
+            return m_playback.Restore(targetIndex, saved->position,
+                                      m_settings.autoplay == 1);
         return false;
     }
 
@@ -2399,7 +2135,7 @@ private:
     }
 
     bool LoadPlaylist() {
-        ClearHistory();
+        m_playback.ClearHistory();
         m_playlist.Clear();
         for (const std::wstring& path : m_stateStore.LoadPlaylist())
             m_playlist.AddFile(path);
@@ -2430,7 +2166,7 @@ private:
             !(GetFileAttributesW(folder.c_str()) & FILE_ATTRIBUTE_DIRECTORY)) {
             return false;
         }
-        ClearHistory();
+        m_playback.ClearHistory();
         m_playlist.ScanFolder(folder);
         m_sortColumn = 1;
         m_sortAscending = true;

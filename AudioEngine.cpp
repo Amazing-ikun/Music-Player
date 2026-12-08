@@ -17,6 +17,7 @@
 #include <bass_fx.h>
 
 #include "AudioEngine.h"
+#include "LoudnessAnalyzer.h"
 #include "MetadataParser.h"
 #include "PathUtil.h"
 #include "TextFile.h"
@@ -131,51 +132,6 @@ bool EnsureBassLoaded() {
 }
 
 }  // namespace
-
-// ============================================
-// EBU R128 / BS.1770 响度测量
-// 每个声道级联 K-weighting 高通 + 高频搁架两个双二阶滤波器,
-// 按 400ms 分块计算均方, 再做绝对门限 (-70 LUFS) 与相对门限 (-10 LU) 的两遍门控。
-// ============================================
-struct Biquad {
-    double b0, b1, b2, a1, a2;
-    double x1 = 0, x2 = 0, y1 = 0, y2 = 0;
-    double Process(double x) {
-        double y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-        x2 = x1; x1 = x; y2 = y1; y1 = y;
-        return y;
-    }
-};
-
-static void MakeKHighpass(Biquad& f, double fs) {
-    const double f0 = 38.13547087602444;
-    double w0 = 2.0 * 3.14159265358979323846 * f0 / fs;
-    double alpha = sin(w0) / 2.0;
-    double cs = cos(w0);
-    double a0 = 1.0 + alpha;
-    f.b0 = (1.0 + cs) / 2.0 / a0;
-    f.b1 = -(1.0 + cs) / a0;
-    f.b2 = (1.0 + cs) / 2.0 / a0;
-    f.a1 = -2.0 * cs / a0;
-    f.a2 = (1.0 - alpha) / a0;
-}
-
-static void MakeKHighShelf(Biquad& f, double fs) {
-    const double f0 = 1681.974450955533;
-    const double gdB = 4.0;
-    double A = pow(10.0, gdB / 40.0);
-    double w0 = 2.0 * 3.14159265358979323846 * f0 / fs;
-    double alpha = sin(w0) / 2.0 * sqrt(2.0);   // S = 1
-    double cs = cos(w0);
-    double t1 = A + 1.0, t2 = A - 1.0;
-    double sqrtA = sqrt(A);
-    double a0 = t1 - t2 * cs + 2.0 * sqrtA * alpha;
-    f.b0 = A * (t1 + t2 * cs + 2.0 * sqrtA * alpha) / a0;
-    f.b1 = -2.0 * A * (t2 + t1 * cs) / a0;
-    f.b2 = A * (t1 + t2 * cs - 2.0 * sqrtA * alpha) / a0;
-    f.a1 = 2.0 * (t2 - t1 * cs) / a0;
-    f.a2 = (t1 - t2 * cs - 2.0 * sqrtA * alpha) / a0;
-}
 
 // 构造函数
 AudioEngine::AudioEngine()
@@ -378,25 +334,12 @@ void AudioEngine::ApplyBalance() {
     float gain = 1.0f;
     if (m_balanceEnabled && !m_currentPath.empty()) {
         double lufs = GetLoudnessLUFS(m_currentPath);
-        gain = ComputeGainFromLUFS(lufs);
+        gain = LoudnessAnalyzer::ComputeGain(lufs);
     }
     m_songGain = gain;
     if (m_stream) {
         BASS_ChannelSetAttribute(m_stream, BASS_ATTRIB_VOL, gain);
     }
-}
-
-// 目标响度 -14 LUFS (与主流播放器一致), 增益限幅 ±15 dB。
-// 抬升方向上限 1.0: BASS 单曲音量不能超过满音量, 安静歌曲最高抬到用户音量水平。
-float AudioEngine::ComputeGainFromLUFS(double lufs) {
-    const double targetLUFS = -14.0;
-    double gainDb = targetLUFS - lufs;
-    if (gainDb > 15.0) gainDb = 15.0;
-    if (gainDb < -15.0) gainDb = -15.0;
-    double lin = pow(10.0, gainDb / 20.0);
-    if (lin < 0.01) lin = 0.01;
-    if (lin > 1.0) lin = 1.0;
-    return (float)lin;
 }
 
 // 取歌曲响度: 缓存命中(且文件未变)直接返回, 否则测量并写回缓存
@@ -438,55 +381,21 @@ double AudioEngine::MeasureLoudnessLUFS(const std::wstring& filePath) {
     int fs = ci.freq > 0 ? (int)ci.freq : 44100;
     int chans = ci.chans > 2 ? 2 : ci.chans;   // 多声道场景取前两声道即可
 
-    std::vector<Biquad> hp(chans), hs(chans);
-    for (int c = 0; c < chans; c++) {
-        MakeKHighpass(hp[c], (double)fs);
-        MakeKHighShelf(hs[c], (double)fs);
-    }
+    LoudnessAnalyzer analyzer;
+    analyzer.Reset(fs, chans);
 
     const int blockFrames = (int)(0.4 * fs);
     std::vector<float> pcm((size_t)blockFrames * chans);
-    std::vector<double> blockZ;
-    blockZ.reserve(1024);
 
     for (;;) {
         DWORD bytes = BASS_ChannelGetData(decoder, pcm.data(),
             (DWORD)(pcm.size() * sizeof(float)) | BASS_DATA_FLOAT);
         if (bytes == 0 || bytes == (DWORD)-1) break;
         int frames = (int)(bytes / sizeof(float)) / chans;
-        if (frames <= 0) continue;
-
-        double z = 0;
-        for (int c = 0; c < chans; c++) {
-            double sumSq = 0;
-            for (int i = 0; i < frames; i++) {
-                double x = pcm[(size_t)i * chans + c];
-                double y = hs[c].Process(hp[c].Process(x));
-                sumSq += y * y;
-            }
-            z += sumSq / frames;
-        }
-        blockZ.push_back(z);
+        if (frames > 0) analyzer.AddFrames(pcm.data(), frames);
     }
     BASS_StreamFree(decoder);
-
-    if (blockZ.empty()) return -70.0;
-
-    const double absGate = pow(10.0, -70.0 / 10.0);   // 绝对门限 -70 LUFS
-
-    double sum = 0; int n = 0;
-    for (double z : blockZ) if (z > absGate) { sum += z; n++; }
-    if (n == 0) return -70.0;
-    double absMean = sum / n;
-
-    double relGate = absMean * pow(10.0, -10.0 / 10.0);   // 相对门限 -10 LU
-    sum = 0; n = 0;
-    for (double z : blockZ) if (z > relGate) { sum += z; n++; }
-    double finalMean = (n > 0) ? sum / n : absMean;
-
-    double lufs = -0.691 + 10.0 * log10(finalMean);
-    if (lufs < -70.0) lufs = -70.0;
-    return lufs;
+    return analyzer.Result();
 }
 
 // 获取当前播放位置（秒）

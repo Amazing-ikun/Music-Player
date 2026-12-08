@@ -83,6 +83,8 @@ set(SOURCES
     MetadataParser.cpp
     LoudnessCache.h
     LoudnessCache.cpp
+    LoudnessAnalyzer.h
+    LoudnessAnalyzer.cpp
     app.rc
 )
 
@@ -182,6 +184,7 @@ if (MUSICPLAYER_BUILD_TESTS)
         PlaybackController.cpp
         MetadataParser.cpp
         LoudnessCache.cpp
+        LoudnessAnalyzer.cpp
         Logger.cpp
     )
     target_include_directories(MusicPlayerTests PRIVATE

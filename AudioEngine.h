@@ -144,7 +144,6 @@ private:
 
     double MeasureLoudnessLUFS(const std::wstring& filePath);
     double GetLoudnessLUFS(const std::wstring& filePath);
-    float ComputeGainFromLUFS(double lufs);
     bool    m_playing;      // 是否正在播放
     bool    m_paused;       // 是否已暂停
     PlayMode m_playMode;    // 当前播放模式

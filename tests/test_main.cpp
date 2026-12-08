@@ -13,6 +13,7 @@
 #include "PlaybackController.h"
 #include "MetadataParser.h"
 #include "LoudnessCache.h"
+#include "LoudnessAnalyzer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -400,6 +401,68 @@ void TestLoudnessCache() {
     RemoveDirectoryW(dir.c_str());
 }
 
+void TestLoudnessAnalyzer() {
+    // 增益: 目标 -14 LUFS, 抬升方向封顶 1.0
+    CHECK(std::fabs(LoudnessAnalyzer::ComputeGain(-14.0) - 1.0f) < 1e-6);
+    CHECK(std::fabs(LoudnessAnalyzer::ComputeGain(0.0) - 0.199526f) < 1e-4);
+    CHECK(LoudnessAnalyzer::ComputeGain(-60.0) >= LoudnessAnalyzer::ComputeGain(0.0));
+    CHECK(LoudnessAnalyzer::ComputeGain(-60.0) <= 1.0f);
+
+    // 静音 → -70 LUFS
+    {
+        LoudnessAnalyzer a;
+        a.Reset(44100, 1);
+        std::vector<float> zeros(44100, 0.0f);
+        a.AddFrames(zeros.data(), (int)zeros.size());
+        CHECK(a.Result() <= -69.99);
+    }
+
+    const int fs = 44100;
+    const int seconds = 5;
+    std::vector<float> sine((size_t)fs * seconds);
+    for (size_t i = 0; i < sine.size(); i++)
+        sine[i] = (float)(0.5 * std::sin(2.0 * 3.14159265358979323846 * 1000.0 * i / fs));
+
+    LoudnessAnalyzer single;
+    single.Reset(fs, 1);
+    single.AddFrames(sine.data(), (int)sine.size());
+    double singleLufs = single.Result();
+    CHECK(singleLufs > -70.0);
+    CHECK(singleLufs < 0.0);
+
+    // 分块输入与一次性输入结果一致
+    LoudnessAnalyzer chunked;
+    chunked.Reset(fs, 1);
+    for (size_t pos = 0; pos < sine.size(); pos += 1000) {
+        int n = (int)std::min<size_t>(1000, sine.size() - pos);
+        chunked.AddFrames(sine.data() + pos, n);
+    }
+    CHECK(std::fabs(chunked.Result() - singleLufs) < 1e-6);
+
+    // 更小的振幅必须得到更低的响度
+    std::vector<float> quiet(sine.size());
+    for (size_t i = 0; i < quiet.size(); i++) quiet[i] = sine[i] * 0.1f;
+    LoudnessAnalyzer quietAnalyzer;
+    quietAnalyzer.Reset(fs, 1);
+    quietAnalyzer.AddFrames(quiet.data(), (int)quiet.size());
+    CHECK(quietAnalyzer.Result() < singleLufs);
+
+    // 立体声不崩溃且结果有效
+    std::vector<float> stereo((size_t)fs * seconds * 2);
+    for (size_t i = 0; i < (size_t)fs * seconds; i++) {
+        stereo[i * 2] = sine[i];
+        stereo[i * 2 + 1] = sine[i];
+    }
+    LoudnessAnalyzer stereoAnalyzer;
+    stereoAnalyzer.Reset(fs, 2);
+    stereoAnalyzer.AddFrames(stereo.data(), fs * seconds);
+    double stereoLufs = stereoAnalyzer.Result();
+    CHECK(stereoLufs > -70.0);
+    CHECK(stereoLufs < 0.0);
+    // 两个相同声道相加, 响度应比单声道高约 3.01 dB
+    CHECK(std::fabs((stereoLufs - singleLufs) - 3.0103) < 0.02);
+}
+
 void TestPlaybackControllerState() {
     AudioEngine audio;
     PlaylistManager playlist;
@@ -484,6 +547,7 @@ int main() {
     TestStateStore();
     TestMetadataParser();
     TestLoudnessCache();
+    TestLoudnessAnalyzer();
     TestPlaybackControllerState();
     TestStatsExport();
 

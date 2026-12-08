@@ -7,6 +7,7 @@
 #include "ListeningHistory.h"
 #include "PathUtil.h"
 #include "AppInfo.h"
+#include "Version.h"
 #include "StateStore.h"
 #include "TextFile.h"
 #include "PlaybackController.h"
@@ -101,8 +102,19 @@ void TestHotkeyEncoding() {
 void TestAppInfo() {
     CHECK(APP_VERSION != nullptr);
     CHECK(CHANGELOG != nullptr);
-    CHECK_W_EQ(std::wstring(APP_VERSION ? APP_VERSION : L""), L"2.1.0");
-    CHECK(std::wstring(CHANGELOG ? CHANGELOG : L"").find(L"v2.1.0") != std::wstring::npos);
+
+    // 版本号只有一个来源: CMakeLists.txt 的 project(VERSION) → Version.h
+    const std::string expected =
+        std::to_string(APP_VERSION_MAJOR) + "." +
+        std::to_string(APP_VERSION_MINOR) + "." +
+        std::to_string(APP_VERSION_PATCH);
+    CHECK(std::string(APP_VERSION_STRING) == expected);
+    CHECK_W_EQ(std::wstring(APP_VERSION ? APP_VERSION : L""),
+               std::wstring(APP_VERSION_STRING_W));
+
+    // About 对话框顶部的更新记录必须包含当前版本
+    CHECK(std::wstring(CHANGELOG ? CHANGELOG : L"").find(
+              std::wstring(L"v") + APP_VERSION_STRING_W) != std::wstring::npos);
 }
 
 void TestPathUtil() {

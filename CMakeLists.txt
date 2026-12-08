@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
-project(MusicPlayer)
+# 版本号唯一来源: 升级版本只改这里的 VERSION
+project(MusicPlayer VERSION 2.1.0)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -81,10 +82,18 @@ set(SOURCES
     app.rc
 )
 
+# 单一版本源: Version.h.in → <build>/Version.h, 供 app.rc 与 AppInfo.cpp 共用
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/Version.h.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/Version.h"
+    @ONLY)
+
 add_executable(MusicPlayer WIN32 ${SOURCES} icon.ico)
+target_include_directories(MusicPlayer PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
 # Ensure resource recompilation when icon changes
-set_source_files_properties(app.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/icon.ico")
+set_source_files_properties(app.rc PROPERTIES OBJECT_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/icon.ico;${CMAKE_CURRENT_BINARY_DIR}/Version.h")
 
 # MSVC: UTF-8 source encoding (supports Chinese chars in string literals)
 if (MSVC)
@@ -169,7 +178,9 @@ if (MUSICPLAYER_BUILD_TESTS)
         PlaybackController.cpp
         Logger.cpp
     )
-    target_include_directories(MusicPlayerTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(MusicPlayerTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_BINARY_DIR})
     target_link_libraries(MusicPlayerTests PRIVATE
         winmm comctl32 ole32 shell32 user32 gdi32 gdiplus oleaut32)
     if (MINGW)

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #include "AppInfo.h"
+#include "Version.h"
 
-// MusicPlayer version
-const wchar_t* APP_VERSION = L"2.1.0";
+// MusicPlayer version (唯一来源: CMakeLists.txt 的 project(VERSION))
+const wchar_t* APP_VERSION = APP_VERSION_STRING_W;
 
 // Changelog — shown in the About dialog
 const wchar_t* CHANGELOG =

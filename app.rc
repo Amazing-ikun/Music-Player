@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #include "Resource.h"
+#include "Version.h"   // 由 CMake 从 CMakeLists.txt 的 project(VERSION) 生成
 
 // App icon (32x32, 32-bit)
 IDI_APP_ICON ICON "icon.ico"
 
 // 版本信息: 供 exe 属性页显示, 并让安装包直接读取版本号而非写死
 1 VERSIONINFO
- FILEVERSION 2,1,0,0
- PRODUCTVERSION 2,1,0,0
+ FILEVERSION APP_VERSION_MAJOR,APP_VERSION_MINOR,APP_VERSION_PATCH,0
+ PRODUCTVERSION APP_VERSION_MAJOR,APP_VERSION_MINOR,APP_VERSION_PATCH,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -20,11 +21,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "MusicPlayer"
             VALUE "FileDescription",  "本地音乐播放器"
-            VALUE "FileVersion",      "2.1.0"
+            VALUE "FileVersion",      APP_VERSION_STRING
             VALUE "InternalName",     "MusicPlayer"
             VALUE "OriginalFilename", "MusicPlayer.exe"
             VALUE "ProductName",      "MusicPlayer"
-            VALUE "ProductVersion",   "2.1.0"
+            VALUE "ProductVersion",   APP_VERSION_STRING
         END
     END
     BLOCK "VarFileInfo"

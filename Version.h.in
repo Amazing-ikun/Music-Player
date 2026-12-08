@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// 由 CMake 根据 CMakeLists.txt 里的 project(MusicPlayer VERSION x.y.z) 生成。
+// 升级版本号只需修改 CMakeLists.txt 的 project() VERSION, 不要手改生成文件。
+#ifndef MUSICPLAYER_VERSION_H
+#define MUSICPLAYER_VERSION_H
+
+#define APP_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define APP_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define APP_VERSION_PATCH @PROJECT_VERSION_PATCH@
+
+// 给 RC 的 VERSIONINFO 和 C++ 共用
+#define APP_VERSION_STRING "@PROJECT_VERSION@"
+#define APP_VERSION_STRING_W L"@PROJECT_VERSION@"
+
+#endif  // MUSICPLAYER_VERSION_H

@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// 轻量单元测试入口: 不依赖第三方框架, 失败时返回非 0。
+// 覆盖不依赖 HWND / BASS 的纯逻辑, 供架构迁移期间做行为回归。
+#include "Settings.h"
+#include "Hotkey.h"
+#include "PlaylistManager.h"
+#include "ListeningHistory.h"
+
+#include <cstdio>
+#include <string>
+
+namespace {
+
+int g_failures = 0;
+int g_checks = 0;
+
+void Fail(const char* expr, const char* file, int line) {
+    ++g_failures;
+    std::printf("FAIL %s:%d  %s\n", file, line, expr);
+}
+
+void FailW(const char* expr, const char* file, int line,
+           const std::wstring& actual, const std::wstring& expected) {
+    ++g_failures;
+    std::printf("FAIL %s:%d  %s\n", file, line, expr);
+    std::printf("  actual  : %ls\n", actual.c_str());
+    std::printf("  expected: %ls\n", expected.c_str());
+}
+
+#define CHECK(expr) do { ++g_checks; if (!(expr)) Fail(#expr, __FILE__, __LINE__); } while (0)
+#define CHECK_W_EQ(actual, expected) do { \
+    ++g_checks; \
+    const std::wstring a_ = (actual); \
+    const std::wstring e_ = (expected); \
+    if (a_ != e_) FailW(#actual " == " #expected, __FILE__, __LINE__, a_, e_); \
+} while (0)
+#define CHECK_STR_CONTAINS(haystack, needle) do { \
+    ++g_checks; \
+    const std::string h_ = (haystack); \
+    if (h_.find(needle) == std::string::npos) Fail(#haystack " contains " #needle, __FILE__, __LINE__); \
+} while (0)
+
+void TestParseColor() {
+    COLORREF c = 0;
+    CHECK(ParseColor(L"#FF8000", c));
+    CHECK(c == RGB(255, 128, 0));
+    CHECK(ParseColor(L"255,128,0", c));
+    CHECK(c == RGB(255, 128, 0));
+    CHECK(ParseColor(L"255 128 0", c));
+    CHECK(c == RGB(255, 128, 0));
+    CHECK(ParseColor(L"  #00ff00  ", c));
+    CHECK(c == RGB(0, 255, 0));
+    CHECK(!ParseColor(L"", c));
+    CHECK(!ParseColor(L"#GGGGGG", c));
+    CHECK(!ParseColor(L"256,0,0", c));
+}
+
+void TestColorToHex() {
+    CHECK_W_EQ(ColorToHex(RGB(255, 128, 0)), L"#FF8000");
+    CHECK_W_EQ(ColorToHex(RGB(0, 0, 0)), L"#000000");
+    CHECK_W_EQ(ColorToHex(RGB(18, 52, 86)), L"#123456");
+}
+
+void TestHotkeyEncoding() {
+    CHECK_W_EQ(HotkeyToString(VK_LEFT, MOD_CONTROL), L"Ctrl+Left");
+    CHECK_W_EQ(HotkeyToString(VK_UP, MOD_CONTROL | MOD_ALT), L"Ctrl+Alt+Up");
+    CHECK_W_EQ(HotkeyToString('A', MOD_ALT), L"Alt+A");
+    CHECK_W_EQ(BindingToCode(VK_LEFT, MOD_CONTROL), L"C+Left");
+    CHECK_W_EQ(BindingToCode(VK_LEFT, MOD_CONTROL | MOD_ALT), L"CA+Left");
+    CHECK_W_EQ(BindingToCode('P', 0), L"P");
+
+    int vk = 0, mod = 0;
+    CHECK(CodeToBinding(L"C+Left", vk, mod));
+    CHECK(vk == VK_LEFT);
+    CHECK(mod == MOD_CONTROL);
+
+    CHECK(CodeToBinding(L"CA+P", vk, mod));
+    CHECK(vk == 'P');
+    CHECK(mod == (MOD_CONTROL | MOD_ALT));
+
+    CHECK(!CodeToBinding(L"Left", vk, mod));  // 无修饰键前缀
+    CHECK(!CodeToBinding(L"C+", vk, mod));    // 无键名
+    CHECK(!CodeToBinding(L"C+NoSuchKey", vk, mod));  // 未知键名不能崩溃
+
+    // 名称表之外的虚拟键 (如 F1) 通过 "VK_<十进制>" 持久化, 必须能解析回来
+    CHECK_W_EQ(BindingToCode(VK_F1, MOD_CONTROL), L"C+VK_112");
+    CHECK(CodeToBinding(L"C+VK_112", vk, mod));
+    CHECK(vk == VK_F1);
+    CHECK(mod == MOD_CONTROL);
+}
+
+void TestAudioExtension() {
+    CHECK(PlaylistManager::IsAudioExtension(L".mp3"));
+    CHECK(PlaylistManager::IsAudioExtension(L".MP3"));
+    CHECK(PlaylistManager::IsAudioExtension(L".flac"));
+    CHECK(PlaylistManager::IsAudioExtension(L".wav"));
+    CHECK(!PlaylistManager::IsAudioExtension(L".ogg"));
+    CHECK(!PlaylistManager::IsAudioExtension(L"mp3"));
+    CHECK(!PlaylistManager::IsAudioExtension(L""));
+}
+
+void TestStatsExport() {
+    StatsExportData data;
+    data.dailyRecords.push_back({ L"2026-12-08", L"周一", 125.0 });
+    data.weeklyRecords.push_back({ L"第50周", L"12/08-12/14", 125.0 });
+    data.topSongs.push_back({ L"Artist - Song", 3 });
+    data.totalSeconds = 125.0;
+
+    ExportOptions all;
+    all.asCsv = true;
+
+    std::string csv = data.ToCsv(all);
+    CHECK_STR_CONTAINS(csv, "每日听歌记录");
+    CHECK_STR_CONTAINS(csv, "2026-12-08");
+    CHECK_STR_CONTAINS(csv, "125");
+    CHECK_STR_CONTAINS(csv, "每周统计");
+    CHECK_STR_CONTAINS(csv, "第50周");
+    CHECK_STR_CONTAINS(csv, "Artist - Song");
+
+    std::string json = data.ToJson(all);
+    CHECK_STR_CONTAINS(json, "\"totalSeconds\"");
+    CHECK_STR_CONTAINS(json, "\"date\":\"2026-12-08\"");
+    CHECK_STR_CONTAINS(json, "\"name\":\"Artist - Song\"");
+    CHECK_STR_CONTAINS(json, "125");
+
+    ExportOptions onlyTotal;
+    onlyTotal.includeDaily = false;
+    onlyTotal.includeWeekly = false;
+    onlyTotal.includeTopSongs = false;
+    onlyTotal.includeTotal = true;
+    std::string csvTotal = data.ToCsv(onlyTotal);
+    CHECK_STR_CONTAINS(csvTotal, "125");
+    CHECK(csvTotal.find("每日听歌记录") == std::string::npos);
+}
+
+}  // namespace
+
+int main() {
+    TestParseColor();
+    TestColorToHex();
+    TestHotkeyEncoding();
+    TestAudioExtension();
+    TestStatsExport();
+
+    std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

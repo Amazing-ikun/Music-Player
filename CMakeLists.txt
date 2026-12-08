@@ -140,6 +140,29 @@ add_custom_command(TARGET MusicPlayer POST_BUILD
 )
 
 # ============================================
+# Unit tests (不依赖 HWND / BASS 的纯逻辑)
+# ============================================
+option(MUSICPLAYER_BUILD_TESTS "Build MusicPlayer unit tests" ON)
+if (MUSICPLAYER_BUILD_TESTS)
+    enable_testing()
+    add_executable(MusicPlayerTests
+        tests/test_main.cpp
+        Settings.cpp
+        Hotkey.cpp
+        PlaylistManager.cpp
+        ListeningHistory.cpp
+        TextFile.cpp
+    )
+    target_include_directories(MusicPlayerTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(MusicPlayerTests PRIVATE
+        winmm comctl32 ole32 shell32 user32 gdi32 gdiplus oleaut32)
+    if (MINGW)
+        target_link_options(MusicPlayerTests PRIVATE -static-libgcc -static-libstdc++)
+    endif()
+    add_test(NAME MusicPlayerTests COMMAND MusicPlayerTests)
+endif()
+
+# ============================================
 # 发布暂存 (供 Inno Setup 打包)
 # ============================================
 # 用法: cmake --install <build-dir> --prefix dist

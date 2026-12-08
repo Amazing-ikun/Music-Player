@@ -68,6 +68,8 @@ set(SOURCES
     Hotkey.cpp
     TextFile.h
     TextFile.cpp
+    Logger.h
+    Logger.cpp
     app.rc
 )
 

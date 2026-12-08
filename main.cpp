@@ -136,6 +136,7 @@ static const wchar_t* CHANGELOG =
 #include "Dialogs.h"
 #include "Hotkey.h"
 #include "TextFile.h"
+#include "Logger.h"
 #include <chrono>
 
 namespace {
@@ -176,47 +177,6 @@ static std::wstring GetDisplayName(const std::wstring& path) {
             file = file.substr(0, dot);
     }
     return file;
-}
-
-static void WriteLog(const wchar_t* format, ...) {
-    std::wstring filePath = GetExeDirectory() + L"\\.error.log";
-    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_WRITE,
-        FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return;
-
-    // 空文件先写 UTF-8 BOM, 便于文本编辑器正确识别编码
-    if (GetFileSize(hFile, NULL) == 0) {
-        const BYTE bomUtf8[] = { 0xEF, 0xBB, 0xBF };
-        DWORD written = 0;
-        WriteFile(hFile, bomUtf8, 3, &written, NULL);
-    }
-    SetFilePointer(hFile, 0, NULL, FILE_END);
-
-    time_t now = time(NULL);
-    struct tm* t = localtime(&now);
-    wchar_t ts[64];
-    wcsftime(ts, 64, L"[%Y-%m-%d %H:%M:%S] ", t);
-
-    wchar_t buf[1024];
-    va_list args;
-    va_start(args, format);
-    vswprintf(buf, 1024, format, args);
-    va_end(args);
-
-    // 与项目其它文件一致, 用 UTF-8 落盘, 避免裸写 UTF-16LE 导致日志被读成乱码
-    std::string line = WideToUtf8(std::wstring(ts) + buf + L"\n");
-    DWORD written = 0;
-    WriteFile(hFile, line.data(), (DWORD)line.size(), &written, NULL);
-    CloseHandle(hFile);
-}
-
-static void Log(const wchar_t* fmt, ...) {
-    va_list a;
-    va_start(a, fmt);
-    wchar_t msg[512];
-    vswprintf(msg, 512, fmt, a);
-    va_end(a);
-    WriteLog(msg);
 }
 
 static const wchar_t* COL_LABELS[4] = { L"#", L"标题", L"专辑", L"时长" };

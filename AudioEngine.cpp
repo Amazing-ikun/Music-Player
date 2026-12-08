@@ -331,6 +331,9 @@ bool AudioEngine::Initialize(HWND hwnd) {
         m_error = AudioError::MissingCodec;
         return false;
     }
+    // 优先用 bassflac 解码 FLAC: Media Foundation 对元数据区(如超大内嵌封面)有约 4MB 上限,
+    // 超过会把整个文件判为 BASS_ERROR_FILEFORM。插件缺失时不报错, 仅回落 MF。
+    BASS_PluginLoad("bassflac.dll", 0);
     m_error = AudioError::Success;
     // 设置全局音量，BASS_CONFIG_GVOL_STREAM 范围 0-10000
     BASS_SetConfig(BASS_CONFIG_GVOL_STREAM, m_volume * 100);
@@ -380,16 +383,28 @@ bool AudioEngine::Load(const std::wstring& filePath) {
         BASS_STREAM_DECODE | BASS_UNICODE);
     if (!decoder) {
         m_error = MapBassError(BASS_ErrorGetCode());
-        // 如果是 FLAC 文件且解码器缺失，给出更明确的提示
+        // FLAC 失败时改走 bassflac 再试一次: 它能容忍 MF 拒绝的超大/畸形元数据
         if ((m_error == AudioError::UnsupportedFormat || m_error == AudioError::UnsupportedParam)
             && HasExtension(filePath, L".flac")) {
             // 注意: 用 BASSDEF 函数指针后 NOBASSOVERLOADS 生效, 宽字符重载版不存在,
             // 故这里传窄字符串(插件名为固定 ASCII, 无影响)
-            if (!BASS_PluginLoad("bassflac.dll", 0)) {
+            bool pluginReady = BASS_PluginLoad("bassflac.dll", 0) != 0;
+            if (!pluginReady && BASS_ErrorGetCode() == BASS_ERROR_ALREADY)
+                pluginReady = true;   // Initialize 中已加载
+            if (!pluginReady) {
                 m_error = AudioError::MissingCodec;
+                return false;
             }
+            decoder = BASS_StreamCreateFile(FALSE, filePath.c_str(), 0, 0,
+                BASS_STREAM_DECODE | BASS_UNICODE);
+            if (!decoder) {
+                m_error = MapBassError(BASS_ErrorGetCode());
+                return false;
+            }
+            m_error = AudioError::Success;
+        } else {
+            return false;
         }
-        return false;
     }
 
     m_stream = BASS_FX_TempoCreate(decoder, BASS_FX_FREESOURCE | BASS_STREAM_AUTOFREE);

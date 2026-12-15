@@ -4,6 +4,7 @@
 #include "PlaylistManager.h"
 
 #include <utility>
+#include <windows.h>
 
 DurationScanService::DurationScanService(PlaylistManager& playlist,
                                          DurationCache& cache,
@@ -72,6 +73,11 @@ bool DurationScanService::Step() {
 
     if (needProbe) {
         double dur = m_probe ? m_probe(song.filePath) : 0.0;
+        bool missing = dur<=0 && GetFileAttributesW(song.filePath.c_str())==INVALID_FILE_ATTRIBUTES;
+        if (song.missing != missing) {
+            song.missing = missing;
+            if (m_listener) m_listener->OnDurationUpdated(idx);
+        }
         if (dur > 0) {
             song.duration = dur;
             m_cache.Put(song.filePath, dur);

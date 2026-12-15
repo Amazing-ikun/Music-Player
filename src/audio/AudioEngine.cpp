@@ -203,19 +203,6 @@ bool AudioEngine::Load(const std::wstring& filePath) {
         m_error = AudioError::InitFailed;
         return false;
     }
-    Stop();
-
-    m_currentPath = filePath;
-    m_songGain = 1.0f;   // 待 MainWindow 调用 ApplyBalance() 后按歌曲响度覆盖
-
-    // 释放前一个流（如果未被 AUTOFREE 自动释放）
-    m_fading = false;
-    m_fadeSync = 0;
-    if (m_stream) {
-        BASS_StreamFree(m_stream);
-        m_stream = 0;
-    }
-
     // 检查文件是否为空
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (GetFileAttributesExW(filePath.c_str(), GetFileExInfoStandard, &fad)) {
@@ -254,13 +241,27 @@ bool AudioEngine::Load(const std::wstring& filePath) {
         }
     }
 
-    m_stream = BASS_FX_TempoCreate(decoder, BASS_FX_FREESOURCE | BASS_STREAM_AUTOFREE);
-    if (!m_stream) {
+    auto candidate = BASS_FX_TempoCreate(decoder, BASS_FX_FREESOURCE | BASS_STREAM_AUTOFREE);
+    if (!candidate) {
         m_error = MapBassError(BASS_ErrorGetCode());
         BASS_StreamFree(decoder);
         return false;
     }
 
+    Stop();
+
+    m_currentPath = filePath;
+    m_songGain = 1.0f;   // 待 MainWindow 调用 ApplyBalance() 后按歌曲响度覆盖
+
+    // 释放前一个流（如果未被 AUTOFREE 自动释放）
+    m_fading = false;
+    m_fadeSync = 0;
+    if (m_stream) {
+        BASS_StreamFree(m_stream);
+        m_stream = 0;
+    }
+
+    m_stream = candidate;
     // 应用当前倍速
     double tempo = (m_speed - 1.0) * 100.0;
     BASS_ChannelSetAttribute(m_stream, BASS_ATTRIB_TEMPO, tempo);
@@ -517,21 +518,21 @@ void AudioEngine::NotifyEndOfSong() {
 
 // 静态回调：BASS 播放结束同步
 // 在线程上下文中调用，仅做 PostMessage
-void CALLBACK AudioEngine::EndSyncProc(DWORD /*handle*/, DWORD /*channel*/,
+void CALLBACK AudioEngine::EndSyncProc(DWORD /*handle*/, DWORD channel,
                                         DWORD /*data*/, void* user) {
     AudioEngine* engine = static_cast<AudioEngine*>(user);
     if (engine && engine->m_notifyHwnd) {
-        PostMessage(engine->m_notifyHwnd, engine->m_notifyMsg, 0, 0);
+        PostMessage(engine->m_notifyHwnd, engine->m_notifyMsg, channel, 0);
     }
 }
 
 // 淡出同步：音量滑到 0 后通知主线程执行暂停操作
 // 注意：BASS 同步回调中禁止调用 BASS API，仅做 PostMessage
-void CALLBACK AudioEngine::FadeSyncProc(DWORD, DWORD, DWORD, void* user) {
+void CALLBACK AudioEngine::FadeSyncProc(DWORD, DWORD channel, DWORD, void* user) {
     AudioEngine* engine = static_cast<AudioEngine*>(user);
     if (!engine) return;
     if (engine->m_fadeHwnd) {
-        PostMessage(engine->m_fadeHwnd, engine->m_fadeMsg, 0, 0);
+        PostMessage(engine->m_fadeHwnd, engine->m_fadeMsg, channel, 0);
     }
 }
 

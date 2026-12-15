@@ -4,6 +4,7 @@
 
 // App icon (32x32, 32-bit)
 IDI_APP_ICON ICON "icon.ico"
+1 24 "app.manifest"
 
 // 版本信息: 供 exe 属性页显示, 并让安装包直接读取版本号而非写死
 1 VERSIONINFO
@@ -32,4 +33,14 @@ BEGIN
     BEGIN
         VALUE "Translation", 0x0804, 1200
     END
+END
+
+321 DIALOGEX 0, 0, 230, 76
+STYLE 0x80C800C0
+CAPTION "MusicPlayer"
+FONT 10, "Microsoft YaHei UI"
+BEGIN
+    EDITTEXT 322, 10, 12, 210, 17, 0x00810080
+    DEFPUSHBUTTON "OK", 1, 110, 44, 52, 20
+    PUSHBUTTON "Cancel", 2, 168, 44, 52, 20
 END

@@ -118,9 +118,10 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
-    if MsgBox('是否同时删除设置、听歌历史与错误日志?' + #13#10 +
+    { 静默卸载(/SUPPRESSMSGBOXES)时也使用默认按钮"否", 避免无人值守卸载误删用户数据 }
+    if SuppressibleMsgBox('是否同时删除设置、听歌历史与错误日志?' + #13#10 +
               '选择"否"会保留它们, 以便日后重新安装时继续使用。',
-              mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+              mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
     begin
       DelTree(ExpandConstant('{app}\Data'), True, True, True);
       DeleteFile(ExpandConstant('{app}\.error.log'));

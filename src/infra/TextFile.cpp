@@ -159,3 +159,18 @@ void MigrateLegacyStateFiles() {
         MoveFileW(oldPath.c_str(), newPath.c_str());
     }
 }
+
+bool WriteAtomicFile(const std::wstring& file, const std::string& bytes) {
+    auto tmp = file + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
+               std::to_wstring(GetTickCount64()) + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = WriteFile(h, bytes.data(), (DWORD)bytes.size(), &written, nullptr) &&
+              written == bytes.size() && FlushFileBuffers(h);
+    if (!CloseHandle(h)) ok = false;
+    if (ok && MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return true;
+    DeleteFileW(tmp.c_str());
+    return false;
+}

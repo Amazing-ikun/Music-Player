@@ -4,9 +4,10 @@
 #include <vector>
 
 #include "PlayMode.h"
+#include "UserPlaylistStore.h"
 
 class AudioEngine;
-class PlaylistManager;
+
 
 // 播放编排的宿主回调。控制器不直接操作 UI/托盘/统计, 由宿主在约定时点完成。
 class PlaybackListener {
@@ -42,7 +43,18 @@ public:
 // ============================================
 class PlaybackController {
 public:
-    PlaybackController(AudioEngine& audio, PlaylistManager& playlist);
+    explicit PlaybackController(AudioEngine& audio) : m_audio(audio) {}
+    void SetQueue(PlaylistId origin, SongPaths paths);
+    bool PlayQueue(PlaylistId origin, SongPaths paths, int index);
+    PlaylistId Origin() const { return m_origin; }
+    const SongPaths& Paths() const { return m_paths; }
+    int Count() const { return (int)m_paths.size(); }
+    std::wstring CurrentPath() const;
+    void SchedulePath(const std::wstring& path);
+    std::wstring ScheduledPath() const;
+    void RemovePaths(const SongPaths& removed);
+    void RestoreQueueOrder(SongPaths paths);
+    unsigned Generation() const { return m_generation; }
 
     void SetListener(PlaybackListener* listener) { m_listener = listener; }
 
@@ -62,14 +74,7 @@ public:
     PlayMode Mode() const { return m_mode; }
     void CycleMode();
 
-    // ---- 歌单变化 (在 PlaylistManager 完成插入/删除/排序后调用) ----
-    void Reset();                                 // 换文件夹/清空: 卸载并清空播放状态
-    void ScheduleNext(int index);
-    bool OnSongRemoved(int index);                // 返回被移除的是否为当前曲目
-    void OnSongInserted(int index);
-    void RemapCurrentIndex(const std::wstring& currentPath);
-    void OnPlaylistReordered(const std::wstring& currentPath);
-    void EnsureShuffleValid();
+    void Reset();
     void ClearHistory();
 
     // ---- 查询 ----
@@ -84,10 +89,15 @@ private:
     void Reshuffle();
     void PushPlayHistory(const std::wstring& path);
     void RecordHistory(int newIndex);
-    void MoveNextInShuffle(int index);
+    void MoveNextInShuffle(int index, int previous);
 
     AudioEngine& m_audio;
-    PlaylistManager& m_playlist;
+    SongPaths m_paths;
+    PlaylistId m_origin = LibraryId;
+    unsigned m_generation = 0;
+    std::wstring m_insert, m_interlude;
+    bool PlayScheduled(bool autoplay = true);
+    void Started(int index, bool autoplay = true);
     PlaybackListener* m_listener = nullptr;
 
     int m_currentIndex = -1;

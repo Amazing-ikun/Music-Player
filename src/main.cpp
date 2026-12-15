@@ -6,6 +6,7 @@
 #include <commctrl.h>
 #include <windowsx.h>   // GET_X_LPARAM / GET_Y_LPARAM
 #include "AppInfo.h"
+#include "Version.h"
 
 
 #include <commdlg.h>
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdarg>
+#include <cmath>
 #include <ctime>
 #include <string>
 #include <vector>
@@ -39,15 +41,37 @@
 #include "TrayController.h"
 #include "DurationScanService.h"
 #include "PlaylistView.h"
+#include "PlaylistSidebar.h"
+#include "PlaylistActions.h"
 #include "TimeFormat.h"
 #include <chrono>
+#include <set>
 
 namespace {
     const wchar_t CLASS_NAME[]  = L"MusicPlayerClass";
-    const wchar_t WINDOW_TITLE[] = L"本地音乐播放器";
+    const wchar_t WINDOW_TITLE[] = L"MusicPlayer  ·  v" APP_VERSION_STRING_W;
     constexpr int MIN_W = 680;
     constexpr int MIN_H = 400;
     constexpr int SEEK_RES = 10000;
+
+    bool IsHighContrastActive() {
+        HIGHCONTRASTW hc{sizeof(hc)};
+        return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
+               (hc.dwFlags & HCF_HIGHCONTRASTON);
+    }
+
+    // 明确的双竖线暂停图标 (与底栏播放按钮共用), 不依赖容易与罗马数字混淆的字符
+    void DrawPauseBars(HDC dc, const RECT& rc, COLORREF color, int barW, int barH, int gap) {
+        const int total = barW * 2 + gap;
+        const int x = rc.left + ((rc.right - rc.left) - total) / 2;
+        const int y = rc.top + ((rc.bottom - rc.top) - barH) / 2;
+        HBRUSH brush = CreateSolidBrush(color);
+        RECT left{x, y, x + barW, y + barH};
+        RECT right{x + barW + gap, y, x + total, y + barH};
+        FillRect(dc, &left, brush);
+        FillRect(dc, &right, brush);
+        DeleteObject(brush);
+    }
 }
 
 // MainWindow
@@ -63,15 +87,15 @@ public:
         , m_btnMute(NULL)
         , m_btnLyrics(NULL)
         , m_trackSeek(NULL), m_sliderVol(NULL), m_staticVolPct(NULL)
-        , m_staticTime(NULL), m_staticSong(NULL)
-        , m_playback(m_audio, m_playlist)
+        , m_staticTime(NULL), m_staticSong(NULL), m_staticArtist(NULL)
+        , m_playback(m_audio)
         , m_playlistView(m_playlist)
         , m_lastVol(80)
         , m_userDraggingSeek(false)
-        , m_ctrlPanel(NULL)
+
         , m_listening(false), m_listenStartWall(0), m_saveTick(0)
         , m_durationScan(m_playlist, m_durationCache, &AudioEngine::ProbeDuration)
-        , m_undoValid(false)
+
     {
         srand((unsigned)time(NULL));
         InitDefaultHotkeys();
@@ -101,8 +125,8 @@ public:
 
         if (!RegisterClassExW(&wc)) return false;
 
-        RECT rc = { 0, 0, 860, 520 };
-        AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, TRUE);
+        RECT rc = { 0, 0, 1100, 684 };
+        AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
 
         m_hwnd = CreateWindowExW(0, CLASS_NAME, WINDOW_TITLE,
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -127,16 +151,20 @@ private:
     HWND m_btnMute;
     HWND m_btnLyrics;
     HWND m_trackSeek, m_sliderVol, m_staticVolPct;
-    HWND m_staticTime, m_staticSong;
-    HWND m_ctrlPanel;
+    HWND m_staticTime, m_staticSong, m_staticArtist;
+
 
     // ---- State ----
     AudioEngine      m_audio;
-    PlaylistManager  m_playlist;
+    PlaylistManager m_playlist, m_library;
+    UserPlaylistStore m_store{DataFile(L"user_playlists")};
+    PlaylistId m_source = LibraryId;
+    std::map<PlaylistId, std::pair<int,bool>> m_sortBySource;
     PlaybackController m_playback;
     PlaylistView       m_playlistView;
     int              m_lastVol;   // volume restored on unmute
     bool             m_userDraggingSeek;
+    bool m_cancelSeek=false;
 
     // ---- Settings / Tray ----
     Settings m_settings;
@@ -171,11 +199,14 @@ private:
     DurationScanService m_durationScan;
 
     // ---- Undo remove ----
-    SongInfo m_undoSong;
-    int m_undoIndex;
-    bool m_undoValid;
+    PlaylistActions m_actions;
 
-    HFONT m_hFont;
+    HFONT m_hFont{}, m_titleFont{}, m_iconFont{};
+    HWND m_heading{}, m_count{}, m_find{}, m_nav{}, m_gear{}, m_more{}, m_cover{}, m_endTime{}, m_empty{};
+    PlaylistSidebar m_sidebar;
+    HBITMAP m_art{};
+    HMENU m_mainMenu{};
+    bool m_headingPending=false, m_searchOpen=false, m_openSide=false;
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         MainWindow* win = (MainWindow*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -196,6 +227,56 @@ private:
     // 由它按控件分派到 seek / volume 各自的处理逻辑。
     static LRESULT CALLBACK TrackbarClickProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                           UINT_PTR id, DWORD_PTR refData) {
+        auto host = reinterpret_cast<MainWindow*>(refData);
+        if (msg==WM_NCDESTROY) {
+            RemoveWindowSubclass(hwnd, &MainWindow::TrackbarClickProc, id);
+            return DefSubclassProc(hwnd, msg, wp, lp);
+        }
+        if (msg==WM_ERASEBKGND) return 1;
+        if (msg==WM_PAINT || msg==WM_PRINTCLIENT) {
+            PAINTSTRUCT ps{};
+            HDC dc=msg==WM_PAINT ? BeginPaint(hwnd,&ps) : (HDC)wp;
+            int old=SaveDC(dc);
+            // BeginPaint 会把绘制限制在局部更新区域内, 取消裁剪后整条重绘,
+            // 避免原生 TrackBar 拖动时局部失效留下的旧滑块或粗细参差的轨道。
+            SelectClipRgn(dc,NULL);
+            RECT rc{}, thumb{};
+            GetClientRect(hwnd,&rc);
+            SendMessageW(hwnd,TBM_GETTHUMBRECT,0,(LPARAM)&thumb);
+            int x=(thumb.left+thumb.right)/2, y=rc.bottom/2;
+            if (rc.right>16) x=std::clamp(x,8,(int)rc.right-8);
+            SelectObject(dc,GetStockObject(NULL_PEN));
+            SelectObject(dc,GetStockObject(DC_BRUSH));
+            SetDCBrushColor(dc,RGB(249,250,252));
+            FillRect(dc,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
+            bool enabled=IsWindowEnabled(hwnd)!=FALSE;
+            COLORREF accent=enabled?RGB(7,90,255):RGB(185,195,208);
+            if (rc.right>12) {
+                SetDCBrushColor(dc,RGB(214,220,230));
+                RoundRect(dc,5,y-2,rc.right-4,y+4,4,4);
+                if (x>5) {
+                    SetDCBrushColor(dc,accent);
+                    RoundRect(dc,5,y-2,x+1,y+4,4,4);
+                }
+            }
+            SetDCBrushColor(dc,accent);
+            Ellipse(dc,x-7,y-7,x+8,y+8);
+            SetDCBrushColor(dc,RGB(255,255,255));
+            Ellipse(dc,x-5,y-5,x+6,y+6);
+            if (GetFocus()==hwnd) DrawFocusRect(dc,&rc);
+            RestoreDC(dc,old);
+            if (msg==WM_PAINT) EndPaint(hwnd,&ps);
+            return 0;
+        }
+        if (id==IDC_SLIDER_VOL && host) {
+            if (msg==WM_MOUSEMOVE) {
+                TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd,0};
+                TrackMouseEvent(&track);
+                host->VolumeHint();
+            }
+            if (msg==WM_MOUSELEAVE || msg==WM_CAPTURECHANGED)
+                ShowWindow(host->m_staticVolPct,SW_HIDE);
+        }
         if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             RECT thumb = {};
@@ -236,12 +317,17 @@ private:
                     self->OnHScroll(MAKEWPARAM(TB_THUMBPOSITION, 0), (LPARAM)hwnd);
                 }
                 SetFocus(hwnd);
+                InvalidateRect(hwnd,nullptr,FALSE);
                 return 0;   // 吞掉默认翻页/捕获处理
             }
-        } else if (msg == WM_NCDESTROY) {
-            RemoveWindowSubclass(hwnd, &MainWindow::TrackbarClickProc, id);
         }
-        return DefSubclassProc(hwnd, msg, wp, lp);
+        LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+        // 拖动、松开、捕获丢失、键盘调整后整条失效一次, 确保收尾重绘。
+        if (msg==WM_LBUTTONDOWN || msg==WM_LBUTTONUP || msg==WM_LBUTTONDBLCLK ||
+            msg==WM_MOUSEMOVE || msg==WM_CAPTURECHANGED || msg==WM_MOUSELEAVE ||
+            msg==WM_KEYDOWN || msg==WM_ENABLE)
+            InvalidateRect(hwnd,nullptr,FALSE);
+        return result;
     }
 
     LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
@@ -249,11 +335,42 @@ private:
             if (HandleAccelerator((int)wp)) return 0;
         }
         switch (msg) {
+            case WM_ERASEBKGND: {
+                RECT rc{};
+                GetClientRect(m_hwnd,&rc);
+                HDC dc=(HDC)wp;
+                FillRect(dc,&rc,(HBRUSH)GetStockObject(WHITE_BRUSH));
+                rc.top=rc.bottom-(rc.right<=900?72:84);
+                SetDCBrushColor(dc,RGB(249,250,252));
+                FillRect(dc,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
+                return 1;
+            }
             case WM_CREATE:            OnCreate();                  return 0;
-            case WM_DESTROY:           PostQuitMessage(0);          return 0;
+            case WM_APP+245: m_headingPending=false; Heading(); return 0;
+            case WM_DRAWITEM: DrawControl(*reinterpret_cast<DRAWITEMSTRUCT*>(lp)); return TRUE;
+            case WM_CTLCOLORLISTBOX:
+                if ((HWND)lp==m_sidebar.hwnd) {
+                    SetDCBrushColor((HDC)wp,RGB(238,243,250));
+                    return (LRESULT)GetStockObject(DC_BRUSH);
+                }
+                return DefWindowProcW(m_hwnd,msg,wp,lp);
+            case WM_DESTROY:
+                if (m_art) DeleteObject(m_art);
+                DeleteObject(m_hFont);
+                DeleteObject(m_titleFont);
+                DeleteObject(m_iconFont);
+                DestroyMenu(m_mainMenu);
+                PostQuitMessage(0);          return 0;
             case WM_CLOSE:             OnCloseRequest();            return 0;
             case WM_SIZE:              OnSize(LOWORD(lp), HIWORD(lp)); return 0;
             case WM_GETMINMAXINFO:     OnMinMaxInfo((MINMAXINFO*)lp);  return 0;
+            case WM_CONTEXTMENU:
+                if ((HWND)wp==m_btnMode) {
+                    RECT rect{}; GetWindowRect(m_btnMode,&rect);
+                    TrackPopupMenu(m_playSubMenu,TPM_BOTTOMALIGN,rect.left,rect.top,0,m_hwnd,nullptr);
+                    return 0;
+                }
+                return DefWindowProcW(m_hwnd,msg,wp,lp);
             case WM_COMMAND:           OnCommand(wp, lp);            return 0;
             case WM_HSCROLL:           OnHScroll(wp, lp);            return 0;
             case WM_MOUSEWHEEL:        OnMouseWheel(wp);             return 0;
@@ -283,14 +400,61 @@ private:
                         (int)m_audio.IsPlaying(), (int)m_audio.IsPaused(), (int)m_audio.IsLoaded());
                 }
                 return TRUE;
-            case WM_NOTIFY:            m_playlistView.HandleNotify(lp); return 0;
+            case WM_NOTIFY: {
+                auto nm=(NMHDR*)lp;
+                if (nm->hwndFrom==m_playlistView.Hwnd()) {
+                    if (nm->code==LVN_ITEMCHANGED && (((NMLISTVIEW*)lp)->uChanged & LVIF_STATE) && !m_headingPending) {
+                        m_headingPending=true; PostMessageW(m_hwnd,WM_APP+245,0,0);
+                    }
+                    if (nm->code==NM_CUSTOMDRAW) {
+                        auto d=(NMLVCUSTOMDRAW*)lp;
+                        if (d->nmcd.dwDrawStage==CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                        if (d->nmcd.dwDrawStage==CDDS_ITEMPREPAINT) {
+                            int row=(int)d->nmcd.dwItemSpec;
+                            bool playing=m_playlistView.IsPlayingRow(row);
+                            if (playing && !IsHighContrastActive()) d->clrText=RGB(7,90,255);
+                            if (m_playlistView.IsPausedRow(row))
+                                return CDRF_NOTIFYSUBITEMDRAW | CDRF_NEWFONT;
+                            return CDRF_NEWFONT;
+                        }
+                        if (d->nmcd.dwDrawStage==(CDDS_ITEMPREPAINT|CDDS_SUBITEM)) {
+                            int row=(int)d->nmcd.dwItemSpec;
+                            if (d->iSubItem==0 && m_playlistView.IsPausedRow(row)) {
+                                RECT rc{};
+                                if (ListView_GetSubItemRect(m_playlistView.Hwnd(),row,0,LVIR_BOUNDS,&rc)) {
+                                    // 子项 0 的 rect 是整行范围, 首列宽度由序号列列宽决定
+                                    rc.right=rc.left+ListView_GetColumnWidth(m_playlistView.Hwnd(),0);
+                                    bool selected=(ListView_GetItemState(m_playlistView.Hwnd(),row,LVIS_SELECTED)&LVIS_SELECTED)!=0;
+                                    bool hc=IsHighContrastActive();
+                                    FillRect(d->nmcd.hdc,&rc,
+                                        GetSysColorBrush(selected?COLOR_HIGHLIGHT:COLOR_WINDOW));
+                                    COLORREF color=selected?GetSysColor(COLOR_HIGHLIGHTTEXT)
+                                        :(hc?GetSysColor(COLOR_WINDOWTEXT):RGB(7,90,255));
+                                    DrawPauseBars(d->nmcd.hdc,rc,color,3,12,4);
+                                }
+                                return CDRF_SKIPDEFAULT;
+                            }
+                            return CDRF_DODEFAULT;
+                        }
+                    }
+                }
+                return m_playlistView.HandleNotify(lp);
+            }
             case WM_CTLCOLORSTATIC: {
                 HWND hCtrl = (HWND)lp;
-                if (hCtrl == m_ctrlPanel || hCtrl == m_staticVolPct ||
-                    hCtrl == m_staticTime || hCtrl == m_staticSong) {
+                if (hCtrl==m_heading || hCtrl==m_count) {
+                    SetBkColor((HDC)wp,RGB(255,255,255));
+                    SetTextColor((HDC)wp,hCtrl==m_heading?RGB(20,23,28):RGB(88,98,117));
+                    return (LRESULT)GetStockObject(WHITE_BRUSH);
+                }
+                if (hCtrl == m_staticVolPct ||
+                    hCtrl == m_endTime || hCtrl == m_staticTime ||
+                    hCtrl == m_staticSong || hCtrl == m_staticArtist) {
                     HDC hdc = (HDC)wp;
-                    SetDCBrushColor(hdc, RGB(240, 240, 240));
-                    SetBkColor(hdc, RGB(240, 240, 240));
+                    SetDCBrushColor(hdc, RGB(249, 250, 252));
+                    SetBkColor(hdc, RGB(249, 250, 252));
+                    if (hCtrl == m_staticSong) SetTextColor(hdc, RGB(20, 23, 28));
+                    else if (hCtrl == m_staticArtist) SetTextColor(hdc, RGB(88, 98, 117));
                     return (LRESULT)GetStockObject(DC_BRUSH);
                 }
                 return DefWindowProcW(m_hwnd, msg, wp, lp);
@@ -306,9 +470,9 @@ private:
                 return DefWindowProcW(m_hwnd, msg, wp, lp);
             }
             default:
-                if (msg == WM_USER_SONG_END) { m_playback.HandleSongEnded(); return 0; }
+                if (msg == WM_USER_SONG_END) { if (m_audio.MatchesStream((DWORD)wp)) m_playback.HandleSongEnded(); return 0; }
                 if (msg == WM_APP_TRAY) { OnTrayMessage(lp); return 0; }
-                if (msg == WM_APP_FADE_DONE) { m_playback.HandleFadeComplete(); return 0; }
+                if (msg == WM_APP_FADE_DONE) { if (m_audio.MatchesStream((DWORD)wp)) m_playback.HandleFadeComplete(); return 0; }
                 if (msg == WM_APP_BRING_TO_TOP) {
                     SetForegroundWindow(m_hwnd);
                     return 0;
@@ -360,7 +524,8 @@ private:
         UpdateSpeedMenu();
         UpdateUndoMenuState();
 
-        if (!LoadPlaylist()) {
+        if (!m_store.Load()) MessageBoxW(m_hwnd, m_store.Error().c_str(), L"歌单", MB_ICONWARNING);
+        if (!LoadPlaylist() && GetFileAttributesW(DataFile(L"playlist").c_str()) == INVALID_FILE_ATTRIBUTES) {
             WriteLog(L"播放列表文件不存在或为空，尝试加载上次打开的文件夹");
             LoadFromLastFolder();
         }
@@ -373,10 +538,7 @@ private:
         lyricsHost.hInst = m_hInst;
         lyricsHost.owner = m_hwnd;
         lyricsHost.currentSongPath = [this]() -> std::wstring {
-            int index = m_playback.CurrentIndex();
-            if (index >= 0 && index < m_playlist.GetCount())
-                return m_playlist.GetFile(index);
-            return L"";
+            return m_playback.CurrentPath();
         };
         lyricsHost.playbackPosition = [this]() { return m_audio.GetPosition(); };
         lyricsHost.navigate = [this](bool next) { if (next) m_playback.Next(); else m_playback.Prev(); };
@@ -391,12 +553,14 @@ private:
         m_lyricsCtl.LoadMap();
 
         bool startPlay = (m_settings.autoplay == 1);
-        if (m_settings.rememberProgress && !m_playlist.IsEmpty()) {
-            if (!LoadLastSong() && startPlay)
-                m_playback.PlayAt(0);
-        } else if (startPlay) {
+        SongPaths initial;
+        for (int i:m_playlistView.Visible()) initial.push_back(m_playlist.GetFile(i));
+        m_playback.SetQueue(0, std::move(initial));
+        if (!(m_settings.rememberProgress && LoadLastSong()) && startPlay)
             m_playback.PlayAt(0);
-        }
+        Browse(m_stateStore.LoadView());
+        m_sidebar.Reload(m_source);
+        Heading();
 
         RegisterHotKeys();
         m_tray.Add();
@@ -421,7 +585,8 @@ private:
         m_history.Save(DataFile(L"history"));
         if (m_settings.rememberProgress) SaveLastSong();
         SavePlayCount();
-        SavePlaylist();
+        m_stateStore.SaveView(m_source);
+        // 音乐库变更已即时原子写入，退出时不覆盖用户文件。
         SaveVolume();
         SaveSettings();
         UnregisterHotKeys();
@@ -433,7 +598,7 @@ private:
 
     // Menu bar
     void CreateMenuBar() {
-        HMENU bar = CreateMenu();
+        HMENU bar = CreatePopupMenu();
 
         HMENU fileMenu = CreatePopupMenu();
         AppendMenuW(fileMenu, MF_STRING, ID_FILE_OPENFOLDER, L"打开文件夹(&O)...");
@@ -492,56 +657,76 @@ private:
         AppendMenuW(m_settingsMenu, MF_STRING, ID_SETTINGS_ABOUT, L"关于...");
         AppendMenuW(bar, MF_POPUP, (UINT_PTR)m_settingsMenu, L"设置(&S)");
 
-        SetMenu(m_hwnd, bar);
+        m_mainMenu=bar;
     }
 
     void CreateControls() {
         NONCLIENTMETRICSW ncm = { sizeof(ncm) };
         SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
+        ncm.lfMenuFont.lfHeight=-16;
         m_hFont = CreateFontIndirectW(&ncm.lfMenuFont);
+        ncm.lfMenuFont.lfHeight=-26;
+        ncm.lfMenuFont.lfWeight=FW_BOLD;
+        m_titleFont=CreateFontIndirectW(&ncm.lfMenuFont);
+        m_iconFont=CreateFontW(-19,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI Symbol");
+        m_sidebar.browse=[this](PlaylistId id){
+            m_openSide=false;
+            if (id!=m_source && id && m_store.Data().List(id)->paths.empty()) SetWindowTextW(m_searchEdit,L"");
+            Browse(id);
+            LayoutControls();
+        };
+        m_sidebar.play=[this](PlaylistId id){m_playback.PlayQueue(id,SourcePaths(id),0);};
+        m_sidebar.refresh=[this]{Heading();};
+        m_sidebar.Create(m_hwnd,m_hFont,m_store);
 
         m_playlistView.Create(m_hwnd, m_hInst);
 
-        // ---- Search ----
-        CreateWindowExW(0, L"STATIC", L"搜索:",
-            WS_CHILD | WS_VISIBLE,
-            0, 0, 0, 0, m_hwnd, NULL, m_hInst, NULL);
+        auto label=[&](HFONT font){
+            HWND h=CreateWindowW(L"STATIC",L"",WS_VISIBLE|WS_CHILD|SS_ENDELLIPSIS|SS_NOPREFIX,
+                0,0,0,0,m_hwnd,nullptr,m_hInst,nullptr);
+            SendMessageW(h,WM_SETFONT,(WPARAM)font,FALSE);
+            return h;
+        };
+        m_heading=label(m_titleFont);
+        m_count=label(m_hFont);
+        m_endTime=label(m_hFont);
+        m_gear=NewButton(L"⚙",1031);
+        m_find=NewButton(L"⚲",1032);
+        m_nav=NewButton(L"☰",1033);
+        m_more=NewButton(L"•••",1034);
+        m_cover=NewButton(L"♫",1035);
+        m_empty=NewButton(L"添加歌曲",1036);
         m_searchEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_LEFT,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_SEARCH_EDIT, m_hInst, NULL);
 
-        // Background panel for bottom controls
-        m_ctrlPanel = CreateWindowExW(0, L"STATIC", NULL,
-            WS_CHILD | WS_VISIBLE,
-            0, 0, 0, 0, m_hwnd, (HMENU)IDC_CTRL_PANEL, m_hInst, NULL);
-
         m_btnMode = CreateWindowExW(0, L"BUTTON", L"顺序播放",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_BTN_MODE, m_hInst, NULL);
         m_btnPrev = CreateWindowExW(0, L"BUTTON", L"⏮",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_BTN_PREV, m_hInst, NULL);
         m_btnPlay = CreateWindowExW(0, L"BUTTON", L"▶",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_BTN_PLAY, m_hInst, NULL);
         m_btnNext = CreateWindowExW(0, L"BUTTON", L"⏭",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_BTN_NEXT, m_hInst, NULL);
 
         m_btnLocate = CreateWindowExW(0, L"BUTTON", L"📍",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_BTN_LOCATE, m_hInst, NULL);
 
         m_btnRestart = CreateWindowExW(0, L"BUTTON", L"从头开始",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_BTN_RESTART, m_hInst, NULL);
 
         m_btnMute = CreateWindowExW(0, L"BUTTON", L"🔊",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_BTN_MUTE, m_hInst, NULL);
 
         m_btnLyrics = CreateWindowExW(0, L"BUTTON", L"词",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | BS_PUSHLIKE,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_BTN_LYRICS, m_hInst, NULL);
 
         m_staticVolPct = CreateWindowExW(0, L"STATIC", L"80%",
@@ -566,90 +751,228 @@ private:
         // 让点击轨道立即跳转 (默认是翻页), 见 TrackbarClickProc
         SetWindowSubclass(m_trackSeek, &MainWindow::TrackbarClickProc, IDC_TRACK_SEEK, (DWORD_PTR)this);
 
-        m_staticTime = CreateWindowExW(0, L"STATIC", L"00:00 / 00:00",
+        m_staticTime = CreateWindowExW(0, L"STATIC", L"00:00",
             WS_CHILD | WS_VISIBLE, 0, 0, 0, 0,
             m_hwnd, (HMENU)IDC_STAT_TIME, m_hInst, NULL);
         m_staticSong = CreateWindowExW(0, L"STATIC", L"就绪",
-            WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
+            WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS | SS_NOPREFIX | SS_CENTERIMAGE,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_STAT_SONG, m_hInst, NULL);
+        m_staticArtist = CreateWindowExW(0, L"STATIC", L"",
+            WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS | SS_NOPREFIX | SS_CENTERIMAGE,
+            0, 0, 0, 0, m_hwnd, (HMENU)IDC_STAT_ARTIST, m_hInst, NULL);
 
         HWND ctls[] = { m_btnMode, m_btnPrev, m_btnPlay, m_btnNext, m_btnLocate, m_btnRestart, m_btnMute, m_btnLyrics,
                         m_sliderVol, m_trackSeek, m_staticVolPct,
-                        m_staticTime, m_staticSong };
-        for (auto c : ctls) SendMessageW(c, WM_SETFONT, (WPARAM)m_hFont, TRUE);
+                        m_staticTime, m_staticSong, m_staticArtist };
+        for (auto c : ctls) {
+            SendMessageW(c, WM_SETFONT, (WPARAM)m_hFont, TRUE);
+            if (c!=m_staticTime && c!=m_staticSong && c!=m_staticArtist && c!=m_staticVolPct)
+                SetWindowLongPtrW(c,GWL_STYLE,GetWindowLongPtrW(c,GWL_STYLE)|WS_TABSTOP);
+        }
+        SetWindowLongPtrW(m_playlistView.Hwnd(),GWL_STYLE,GetWindowLongPtrW(m_playlistView.Hwnd(),GWL_STYLE)|WS_TABSTOP);
+        SendMessageW(m_searchEdit,WM_SETFONT,(WPARAM)m_hFont,TRUE);
+        SendMessageW(m_searchEdit,EM_SETCUEBANNER,TRUE,(LPARAM)L"搜索音乐");
         m_playlistView.SetFont(m_hFont);
+        HWND tips=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,
+            WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,CW_USEDEFAULT,CW_USEDEFAULT,
+            CW_USEDEFAULT,CW_USEDEFAULT,m_hwnd,nullptr,m_hInst,nullptr);
+        auto tip=[&](HWND h,const wchar_t* text) {
+            TOOLINFOW info{sizeof(info)};
+            info.hwnd=m_hwnd;
+            info.uFlags=TTF_IDISHWND|TTF_SUBCLASS;
+            info.uId=(UINT_PTR)h;
+            info.lpszText=const_cast<wchar_t*>(text);
+            SendMessageW(tips,TTM_ADDTOOLW,0,(LPARAM)&info);
+        };
+        tip(m_find,L"搜索音乐 (Ctrl+F)");
+        tip(m_nav,L"展开或收起歌单栏");
+        tip(m_gear,L"文件和设置 (Alt+F / Alt+S)");
+        tip(m_cover,L"定位当前歌曲");
+        tip(m_btnMode,L"切换播放模式");
+        tip(m_btnPrev,L"上一首");
+        tip(m_btnPlay,L"播放 / 暂停");
+        tip(m_btnNext,L"下一首");
+        tip(m_btnRestart,L"从头开始");
+        tip(m_btnLocate,L"定位当前歌曲");
+        tip(m_btnLyrics,L"桌面歌词");
+        tip(m_btnMute,L"静音 / 恢复音量");
+        tip(m_more,L"更多播放操作");
+        ShowWindow(m_staticVolPct,SW_HIDE);
 
         LayoutControls();
     }
 
-    void LayoutControls() {
-        RECT rc;
-        GetClientRect(m_hwnd, &rc);
-        int w = rc.right, h = rc.bottom;
-        const int M = 8;
-        const int searchH = 22;
-        const int searchTop = 14;   // 搜索框距菜单栏的顶部间距
-        const int ctrlPanelH = 96;  // bottom panel height: controls + padding
-        const int lvY = searchTop + searchH + M;
-        int panelY = h - ctrlPanelH;
-        int listH = panelY - lvY - M;  // M gap between listview and panel
-        if (listH < 30) listH = 30;
-
-        // Search label + edit at top
-        HWND hSearchLabel = FindWindowExW(m_hwnd, NULL, L"STATIC", L"搜索:");
-        if (hSearchLabel) {
-            SetWindowPos(hSearchLabel, NULL, M, searchTop, 40, searchH, SWP_NOZORDER);
-            SendMessageW(hSearchLabel, WM_SETFONT, (WPARAM)m_hFont, TRUE);
-        }
-        if (m_searchEdit) {
-            SetWindowPos(m_searchEdit, NULL, M + 42, searchTop, w - 2 * M - 42, searchH, SWP_NOZORDER);
-            SendMessageW(m_searchEdit, WM_SETFONT, (WPARAM)m_hFont, TRUE);
-        }
-
-        m_playlistView.Layout(M, lvY, w - 2 * M, listH);
-
-        // Control panel at bottom (created before buttons, so naturally behind them)
-        SetWindowPos(m_ctrlPanel, NULL, 0, panelY, w, ctrlPanelH, SWP_NOZORDER);
-
-        // Controls within panel area
-        int y = panelY;
-        const int BH = 28;
-
-        SetWindowPos(m_btnMode, NULL, M, y + 4, 90, BH, SWP_NOZORDER);
-        int bx = M + 96;
-        SetWindowPos(m_btnPrev, NULL, bx, y + 4, 36, BH, SWP_NOZORDER);
-        bx += 42;
-        SetWindowPos(m_btnPlay, NULL, bx, y + 4, 36, BH, SWP_NOZORDER);
-        bx += 42;
-        SetWindowPos(m_btnNext, NULL, bx, y + 4, 36, BH, SWP_NOZORDER);
-        bx += 42;
-        SetWindowPos(m_btnLocate, NULL, bx, y + 4, 36, BH, SWP_NOZORDER);
-        bx += 42;
-        SetWindowPos(m_btnRestart, NULL, bx, y + 4, 72, BH, SWP_NOZORDER);
-
-        int muteW = 26;
-        int lyricW = 36;
-        int volPctW = 36;
-        int volW = 130;
-        int volX = w - M - volPctW - volW - muteW - 4;
-        SetWindowPos(m_btnLyrics, NULL, volX - lyricW - 4, y + 4, lyricW, BH, SWP_NOZORDER);
-        SetWindowPos(m_btnMute, NULL, volX, y + 4, muteW, BH, SWP_NOZORDER);
-        SetWindowPos(m_staticVolPct, NULL, volX + muteW + 4, y + 6, volPctW, 20, SWP_NOZORDER);
-        SetWindowPos(m_sliderVol, NULL, volX + muteW + 4 + volPctW, y + 4, volW, BH, SWP_NOZORDER);
-
-        y += BH + 6;
-        SetWindowPos(m_trackSeek, NULL, M, y + 2, w - 2 * M, 24, SWP_NOZORDER);
-
-        y += 28;
-        int timeW = 170;
-        SetWindowPos(m_staticTime, NULL, M, y + 2, timeW, 20, SWP_NOZORDER);
-        SetWindowPos(m_staticSong, NULL, M + timeW + 8, y + 2,
-                     w - M - timeW - 16, 20, SWP_NOZORDER);
-
-        // Force immediate redraw of the control panel area
-        InvalidateRect(m_hwnd, NULL, FALSE);
+    HWND NewButton(const wchar_t* text, int id) {
+        auto h = CreateWindowW(L"BUTTON",text,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,
+            0,0,0,0,m_hwnd,(HMENU)(INT_PTR)id,m_hInst,nullptr);
+        SendMessageW(h,WM_SETFONT,(WPARAM)m_hFont,FALSE);
+        return h;
     }
 
+    void Heading() {
+        if (!m_heading) return;
+        auto& data = m_store.Data();
+        auto p = data.List(m_source);
+        const std::wstring& name=p?p->name:data.libraryName;
+        wchar_t previous[102]{};
+        GetWindowTextW(m_heading,previous,102);
+        if (name!=previous) {
+            SetWindowTextW(m_heading,name.c_str());
+            LayoutControls();
+            InvalidateRect(m_heading,nullptr,TRUE);
+        }
+        auto count = std::to_wstring(m_playlist.GetCount()) + L" 首";
+        if (!m_playlistView.FilterQuery().empty())
+            count = std::to_wstring(m_playlistView.Visible().size()) + L" / " + count;
+        int n = ListView_GetSelectedCount(m_playlistView.Hwnd());
+        if (n > 1) count += L" · 已选 " + std::to_wstring(n) + L" 首";
+        SetWindowTextW(m_count,count.c_str());
+        ShowWindow(m_playlistView.Hwnd(),m_playlistView.Visible().empty()?SW_HIDE:SW_SHOWNA);
+        if (!m_playlistView.Visible().empty()) ShowWindow(m_empty,SW_HIDE);
+        else {
+            SetWindowTextW(m_empty,!m_playlistView.FilterQuery().empty()? L"清空搜索" :
+                m_source ? L"从音乐库添加" : L"添加歌曲");
+            ShowWindow(m_empty,SW_SHOWNA);
+            if (GetFocus()==nullptr && GetForegroundWindow()==m_hwnd) SetFocus(m_empty);
+        }
+    }
+
+    void LayoutControls() {
+        if (!m_heading || !m_btnPlay) return;
+        RECT rc{};
+        GetClientRect(m_hwnd,&rc);
+        int w = rc.right, h = rc.bottom;
+        if (!w || !h) return;
+        bool narrow = w<=780, compact=w<=900;
+        int left=narrow?0:std::max(175,w*193/1000);
+        int top=compact?62:80, panel=compact?72:84, y=h-panel;
+        auto place=[](HWND item,int x,int y,int w,int h,bool show=true) {
+            SetWindowPos(item,nullptr,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE|(show?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
+        };
+        place(m_sidebar.hwnd,0,0,narrow?215:left,y,!narrow||m_openSide);
+        if (narrow && m_openSide) BringWindowToTop(m_sidebar.hwnd);
+        place(m_nav,5,10,40,40,narrow);
+        int x=left+(narrow?48:20);
+        bool search=GetFocus()==m_searchEdit || GetWindowTextLengthW(m_searchEdit)>0 || m_searchOpen;
+        int searchWidth=search?(w-left)/3:40;
+        // 按标题控件实际使用的字体测量当前文字, 宽度同时受右侧搜索/齿轮区域限制。
+        HDC dc=GetDC(m_hwnd);
+        HFONT headingFont=(HFONT)SendMessageW(m_heading,WM_GETFONT,0,0);
+        if (!headingFont) headingFont=m_titleFont;
+        HGDIOBJ old=headingFont?SelectObject(dc,headingFont):nullptr;
+        SIZE titleSize{};
+        wchar_t title[512]{};
+        int titleLen=GetWindowTextW(m_heading,title,512);
+        if (titleLen>0) GetTextExtentPoint32W(dc,title,titleLen,&titleSize);
+        if (old) SelectObject(dc,old);
+        ReleaseDC(m_hwnd,dc);
+        int maxTitleWidth=std::max(0,(w-55-searchWidth-x)/2);
+        int titleWidth=std::min(std::max(0,(int)titleSize.cx+20),maxTitleWidth);
+        place(m_heading,x,(top-36)/2,titleWidth,36);
+        place(m_count,x+titleWidth,(top-24)/2,w-62-searchWidth-x-titleWidth,24);
+        place(m_gear,w-50,(top-40)/2,40,40);
+        place(m_find,w-55-searchWidth,(top-40)/2,40,40,!search);
+        place(m_searchEdit,w-55-searchWidth,(top-30)/2,searchWidth,30,search);
+        m_playlistView.Layout(left+10,top,w-left-20,y-top-5);
+        place(m_empty,(left+w)/2-78,(top+y)/2,156,38,m_playlistView.Visible().empty());
+        BringWindowToTop(m_empty);
+        if (narrow && m_openSide) BringWindowToTop(m_sidebar.hwnd);
+        int mid=y+panel/2, cover=compact?36:48;
+        place(m_cover,12,mid-cover/2,cover,cover);
+        int info=w*19/100;
+        int textWidth=std::max(0,info-cover-23);
+        place(m_staticSong,20+cover,mid-22,textWidth,22);
+        place(m_staticArtist,20+cover,mid,textWidth,22);
+        int volume=w*16/100, bh=compact?34:42;
+        int controls=w-volume-(narrow?4:7)*bh-12;
+        place(m_staticTime,info,mid-11,53,22);
+        place(m_trackSeek,info+54,mid-15,controls-info-110,30);
+        place(m_endTime,controls-53,mid-11,53,22);
+        int bx=controls;
+        for(auto b:{m_btnMode,m_btnPrev,m_btnPlay,m_btnNext,m_btnRestart,m_btnLocate,m_btnLyrics,m_more}) {
+            bool show=b==m_more?narrow:(!narrow||b==m_btnPrev||b==m_btnPlay||b==m_btnNext);
+            int size=b==m_btnPlay?bh+8:bh;
+            place(b,bx,mid-size/2,size,size,show);
+            if (show) bx+=size;
+        }
+        place(m_btnMute,w-volume,mid-18,34,36);
+        place(m_sliderVol,w-volume+34,mid-15,volume-45,30);
+        ShowWindow(m_staticVolPct,SW_HIDE);
+        InvalidateRect(m_hwnd,nullptr,TRUE);
+    }
+
+    void DrawControl(const DRAWITEMSTRUCT& d) {
+        if (d.hwndItem==m_sidebar.hwnd) {m_sidebar.Draw(d);return;}
+        auto dc=d.hDC;
+        RECT rc=d.rcItem;
+        const auto b=d.hwndItem;
+        int state=SaveDC(dc);
+        SelectObject(dc,GetStockObject(DC_BRUSH));
+        SelectObject(dc,GetStockObject(NULL_PEN));
+        SetBkMode(dc,TRANSPARENT);
+        SetDCBrushColor(dc,d.itemState&ODS_SELECTED?RGB(215,229,250):RGB(249,250,252));
+        FillRect(dc,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
+        wchar_t buf[100]{};
+        GetWindowTextW(b,buf,100);
+        std::wstring label=buf;
+        SelectObject(dc,m_iconFont);
+        SetTextColor(dc,d.itemState&ODS_DISABLED?RGB(149,155,167):RGB(24,33,48));
+        if (b==m_find) {
+            HPEN pen=CreatePen(PS_SOLID,2,RGB(35,51,73));
+            SelectObject(dc,pen);
+            Ellipse(dc,10,9,26,25);
+            MoveToEx(dc,23,23,nullptr);
+            LineTo(dc,30,30);
+            SelectObject(dc,GetStockObject(NULL_PEN));
+            DeleteObject(pen);
+            label.clear();
+        } else if (b==m_btnPlay || b==m_cover) {
+            InflateRect(&rc,-2,-2);
+            SetDCBrushColor(dc,b==m_cover ? RGB(222,235,255) : RGB(7,90,255));
+            Ellipse(dc,rc.left,rc.top,rc.right,rc.bottom);
+            SetTextColor(dc,b==m_cover?RGB(7,90,255):RGB(255,255,255));
+            label=b==m_cover? L"♫" : m_audio.IsPlaying()&&!m_audio.IsFading()? L"" : L"▶";
+            if (b==m_cover && m_art) {
+                HRGN clip=CreateEllipticRgn(rc.left,rc.top,rc.right,rc.bottom);
+                SelectClipRgn(dc,clip);
+                DeleteObject(clip);
+                BITMAP bm{};
+                GetObject(m_art,sizeof(bm),&bm);
+                HDC src=CreateCompatibleDC(dc);
+                auto old=SelectObject(src,m_art);
+                int size=std::min(bm.bmWidth,bm.bmHeight);
+                SetStretchBltMode(dc,HALFTONE);
+                SetBrushOrgEx(dc,0,0,nullptr);
+                StretchBlt(dc,rc.left,rc.top,rc.right-rc.left,rc.bottom-rc.top,src,
+                    (bm.bmWidth-size)/2,(bm.bmHeight-size)/2,size,size,SRCCOPY);
+                SelectObject(src,old);
+                DeleteDC(src);
+                label.clear();
+            }
+        } else if (b==m_btnMode) label=m_playback.Mode()==PlayMode::Sequential?L"≡":m_playback.Mode()==PlayMode::Shuffle?L"⤨":L"↻¹";
+        else if (b==m_btnRestart) label=L"↺";
+        else if (b==m_btnLocate) label=L"◎";
+        else if (b==m_btnPrev) label=L"Ⅰ◀";
+        else if (b==m_btnNext) label=L"▶Ⅰ";
+        else if (b==m_btnLyrics && m_settings.lyricsShow) SetTextColor(dc,RGB(7,90,255));
+        else if (b==m_empty) SelectObject(dc,m_hFont);
+        DrawTextW(dc,label.c_str(),-1,&rc,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+        if (b==m_btnPlay && m_audio.IsPlaying() && !m_audio.IsFading())
+            DrawPauseBars(dc,rc,RGB(255,255,255),4,14,4);
+        if (d.itemState&ODS_FOCUS) DrawFocusRect(dc,&rc);
+        RestoreDC(dc,state);
+    }
+
+    void LoadArtwork() {
+        if (m_art) { DeleteObject(m_art); m_art=nullptr; }
+        IShellItemImageFactory* factory=nullptr;
+        auto path=m_playback.CurrentPath();
+        if (!path.empty() && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(),nullptr,IID_PPV_ARGS(&factory)))) {
+            factory->GetImage({64,64},SIIGBF_THUMBNAILONLY,&m_art);
+            factory->Release();
+        }
+        InvalidateRect(m_cover,nullptr,FALSE);
+    }
     void CenterWindow() {
         RECT rc;
         GetWindowRect(m_hwnd, &rc);
@@ -667,7 +990,97 @@ private:
         mmi->ptMinTrackSize.y = MIN_H;
     }
 
-    // WM_COMMAND
+    void ShowSearch() {
+        m_searchOpen=true;
+        LayoutControls();
+        SetFocus(m_searchEdit);
+        SendMessageW(m_searchEdit,EM_SETSEL,0,-1);
+    }
+    void ShowCommands(int group=-1) {
+        RECT r{};
+        GetWindowRect(m_gear,&r);
+        auto menu=group<0?m_mainMenu:GetSubMenu(m_mainMenu,group);
+        TrackPopupMenu(menu,TPM_RIGHTALIGN,r.right,r.bottom,0,m_hwnd,nullptr);
+    }
+    void More() {
+        HMENU menu=CreatePopupMenu();
+        AppendMenuW(menu,MF_STRING,1,L"播放模式");
+        AppendMenuW(menu,MF_STRING,2,L"从头开始");
+        AppendMenuW(menu,MF_STRING,3,L"定位当前歌曲");
+        AppendMenuW(menu,MF_STRING,4,L"桌面歌词");
+        RECT r{};
+        GetWindowRect(m_more,&r);
+        int cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_BOTTOMALIGN,r.left,r.top,0,m_hwnd,nullptr);
+        DestroyMenu(menu);
+        HWND buttons[]={m_btnMode,m_btnRestart,m_btnLocate,m_btnLyrics};
+        if (cmd) SendMessageW(buttons[cmd-1],BM_CLICK,0,0);
+    }
+
+public:
+    bool FilterKey(const MSG& msg) {
+        if (msg.message!=WM_KEYDOWN && msg.message!=WM_SYSKEYDOWN) return false;
+        HWND h=msg.hwnd;
+        if (h!=m_hwnd && GetParent(h)!=m_hwnd) return false;
+        bool ctrl=GetKeyState(VK_CONTROL)<0;
+        auto key=msg.wParam;
+        if (msg.message==WM_SYSKEYDOWN && (key=='F'||key=='S')) {
+            ShowCommands(key=='F'?0:1);
+            return true;
+        }
+        if (ctrl && key=='Z' && h==m_empty) { UndoRemove(); return true; }
+        if (ctrl && key=='F') { ShowSearch(); return true; }
+        if (key==VK_TAB) {
+            auto next=GetNextDlgTabItem(m_hwnd,h==m_hwnd?nullptr:h,GetKeyState(VK_SHIFT)<0);
+            if (next) SetFocus(next);
+            return true;
+        }
+        if (h==m_trackSeek && key==VK_ESCAPE && m_userDraggingSeek) {
+            m_userDraggingSeek=false;
+            m_cancelSeek=true;
+            ReleaseCapture();
+            m_cancelSeek=false;
+            UpdateTimeDisplay();
+            UpdateSeekDisplay();
+            return true;
+        }
+        if (h==m_searchEdit) {
+            if (key==VK_ESCAPE) {
+                if (GetWindowTextLengthW(h)) SetWindowTextW(h,L"");
+                else SetFocus(m_playlistView.Hwnd());
+                return true;
+            }
+            if (key==VK_RETURN) {
+                SetFocus(m_playlistView.Hwnd());
+                m_playlistView.SelectPlaylistIndex(m_playlistView.PlaylistIndexAtRow(0));
+                return true;
+            }
+            return false;
+        }
+        if (h==m_playlistView.Hwnd()) {
+            if (ctrl && key=='Z') UndoRemove();
+            else if (ctrl && key=='A') { ListView_SetItemState(h,-1,LVIS_SELECTED,LVIS_SELECTED); }
+            else if (key==VK_ESCAPE) { ListView_SetItemState(h,-1,0,LVIS_SELECTED); }
+            else if (key==VK_DELETE) RemoveSelected();
+            else if (key==VK_RETURN || key==VK_APPS || (key==VK_F10 && GetKeyState(VK_SHIFT)<0)) {
+                int row=ListView_GetNextItem(h,-1,LVNI_SELECTED|LVNI_FOCUSED);
+                if (row<0) row=ListView_GetNextItem(h,-1,LVNI_SELECTED);
+                if (row<0) return true;
+                int i=m_playlistView.PlaylistIndexAtRow(row);
+                if (key==VK_RETURN) OnPlaylistItemActivated(i);
+                else {
+                    RECT rc{};
+                    ListView_GetItemRect(h,row,&rc,LVIR_BOUNDS);
+                    POINT pt{30,rc.bottom};
+                    ClientToScreen(h,&pt);
+                    OnPlaylistContextMenu(i,pt);
+                }
+            } else return false;
+            return true;
+        }
+        return false;
+    }
+private:
+
     void OnCommand(WPARAM wp, LPARAM lp) {
         WORD id = LOWORD(wp);
         HWND hCtrl = (HWND)lp;
@@ -744,7 +1157,7 @@ private:
                 case ID_SPEED_CUSTOM:
                     ShowSpeedInputDialog();
                     break;
-                case ID_TRAY_PLAYPAUSE: m_playback.TogglePause(); break;
+                case ID_TRAY_PLAYPAUSE: TogglePlayback(); break;
                 case ID_TRAY_PREV:      m_playback.Prev();        break;
                 case ID_TRAY_NEXT:      m_playback.Next();        break;
                 case ID_TRAY_RESTORE:
@@ -761,14 +1174,27 @@ private:
         } else {
             WORD code = HIWORD(wp);
             if (code == BN_CLICKED) {
-                if      (hCtrl == m_btnPlay) m_playback.TogglePause();
+                if      (hCtrl == m_btnPlay) TogglePlayback();
                 else if (hCtrl == m_btnPrev) m_playback.Prev();
                 else if (hCtrl == m_btnNext) m_playback.Next();
                 else if (hCtrl == m_btnMode) { m_playback.CycleMode(); UpdateModeUI(); }
                 else if (hCtrl == m_btnLocate) LocateCurrentSong();
                 else if (hCtrl == m_btnRestart) RestartCurrentSong();
                 else if (hCtrl == m_btnMute) ToggleMute();
-                else if (hCtrl == m_btnLyrics) m_lyricsCtl.SetVisible(SendMessageW(m_btnLyrics, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                else if (hCtrl==m_btnLyrics) m_lyricsCtl.SetVisible(!m_settings.lyricsShow);
+                else if (hCtrl==m_find) ShowSearch();
+                else if (hCtrl==m_gear) ShowCommands();
+                else if (hCtrl==m_nav) { m_openSide=!m_openSide; LayoutControls(); }
+                else if (hCtrl==m_more) More();
+                else if (hCtrl==m_cover) LocateCurrentSong();
+                else if (hCtrl==m_empty) {
+                    if (!m_playlistView.FilterQuery().empty()) SetWindowTextW(m_searchEdit,L"");
+                    else if (m_source) Browse(0);
+                    else AddFiles();
+                }
+            } else if (hCtrl==m_searchEdit && code==EN_KILLFOCUS) {
+                m_searchOpen=false;
+                PostMessageW(m_hwnd,WM_SIZE,0,0);
             } else if (code == EN_CHANGE && hCtrl == m_searchEdit) {
                 OnSearchChanged();
             }
@@ -781,29 +1207,32 @@ private:
         WORD code = LOWORD(wp);
 
         if (hCtrl == m_trackSeek) {
+            if (m_cancelSeek) return;
             int pos = (int)SendMessageW(m_trackSeek, TBM_GETPOS, 0, 0);
             double len = m_audio.GetLength();
             if (code == TB_THUMBTRACK) {
                 m_userDraggingSeek = true;
-                if (len > 0) {
+                if (len > 0 && std::isfinite(len)) {
                     double p = len * pos / SEEK_RES;
-                    SetWindowTextW(m_staticTime,
-                        (FormatTime(p) + L" / " + FormatTime(len)).c_str());
+                    SetWindowTextW(m_staticTime,FormatTime(p).c_str());
+                    SetWindowTextW(m_endTime,FormatTime(len).c_str());
                 }
             } else {
-                if (len > 0) {
+                m_userDraggingSeek = false;
+                if (len > 0 && std::isfinite(len)) {
                     m_audio.SetPosition(len * pos / SEEK_RES);
                     UpdateTimeDisplay();
                 }
                 if (code == TB_ENDTRACK) {
-                    m_userDraggingSeek = false;
                     if (m_settings.rememberProgress) SaveLastSong();
                 }
             }
+            InvalidateRect(m_trackSeek,nullptr,FALSE);
         } else if (hCtrl == m_sliderVol) {
             int vol = (int)SendMessageW(m_sliderVol, TBM_GETPOS, 0, 0);
             m_audio.SetVolume(vol);
             UpdateVolLabel();
+            InvalidateRect(m_sliderVol,nullptr,FALSE);
         }
     }
 
@@ -820,26 +1249,86 @@ private:
     }
 
     // ---- PlaylistViewListener ----
-    void OnPlaylistItemActivated(int playlistIndex) override {
-        m_playback.PlayFromList(playlistIndex);
+    PlaylistManager& Library() { return m_source ? m_library : m_playlist; }
+
+    SongPaths SourcePaths(PlaylistId id) {
+        if (auto p = m_store.Data().List(id)) return p->paths;
+        SongPaths result;
+        for (auto& song : Library().GetSongs()) result.push_back(song.filePath);
+        return result;
+    }
+
+    int FindInView(const std::wstring& path) const {
+        if (!path.empty())
+            for (int i = 0; i < m_playlist.GetCount(); ++i)
+                if (SamePath(path, m_playlist.GetFile(i))) return i;
+        return -1;
+    }
+
+    void MarkPlaying() {
+        m_playlistView.Mark(FindInView(m_playback.CurrentPath()),
+            !m_audio.IsPlaying() || m_audio.IsFading(), FindInView(m_playback.ScheduledPath()));
+    }
+
+    void Browse(PlaylistId id) {
+        if (id == m_source) return;
+        auto target = m_store.Data().List(id);
+        if (id && !target) return;
+        m_sortBySource[m_source] = {m_playlistView.SortColumn(), m_playlistView.SortAscending()};
+        if (!m_source) std::swap(m_library, m_playlist);
+        m_playlist.Clear();
+        if (!id) std::swap(m_playlist, m_library);
+        else {
+            std::map<std::wstring, const SongInfo*, PathLess> known;
+            for (auto& song : m_library.GetSongs()) known.emplace(song.filePath, &song);
+            for (auto& path : target->paths) {
+                auto it = known.find(path);
+                if (it != known.end()) m_playlist.GetSongs().push_back(*it->second);
+                else m_playlist.AddFile(path);
+            }
+        }
+        m_source = id;
+        m_sidebar.Reload(id);
+        ClearUndo();
+        auto sort = m_sortBySource.try_emplace(id, 0, true).first->second;
+        m_playlistView.SetSortState(sort.first, sort.second);
+        m_playlistView.Refresh();
+        MarkPlaying();
+        UpdateUI();
+    }
+
+    void ClearUndo() {
+        m_actions.Clear();
+        UpdateUndoMenuState();
+    }
+
+    void TogglePlayback() {
+        if (m_audio.IsLoaded() && !m_playback.CurrentPath().empty()) m_playback.TogglePause();
+        else {
+            auto selected = m_playlistView.Selected();
+            if (!selected.empty()) OnPlaylistItemActivated(selected.front());
+            else if (!m_playlistView.Visible().empty()) OnPlaylistItemActivated(m_playlistView.Visible().front());
+        }
+    }
+
+    void OnPlaylistItemActivated(int index) override {
+        SongPaths paths;
+        int at = -1;
+        for (int i : m_playlistView.Visible()) {
+            if (index == i) at = (int)paths.size();
+            paths.push_back(m_playlist.GetFile(i));
+        }
+        m_playback.PlayQueue(m_source, std::move(paths), at);
     }
 
     void OnPlaylistColumnClicked(int column) override {
-        std::wstring curPath;
-        int curIndex = m_playback.CurrentIndex();
-        if (curIndex >= 0 && curIndex < m_playlist.GetCount())
-            curPath = m_playlist.GetFile(curIndex);
-
         m_playlistView.ApplyColumnClick(column);
-
-        if (!curPath.empty()) {
-            m_playback.RemapCurrentIndex(curPath);
-            m_playlistView.SelectPlaylistIndex(m_playback.CurrentIndex());
-        }
     }
 
     void OnPlaylistRefreshStarting() override { m_durationScan.ApplyCache(); }
     void OnPlaylistRefreshed() override {
+        Heading();
+        MarkPlaying();
         if (m_durationScan.EnqueueMissing())
             SetTimer(m_hwnd, TIMER_ID_DURATION_SCAN, 500, NULL);
         else
@@ -850,111 +1339,80 @@ private:
         m_playlistView.UpdateRow(playlistIndex);
     }
 
-    void OnPlaylistContextMenu(int songIdx, POINT pt) override {
-                    const std::wstring& path = m_playlist.GetFile(songIdx);
-
-                    HMENU hMenu = CreatePopupMenu();
-                    HMENU hSpeedMenu = CreatePopupMenu();
-
-                    AppendMenuW(hMenu, MF_STRING, 3101, L"播放(&P)");
-                    AppendMenuW(hMenu, MF_STRING, 3102, L"下一首播放(&N)");
-                    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
-
-                    // Speed submenu
-                    double curSpeed = m_audio.GetSpeed();
-                    struct { int id; const wchar_t* label; double val; } speedItems[] = {
-                        { ID_SPEED_025, L"0.25x", 0.25 },
-                        { ID_SPEED_050, L"0.5x", 0.5 },
-                        { ID_SPEED_075, L"0.75x", 0.75 },
-                        { ID_SPEED_100, L"1x", 1.0 },
-                        { ID_SPEED_125, L"1.25x", 1.25 },
-                        { ID_SPEED_150, L"1.5x", 1.5 },
-                        { ID_SPEED_200, L"2x", 2.0 },
-                    };
-                    for (auto& si : speedItems) {
-                        UINT flags = MF_STRING;
-                        if (curSpeed == si.val) flags |= MF_CHECKED;
-                        AppendMenuW(hSpeedMenu, flags, si.id, si.label);
-                    }
-                    AppendMenuW(hSpeedMenu, MF_SEPARATOR, 0, NULL);
-                    AppendMenuW(hSpeedMenu, MF_STRING, ID_SPEED_CUSTOM, L"自定义...");
-                    AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hSpeedMenu, L"倍速播放");
-
-                    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
-                    AppendMenuW(hMenu, MF_STRING, 3103, L"在文件管理器中定位(&L)");
-                    AppendMenuW(hMenu, MF_STRING, 3106, L"匹配歌词(&M)");
-                    AppendMenuW(hMenu, MF_STRING, 3104, L"从列表中移除(&R)");
-                    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
-                    AppendMenuW(hMenu, MF_STRING, 3105, L"属性(&T)");
-                    AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
-                    AppendMenuW(hMenu, MF_STRING | (m_undoValid ? MF_ENABLED : MF_GRAYED),
-                        ID_UNDO_REMOVE, L"撤销移除(&U)");
-
-                    int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD, pt.x, pt.y, 0, m_hwnd, NULL);
-                    DestroyMenu(hMenu);
-
-                    if (cmd > 0) {
-                        switch (cmd) {
-                            case 3101: m_playback.PlayFromList(songIdx); break;
-                            case 3102:
-                                if (!m_audio.IsLoaded() || !m_audio.IsPlaying())
-                                    m_playback.PlayFromList(songIdx);
-                                else
-                                    m_playback.ScheduleNext(songIdx);
-                                break;
-                            case 3103: {
-                                std::wstring param = L"/select,\"" + path + L"\"";
-                                ShellExecuteW(NULL, L"open", L"explorer.exe", param.c_str(), NULL, SW_SHOWNORMAL);
-                                break;
-                            }
-                            case 3106: m_lyricsCtl.MatchForSong(songIdx); break;
-                            case 3104: {
-                                // Save undo info before removal
-                                m_undoSong = m_playlist.GetSong(songIdx);
-                                m_undoIndex = songIdx;
-                                m_undoValid = true;
-                                m_playlist.RemoveAt(songIdx);
-                                bool removedCurrent = m_playback.OnSongRemoved(songIdx);
-                                if (removedCurrent) {
-                                    KillTimer(m_hwnd, TIMER_ID_SEEK);
-                                    StopListening();
-                                }
-                                m_playlistView.Refresh();
-                                m_playlistView.SelectPlaylistIndex(m_playback.CurrentIndex());
-                                UpdateUI();
-                                UpdateUndoMenuState();
-                                UpdateTrayTip();  // 若移除的正是当前歌曲, 托盘需同步清掉
-                                break;
-                            }
-                            case 3105: {
-                                SHELLEXECUTEINFOW sei = { sizeof(sei) };
-                                sei.lpVerb = L"properties";
-                                sei.lpFile = path.c_str();
-                                sei.nShow = SW_SHOW;
-                                sei.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_NOCLOSEPROCESS;
-                                ShellExecuteExW(&sei);
-                                break;
-                            }
-                            case ID_UNDO_REMOVE: UndoRemove(); break;
-                            default:
-                                if (cmd == ID_SPEED_CUSTOM)
-                                    ShowSpeedInputDialog();
-                                else if (cmd >= ID_SPEED_025 && cmd <= ID_SPEED_200) {
-                                    double speeds[] = {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
-                                    int speedIds[] = {ID_SPEED_025, ID_SPEED_050, ID_SPEED_075, ID_SPEED_100, ID_SPEED_125, ID_SPEED_150, ID_SPEED_200};
-                                    double chosenSpeed = 1.0;
-                                    for (int i = 0; i < 7; i++) {
-                                        if (cmd == speedIds[i]) {
-                                            chosenSpeed = speeds[i];
-                                            break;
-                                        }
-                                    }
-                                    m_playback.PlayAt(songIdx);
-                                    ApplySpeed(chosenSpeed);
-                                }
-                                break;
-                        }
-                    }
+    void OnPlaylistContextMenu(int index, POINT pt) override {
+        const auto path = m_playlist.GetFile(index);
+        SongPaths songs;
+        for (int i : m_playlistView.Selected()) songs.push_back(m_playlist.GetFile(i));
+        if (songs.empty()) songs.push_back(path);
+        const bool single = songs.size() == 1;
+        bool scheduled = SamePath(path, m_playback.ScheduledPath());
+        UINT playable = MF_STRING | (m_playlist.GetSong(index).missing ? MF_GRAYED : 0);
+        HMENU menu = CreatePopupMenu();
+        struct Speed { int id; const wchar_t* label; double value; };
+        const Speed speeds[] = {
+            {ID_SPEED_025,L"0.25x",0.25}, {ID_SPEED_050,L"0.5x",0.5},
+            {ID_SPEED_075,L"0.75x",0.75}, {ID_SPEED_100,L"1x",1},
+            {ID_SPEED_125,L"1.25x",1.25}, {ID_SPEED_150,L"1.5x",1.5},
+            {ID_SPEED_200,L"2x",2}
+        };
+        if (single) {
+            AppendMenuW(menu, playable, 3101, L"播放(&P)");
+            AppendMenuW(menu, scheduled ? MF_STRING : playable, 3102,
+                        scheduled ? L"取消预约" : L"下一首播放(&N)");
+            HMENU speed = CreatePopupMenu();
+            for (auto& v : speeds)
+                AppendMenuW(speed, MF_STRING | (m_audio.GetSpeed()==v.value ? MF_CHECKED : 0),v.id,v.label);
+            AppendMenuW(speed, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(speed, MF_STRING, ID_SPEED_CUSTOM, L"自定义...");
+            AppendMenuW(menu, MF_POPUP | playable, (UINT_PTR)speed, L"倍速播放");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        }
+        AppendMenuW(menu, MF_STRING, 3107, L"添加到歌单…");
+        if (single) {
+            AppendMenuW(menu, playable, 3103, L"在文件管理器中定位(&L)");
+            AppendMenuW(menu, playable, 3106, L"匹配歌词(&M)");
+            AppendMenuW(menu, playable, 3105, L"属性(&T)");
+        }
+        auto remove = std::wstring(m_source ? L"从歌单移除" : L"从列表中移除");
+        if (!single) remove += L"（"+std::to_wstring(songs.size())+L" 首）";
+        AppendMenuW(menu, MF_STRING, 3104, remove.c_str());
+        AppendMenuW(menu, MF_STRING | (m_actions.CanUndo(m_source)?0:MF_GRAYED),
+                    ID_UNDO_REMOVE, L"撤销移除(&U)");
+        int cmd=TrackPopupMenu(menu,TPM_RETURNCMD,pt.x,pt.y,0,m_hwnd,nullptr);
+        DestroyMenu(menu);
+        switch (cmd) {
+        case 3107: m_sidebar.AddTo(pt,songs,m_source); break;
+        case 3101: OnPlaylistItemActivated(index); break;
+        case 3102:
+            if (!m_audio.IsLoaded()) OnPlaylistItemActivated(index);
+            else m_playback.SchedulePath(scheduled ? L"" : path);
+            MarkPlaying();
+            break;
+        case 3103: {
+            auto param=L"/select,\""+path+L"\"";
+            ShellExecuteW(m_hwnd,L"open",L"explorer.exe",param.c_str(),nullptr,SW_SHOWNORMAL);
+            break;
+        }
+        case 3106: m_lyricsCtl.MatchForSong(index); break;
+        case 3104: RemoveSelected(); break;
+        case 3105: {
+            SHELLEXECUTEINFOW sei{sizeof(sei)};
+            sei.lpVerb=L"properties";
+            sei.lpFile=path.c_str();
+            sei.nShow=SW_SHOW;
+            sei.fMask=SEE_MASK_INVOKEIDLIST;
+            ShellExecuteExW(&sei);
+            break;
+        }
+        case ID_UNDO_REMOVE: UndoRemove(); break;
+        case ID_SPEED_CUSTOM: ShowSpeedInputDialog(); break;
+        default:
+            for (auto& v:speeds) if (cmd==v.id) {
+                OnPlaylistItemActivated(index);
+                if (SamePath(path,m_playback.CurrentPath())) ApplySpeed(v.value);
+                break;
+            }
+        }
     }
 
     // Timer
@@ -994,21 +1452,27 @@ private:
 
     // ---- PlaybackListener ----
     void OnPlaybackLoadStarted(int) override {
+        m_cancelSeek=true;
+        if (GetCapture()==m_trackSeek) ReleaseCapture();
+        m_cancelSeek=false;
+        m_userDraggingSeek=false;
         KillTimer(m_hwnd, TIMER_ID_SEEK);
+        InvalidateRect(m_trackSeek,nullptr,FALSE);
         StopListening();  // 关闭上一段计时，避免换歌/加载间隙被计入听歌时长
     }
 
     void OnSongLoaded(int) override {
+        LoadArtwork();
         m_lyricsCtl.LoadForCurrentSong();
     }
 
     void OnPlaybackStarted(int index) override {
         StartListening();
-        const std::wstring& path = m_playlist.GetFile(index);
+        auto path = m_playback.CurrentPath();
         m_playCount[path]++;
 
         UpdateUI();
-        m_playlistView.SelectPlaylistIndex(index);
+        int visible = FindInView(path);
 
         double len = m_audio.GetLength();
         std::wstring meta = m_audio.GetFormattedMetadata();
@@ -1020,13 +1484,15 @@ private:
             title  = meta.substr(dash + 3);
         }
 
-        m_playlist.UpdateMetadata(index, artist, title, L"", len);
+        if (visible >= 0) m_playlist.UpdateMetadata(visible, artist, title, L"", len);
         // 播放已知时长, 写入缓存供下次启动直接恢复
         if (len > 0)
             m_durationCache.Put(path, len);
-        m_playlistView.UpdateRow(index);
+        if (visible >= 0) m_playlistView.UpdateRow(visible);
 
         UpdateNowPlayingStatus(index);
+        UpdateSeekDisplay();
+        UpdateTimeDisplay();
         SetTimer(m_hwnd, TIMER_ID_SEEK, 500, NULL);
         m_saveTick = 0;
         UpdateTrayTip();
@@ -1035,7 +1501,7 @@ private:
     void OnPlaybackStateChanged() override {
         if (m_audio.IsFading() || !m_audio.IsPlaying()) {
             // 暂停淡出进行中: 状态先按"已暂停"显示, 托盘等淡出完成再刷
-            SetWindowTextW(m_staticSong, L"已暂停");
+            UpdateNowPlayingStatus(m_playback.CurrentIndex());
         } else {
             StartListening();
             UpdateNowPlayingStatus(m_playback.CurrentIndex());
@@ -1047,7 +1513,7 @@ private:
 
     void OnFadeCompleted() override {
         StopListening();
-        SetWindowTextW(m_staticSong, L"已暂停");
+        UpdateNowPlayingStatus(m_playback.CurrentIndex());
         UpdateUI();
         UpdateTrayTip();
     }
@@ -1057,10 +1523,12 @@ private:
     }
 
     void OnPlaybackStopped() override {
+        KillTimer(m_hwnd,TIMER_ID_SEEK);
+        LoadArtwork();
         StopListening();  // 播放完毕，关闭计时，避免空闲时间被计入
-        SetWindowTextW(m_staticSong, L"播放完毕");
-        SetWindowTextW(m_staticTime, L"00:00 / 00:00");
-        SendMessageW(m_trackSeek, TBM_SETPOS, TRUE, 0);
+        SetSongLines(L"播放完毕", L"");
+        UpdateSeekDisplay();
+        UpdateTimeDisplay();
         EnableWindow(m_trackSeek, FALSE);
         UpdateUI();
         UpdateTrayTip();  // 否则托盘会一直挂着刚放完的那首歌
@@ -1068,12 +1536,11 @@ private:
 
     void OnPlaybackFailed(int index, const std::wstring& error) override {
         std::wstring path;
-        if (index >= 0 && index < m_playlist.GetCount())
-            path = m_playlist.GetFile(index);
+        if (index >= 0 && index < m_playback.Count()) path = m_playback.Paths()[index];
         std::wstring displayName = PathUtil::DisplayName(path);
         WriteLog(L"加载文件失败 [%ls]: %ls", error.c_str(), path.c_str());
-        SetWindowTextW(m_staticSong,
-            (L"无法加载: " + displayName + L" (" + error + L")").c_str());
+        if (!m_audio.IsLoaded())
+            SetSongLines(L"无法加载: " + displayName + L" (" + error + L")", L"");
         MessageBoxW(m_hwnd,
             (L"无法加载文件:\n" + path + L"\n\n错误原因: " + error).c_str(),
             L"播放失败", MB_OK | MB_ICONWARNING);
@@ -1081,31 +1548,52 @@ private:
 
     void OnPlaybackRestored(int index, bool playing) override {
         UpdateUI();
-        m_playlistView.SelectPlaylistIndex(index);
+        MarkPlaying();
+        UpdateTimeDisplay();
+        UpdateSeekDisplay();
         if (playing) {
             StartListening();
             UpdateNowPlayingStatus(index);
             SetTimer(m_hwnd, TIMER_ID_SEEK, 500, NULL);
             m_saveTick = 0;
         } else {
-            SetWindowTextW(m_staticSong, L"已暂停");
+            UpdateNowPlayingStatus(index);
         }
         UpdateTrayTip();
     }
 
+    void SetSongLines(const std::wstring& title, const std::wstring& artist) {
+        if (m_staticSong) SetWindowTextW(m_staticSong, title.c_str());
+        if (m_staticArtist) SetWindowTextW(m_staticArtist, artist.c_str());
+    }
+
     void UpdateNowPlayingStatus(int index) {
-        if (index < 0 || index >= m_playlist.GetCount()) return;
-        const std::wstring& path = m_playlist.GetFile(index);
+        auto path = m_playback.CurrentPath();
+        if (path.empty()) return;
         std::wstring meta = m_audio.GetFormattedMetadata();
-        std::wstring text = L"正在播放: " +
-            (meta.empty() ? PathUtil::DisplayName(path) : meta);
-        double speed = m_audio.GetSpeed();
-        if (speed != 1.0) {
-            wchar_t sb[16];
-            swprintf(sb, 16, L" (%.2gx)", speed);
-            text += sb;
+        std::wstring title, artist;
+        if (meta.empty()) {
+            title = PathUtil::DisplayName(path);
+        } else {
+            auto dash = meta.find(L" - ");
+            if (dash != std::wstring::npos) {
+                artist = meta.substr(0, dash);
+                title = meta.substr(dash + 3);
+            } else {
+                title = meta;
+            }
         }
-        SetWindowTextW(m_staticSong, text.c_str());
+        if (title.empty()) title = PathUtil::DisplayName(path);
+        double speed = m_audio.GetSpeed();
+        std::wstring second = artist;
+        if (std::isfinite(speed) && speed != 1.0) {
+            wchar_t sb[24];
+            swprintf(sb, 24, L"%.2gx", speed);
+            std::wstring tag = L"(" + std::wstring(sb) + L")";
+            if (!second.empty()) second += L" ";
+            second += tag;
+        }
+        SetSongLines(title, second);
     }
 
     // Open folder
@@ -1118,29 +1606,33 @@ private:
         LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
         if (!pidl) return;
 
-        wchar_t path[MAX_PATH];
-        if (SHGetPathFromIDListW(pidl, path)) {
-            StopListening();  // 卸载当前歌曲后停止计时，避免扫描新文件夹期间被计入
-            KillTimer(m_hwnd, TIMER_ID_SEEK);
-            m_playback.Reset();
-            m_userDraggingSeek = false;
-
-            SaveLastFolder(path);
-            m_playlist.ScanFolder(path);
-            m_playlistView.SetSortState(1, true);
-            m_playlistView.Refresh();
-
-            m_playback.EnsureShuffleValid();
-
-            if (!m_playlist.IsEmpty()) {
-                m_playback.PlayAt(0);
-            } else {
-                SetWindowTextW(m_staticSong, L"所选文件夹中没有找到音频文件 (MP3/FLAC/WAV)");
-                UpdateUI();
-                UpdateTrayTip();  // 已卸载上一首, 托盘不能继续显示它
-            }
-        }
+        wchar_t path[MAX_PATH]{};
+        bool valid = SHGetPathFromIDListW(pidl, path);
         CoTaskMemFree(pidl);
+        if (!valid) return;
+        if (!Library().IsEmpty() && MessageBoxW(m_hwnd, L"替换音乐库？个人歌单和音乐文件会保留。",
+            L"打开文件夹", MB_OKCANCEL|MB_DEFBUTTON2) != IDOK) return;
+
+        PlaylistManager candidate;
+        candidate.ScanFolder(path);
+        if (candidate.IsEmpty()) {
+            MessageBoxW(m_hwnd,L"没有找到可播放的歌曲，保留原音乐库。",L"打开文件夹",MB_ICONINFORMATION);
+            return;
+        }
+        SongPaths paths;
+        for (auto& song:candidate.GetSongs()) paths.push_back(song.filePath);
+        if (!m_stateStore.ReplacePlaylist(paths)) {
+            MessageBoxW(m_hwnd,L"无法写入音乐库，原数据已保留。",L"打开文件夹",MB_ICONWARNING);
+            return;
+        }
+        Browse(0);
+        ClearUndo();
+        SaveLastFolder(path);
+        m_playlist=std::move(candidate);
+        m_playlistView.SetSortState(1,true);
+        m_playlistView.Refresh();
+        if (!m_playback.Origin() || !m_audio.IsLoaded()) m_playback.PlayQueue(0,std::move(paths),0);
+        UpdateUI();
     }
 
     // Add files
@@ -1161,53 +1653,30 @@ private:
         if (!GetOpenFileNameW(&ofn)) return;
 
         std::wstring dir = buf;
-        size_t offset = dir.size() + 1;
-        bool added = false;
-        bool hadItems = !m_playlist.IsEmpty();
-
-        if (buf[offset] == L'\0') {
-            std::wstring ext;
-            const wchar_t* dot = wcsrchr(buf, L'.');
-            if (dot) ext = dot;
-            if (PlaylistManager::IsAudioExtension(ext)) {
-                m_playlist.AddFile(buf);
-                added = true;
-            }
-        } else {
-            while (buf[offset] != L'\0') {
-                std::wstring fullPath = dir + L"\\" + (buf + offset);
-                std::wstring ext;
-                const wchar_t* dot = wcsrchr(buf + offset, L'.');
-                if (dot) ext = dot;
-                if (PlaylistManager::IsAudioExtension(ext)) {
-                    bool dup = false;
-                    for (int i = 0; i < m_playlist.GetCount(); i++) {
-                        if (m_playlist.GetFile(i) == fullPath) { dup = true; break; }
-                    }
-                    if (!dup) { m_playlist.AddFile(fullPath); added = true; }
-                }
-                offset += wcslen(buf + offset) + 1;
-            }
+        size_t offset = dir.size()+1;
+        auto paths=SourcePaths(LibraryId);
+        size_t previous=paths.size();
+        std::set<std::wstring,PathLess> seen(paths.begin(),paths.end());
+        auto append=[&](const std::wstring& path) {
+            auto dot=path.find_last_of(L'.');
+            if (dot!=path.npos && PlaylistManager::IsAudioExtension(path.substr(dot)) &&
+                seen.insert(path).second) paths.push_back(path);
+        };
+        if (!buf[offset]) append(dir);
+        else while (buf[offset]) {
+            append(dir+L"\\"+(buf+offset));
+            offset+=wcslen(buf+offset)+1;
         }
-
-        if (added) {
-            // Sort by title after adding files
-            std::wstring curPath;
-            int curIndex = m_playback.CurrentIndex();
-            if (curIndex >= 0 && curIndex < m_playlist.GetCount())
-                curPath = m_playlist.GetFile(curIndex);
-            m_playlist.Sort(1, true);
-            m_playlistView.SetSortState(1, true);
-            m_playback.OnPlaylistReordered(curPath);
-            m_playlistView.Refresh();
-            m_playlistView.SelectPlaylistIndex(m_playback.CurrentIndex());
-            if (!hadItems) m_playback.PlayAt(0);
-            else {
-                SetWindowTextW(m_staticSong,
-                    (L"已添加 " + std::to_wstring(m_playlist.GetCount()) + L" 首歌曲").c_str());
-                UpdateUI();
-            }
+        if (paths.size()==previous) return;
+        if (!m_stateStore.ReplacePlaylist(paths)) {
+            MessageBoxW(m_hwnd,L"无法写入音乐库，原数据已保留。",L"添加歌曲",MB_ICONWARNING);
+            return;
         }
+        Browse(0);
+        for (size_t i=previous;i<paths.size();++i) m_playlist.AddFile(paths[i]);
+        m_playlistView.Refresh();
+        if (previous==0 && !m_audio.IsLoaded()) m_playback.PlayQueue(0,std::move(paths),0);
+        UpdateUI();
     }
 
     // Export playlist to JSON file
@@ -1299,6 +1768,7 @@ private:
         PlayMode pm = m_playback.Mode();
         const wchar_t* labels[] = { L"顺序播放", L"单曲循环", L"随机播放" };
         SetWindowTextW(m_btnMode, labels[(int)pm]);
+        InvalidateRect(m_btnMode,nullptr,FALSE);
 
         CheckMenuItem(m_playSubMenu, ID_PLAY_SEQUENTIAL,
             MF_BYCOMMAND | (pm == PlayMode::Sequential ? MF_CHECKED : MF_UNCHECKED));
@@ -1334,18 +1804,52 @@ private:
     }
 
     void UpdateUndoMenuState() {
-        EnableMenuItem(GetMenu(m_hwnd), ID_UNDO_REMOVE,
-            MF_BYCOMMAND | (m_undoValid ? MF_ENABLED : MF_GRAYED));
+        EnableMenuItem(m_mainMenu, ID_UNDO_REMOVE,
+            MF_BYCOMMAND | (m_actions.CanUndo(m_source) ? MF_ENABLED : MF_GRAYED));
+    }
+
+    bool SaveSongs(const std::vector<SongInfo>& songs) {
+        SongPaths paths;
+        for (auto& s : songs) paths.push_back(s.filePath);
+        if (m_source) {
+            if (m_store.Edit([&](auto& c) {
+                auto p = c.List(m_source);
+                if (!p) return false;
+                p->paths = std::move(paths);
+                return true;
+            })) return true;
+        } else if (m_stateStore.ReplacePlaylist(paths)) return true;
+        MessageBoxW(m_hwnd, L"无法保存列表，原数据已保留。", L"移除或撤销失败", MB_ICONWARNING);
+        return false;
+    }
+
+    void RemoveSelected() {
+        auto selected = m_playlistView.Selected();
+        if (selected.empty()) return;
+        std::set<int> targets(selected.begin(), selected.end());
+        bool affects = m_source == m_playback.Origin();
+        auto prompt = L"从“" + (m_source ? m_store.Data().List(m_source)->name : m_store.Data().libraryName) + L"”移除选中的 " + std::to_wstring(targets.size()) + L" 首歌曲？不会删除磁盘文件。";
+        if (affects && targets.contains(FindInView(m_playback.CurrentPath())))
+            prompt += L"\n当前歌曲将被移除，有后继时切歌，否则停止。";
+        if (MessageBoxW(m_hwnd, prompt.c_str(), L"确认移除", MB_OKCANCEL | MB_DEFBUTTON2) != IDOK) return;
+        if (!m_actions.Remove(m_source, m_playlist.GetSongs(), m_playback, targets,
+            [this](const auto& songs){ return SaveSongs(songs); })) return;
+        m_playlistView.Refresh();
+        if (m_playlistView.Visible().empty()) SetFocus(m_empty);
+        UpdateUndoMenuState();
+        UpdateUI();
+        UpdateTrayTip();
     }
 
     void UndoRemove() {
-        if (!m_undoValid) return;
-        m_playlist.InsertAt(m_undoIndex, m_undoSong);
-        m_playback.OnSongInserted(m_undoIndex);
-        m_undoValid = false;
-        m_playlistView.Refresh();
-        m_playlistView.SelectPlaylistIndex(m_playback.CurrentIndex());
+        std::vector<int> indices;
+        if (!m_actions.Undo(m_source, m_playlist.GetSongs(), m_playback,
+            [this](const auto& songs){ return SaveSongs(songs); }, indices)) return;
         UpdateUndoMenuState();
+        m_playlistView.Refresh();
+        m_playlistView.Select(indices);
+        SetFocus(m_playlistView.Hwnd());
+        UpdateUI();
     }
 
     void UpdateSettingsMenu() {
@@ -1377,9 +1881,8 @@ private:
         wchar_t searchBuf[256] = {};
         if (m_searchEdit) GetWindowTextW(m_searchEdit, searchBuf, 256);
         m_playlistView.SetFilterQuery(searchBuf);
-        // Try to keep current song selected if visible
-        if (m_playback.CurrentIndex() >= 0)
-            m_playlistView.SelectPlaylistIndex(m_playback.CurrentIndex());
+        UpdateUI();
+        MarkPlaying();
     }
 
     
@@ -1412,7 +1915,7 @@ private:
 
     void ExecuteHotkey(int idx) {
         switch (m_hotkeys[idx].id) {
-            case HKID_PLAYPAUSE: m_playback.TogglePause(); break;
+            case HKID_PLAYPAUSE: TogglePlayback(); break;
             case HKID_PREV:      m_playback.Prev();        break;
             case HKID_NEXT:      m_playback.Next();        break;
             case HKID_VOLUP:     AdjustVolume(5);   break;
@@ -1499,14 +2002,16 @@ private:
     
     void UpdateUI() {
         bool loaded = m_audio.IsLoaded();
-        bool hasItems = !m_playlist.IsEmpty();
-        EnableWindow(m_btnPlay,  loaded);
+        MarkPlaying();
+        InvalidateRect(m_btnPlay,nullptr,FALSE);
+        bool hasItems = m_playback.Count() > 0;
+        EnableWindow(m_btnPlay, loaded || !m_playlistView.Visible().empty());
         EnableWindow(m_btnPrev,  hasItems);
         EnableWindow(m_btnNext,  hasItems);
         EnableWindow(m_btnRestart, loaded);
         EnableWindow(m_trackSeek, loaded);
-        EnableWindow(m_sliderVol, loaded);
-        EnableWindow(m_btnMute, loaded);
+        EnableWindow(m_sliderVol, TRUE);
+        EnableWindow(m_btnMute, TRUE);
         if (loaded) {
             SetWindowTextW(m_btnPlay, m_audio.IsPlaying() ? L"⏸" : L"▶");
         }
@@ -1528,15 +2033,44 @@ private:
     }
 
     void LocateCurrentSong() {
-        m_playlistView.SelectPlaylistIndex(m_playback.CurrentIndex());
+        auto path = m_playback.CurrentPath();
+        if (path.empty()) return;
+        if (FindInView(path) < 0) {
+            auto p = m_store.Data().List(m_playback.Origin());
+            Browse(p ? p->id : LibraryId);
+            if (FindInView(path) < 0) Browse(0);
+        }
+        int index = FindInView(path);
+        if (index < 0) { MessageBoxW(m_hwnd,L"当前曲目已不在原来源或音乐库中。",L"定位",MB_ICONINFORMATION); return; }
+        if (m_playlistView.RowForPlaylistIndex(index) < 0) SetWindowTextW(m_searchEdit, L"");
+        ListView_EnsureVisible(m_playlistView.Hwnd(), m_playlistView.RowForPlaylistIndex(index), FALSE);
     }
 
+
+    void VolumeHint() {
+        RECT r{};
+        SendMessageW(m_sliderVol,TBM_GETTHUMBRECT,0,(LPARAM)&r);
+        POINT pt{};
+        GetCursorPos(&pt);
+        ScreenToClient(m_sliderVol,&pt);
+        if (!PtInRect(&r,pt) && GetCapture()!=m_sliderVol) {
+            ShowWindow(m_staticVolPct,SW_HIDE);
+            return;
+        }
+        POINT pos{(r.left+r.right)/2-24,-24};
+        MapWindowPoints(m_sliderVol,m_hwnd,&pos,1);
+        RECT rc{};
+        GetClientRect(m_hwnd,&rc);
+        SetWindowPos(m_staticVolPct,HWND_TOP,std::min((int)pos.x,(int)rc.right-50),pos.y,
+                     48,23,SWP_SHOWWINDOW|SWP_NOACTIVATE);
+    }
 
     void UpdateVolLabel() {
         int vol = (int)SendMessageW(m_sliderVol, TBM_GETPOS, 0, 0);
         wchar_t buf[16];
         swprintf(buf, 16, L"%d%%", vol);
         SetWindowTextW(m_staticVolPct, buf);
+        if (IsWindowVisible(m_staticVolPct)) VolumeHint();
         if (m_btnMute) SetWindowTextW(m_btnMute, vol == 0 ? L"🔇" : L"🔊");
     }
 
@@ -1557,15 +2091,23 @@ private:
     void UpdateSeekDisplay() {
         double len = m_audio.GetLength();
         double pos = m_audio.GetPosition();
-        if (len > 0)
-            SendMessageW(m_trackSeek, TBM_SETPOS, TRUE, (int)(pos / len * SEEK_RES));
+        int value = 0;
+        if (std::isfinite(len) && len > 0 && std::isfinite(pos)) {
+            double ratio = std::clamp(pos / len, 0.0, 1.0);
+            value = (int)(ratio * SEEK_RES + 0.5);
+        }
+        value = std::clamp(value, 0, SEEK_RES);
+        SendMessageW(m_trackSeek, TBM_SETPOS, TRUE, value);
+        InvalidateRect(m_trackSeek,nullptr,FALSE);
     }
 
     void UpdateTimeDisplay() {
         double len = m_audio.GetLength();
         double pos = m_audio.GetPosition();
-        SetWindowTextW(m_staticTime,
-            (FormatTime(pos) + L" / " + FormatTime(len)).c_str());
+        if (!std::isfinite(len) || len < 0) len = 0;
+        if (!std::isfinite(pos) || pos < 0) pos = 0;
+        SetWindowTextW(m_staticTime,FormatTime(pos).c_str());
+        SetWindowTextW(m_endTime,FormatTime(len).c_str());
     }
 
     // ---- Duration cache (Data\durations.mpdf) & progressive scan ----
@@ -1687,12 +2229,12 @@ private:
     void UpdateTrayTip() {
         TrayNowPlaying info;
         int current = m_playback.CurrentIndex();
-        if (current >= 0 && current < m_playlist.GetCount()) {
+        if (current >= 0 && current < m_playback.Count()) {
             info.loaded = m_audio.IsLoaded();
             info.playing = m_audio.IsPlaying();
             info.name = m_audio.GetFormattedMetadata();
             if (info.name.empty())
-                info.name = PathUtil::DisplayName(m_playlist.GetFile(current));
+                info.name = PathUtil::DisplayName(m_playback.CurrentPath());
         }
         m_tray.UpdateNowPlaying(info);
     }
@@ -1713,7 +2255,8 @@ private:
         PlaybackProgress progress;
         progress.index = current;
         progress.position = m_audio.GetPosition();
-        progress.path = m_playlist.GetFile(current);
+        progress.path = m_playback.CurrentPath();
+        progress.origin = m_playback.Origin();
         m_stateStore.SaveProgress(progress);
     }
 
@@ -1721,23 +2264,12 @@ private:
         auto saved = m_stateStore.LoadProgress();
         if (!saved) return false;
 
-        int targetIndex = -1;
-        if (!saved->path.empty()) {
-            for (int i = 0; i < m_playlist.GetCount(); i++) {
-                if (m_playlist.GetFile(i) == saved->path) {
-                    targetIndex = i;
-                    break;
-                }
-            }
-        }
-        if (targetIndex < 0 && saved->index >= 0 &&
-            saved->index < m_playlist.GetCount()) {
-            targetIndex = saved->index;
-        }
-        if (targetIndex >= 0)
-            return m_playback.Restore(targetIndex, saved->position,
-                                      m_settings.autoplay == 1);
-        return false;
+        if (m_store.Data().List(saved->origin)) m_playback.SetQueue(saved->origin, SourcePaths(saved->origin));
+        int target = saved->path.empty() ? saved->index : -1;
+        for (int i = 0; i < m_playback.Count(); ++i)
+            if (SamePath(m_playback.Paths()[i], saved->path)) { target = i; break; }
+        if (target >= 0) m_playback.Restore(target, saved->position, m_settings.autoplay == 1);
+        return true;
     }
 
     
@@ -1747,13 +2279,7 @@ private:
     }
 
     // Playlist persistence
-    void SavePlaylist() {
-        std::vector<std::wstring> paths;
-        paths.reserve(m_playlist.GetCount());
-        for (int i = 0; i < m_playlist.GetCount(); i++)
-            paths.push_back(m_playlist.GetFile(i));
-        m_stateStore.SavePlaylist(paths);
-    }
+
 
     bool LoadPlaylist() {
         m_playback.ClearHistory();
@@ -1762,13 +2288,11 @@ private:
             m_playlist.AddFile(path);
         bool loaded = !m_playlist.IsEmpty();
         if (loaded) {
-            m_playlist.Sort(1, true);
             m_playlistView.SetSortState(1, true);
         }
         m_playlistView.Refresh();
         if (loaded)
-            SetWindowTextW(m_staticSong,
-                (L"已加载 " + std::to_wstring(m_playlist.GetCount()) + L" 首歌曲").c_str());
+            SetSongLines(L"已加载 " + std::to_wstring(m_playlist.GetCount()) + L" 首歌曲", L"");
         return loaded;
     }
 
@@ -1791,8 +2315,7 @@ private:
         m_playlistView.SetSortState(1, true);
         m_playlistView.Refresh();
         if (m_playlist.IsEmpty()) return false;
-        SetWindowTextW(m_staticSong,
-            (L"已加载 " + std::to_wstring(m_playlist.GetCount()) + L" 首歌曲").c_str());
+        SetSongLines(L"已加载 " + std::to_wstring(m_playlist.GetCount()) + L" 首歌曲", L"");
         return true;
     }
 
@@ -1836,6 +2359,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
+        if (win.FilterKey(msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

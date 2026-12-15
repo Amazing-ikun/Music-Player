@@ -52,6 +52,7 @@ public:
     void Stop();
     bool IsPlaying() const { return m_playing; }
     bool IsPaused() const { return m_paused; }
+    bool MatchesStream(DWORD handle) const { return handle && m_stream == handle; }
     bool IsLoaded() const { return m_stream != 0; }
 
     // 淡入淡出 (变速不变调，通过音量滑动实现)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #pragma once
 #include <map>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -10,6 +11,7 @@ struct PlaybackProgress {
     int index = -1;
     double position = 0.0;
     std::wstring path;
+    std::uint64_t origin = 0;
 };
 
 // ============================================
@@ -26,13 +28,17 @@ public:
     // 歌单: 一行一个路径; 读取时过滤掉已不存在的文件。
     // 写入空列表时保持旧文件不变 (与旧行为一致)。
     std::vector<std::wstring> LoadPlaylist() const;
+    bool ReplacePlaylist(const std::vector<std::wstring>& paths) const;
     void SavePlaylist(const std::vector<std::wstring>& paths) const;
 
     // 播放次数: "路径=次数", 只保留次数 > 0 的项
     std::map<std::wstring, int> LoadPlayCount() const;
     void SavePlayCount(const std::map<std::wstring, int>& counts) const;
 
-    // 上次播放进度: 三行 (下标 / 秒 / 路径)
+    std::uint64_t LoadView() const;
+    void SaveView(std::uint64_t id) const;
+
+    // 下标 / 秒 / 路径 / 来源，兼容旧三行
     std::optional<PlaybackProgress> LoadProgress() const;
     void SaveProgress(const PlaybackProgress& progress) const;
 

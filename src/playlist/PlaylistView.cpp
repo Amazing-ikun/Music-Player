@@ -11,12 +11,20 @@
 #include <windows.h>
 #include <cstdio>
 #include <cwctype>
+#include <cmath>
+#include <algorithm>
+#include <set>
 
 namespace {
 
-const wchar_t* COL_LABELS[4] = { L"#", L"标题", L"专辑", L"时长" };
-// # / 标题 / 专辑 / 时长; 标题列在 Layout() 中随窗口宽度伸缩
-const int COL_WIDTHS[4] = { 40, 280, 180, 80 };
+const wchar_t* COL_LABELS[] = {L"#", L"标题", L"歌手", L"专辑", L"时长"};
+// 初始列宽仅作为列头创建值; 实际宽度由列宽约束按权重分配。
+const int COL_WIDTHS[] = {44, 240, 145, 180, 75};
+// 序号与时长固定, 中间列各有最小宽度, 防止被拖得过窄或挤出列表。
+const int COL_FIXED[] = {44, 0, 0, 0, 75};
+const int COL_MIN[] = {44, 120, 80, 90, 75};
+constexpr int ALBUM_MIN_WIDTH = 710;
+constexpr int COL_BORDER_SLACK = 2;
 
 // 纯搜索逻辑: 只要标题/歌手/专辑任一包含查询串即匹配
 bool SearchMatchesText(const std::wstring& query,
@@ -45,8 +53,8 @@ PlaylistView::PlaylistView(PlaylistManager& playlist) : m_playlist(playlist) {}
 bool PlaylistView::Create(HWND parent, HINSTANCE hInst) {
     m_hInst = hInst;
     m_lv = CreateWindowExW(0, WC_LISTVIEWW, NULL,
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER |
-        LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL,
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL |
+        LVS_REPORT | LVS_SHOWSELALWAYS,
         0, 0, 0, 0, parent, (HMENU)IDC_PLAYLIST, hInst, NULL);
     if (!m_lv) return false;
 
@@ -56,14 +64,19 @@ bool PlaylistView::Create(HWND parent, HINSTANCE hInst) {
     HIMAGELIST himl = ImageList_Create(1, ROW_HEIGHT, ILC_COLOR32, 1, 1);
     ListView_SetImageList(m_lv, himl, LVSIL_SMALL);
 
+    m_header = ListView_GetHeader(m_lv);
+    SetWindowSubclass(m_lv, &PlaylistView::LvProc, 1, (DWORD_PTR)this);
+
     LVCOLUMNW lc = {};
     lc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
     lc.fmt  = LVCFMT_LEFT;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < COLUMN_COUNT; i++) {
+        lc.fmt = i==4 ? LVCFMT_RIGHT : LVCFMT_LEFT;
         lc.cx = COL_WIDTHS[i];
         lc.pszText = (LPWSTR)COL_LABELS[i];
         ListView_InsertColumn(m_lv, i, &lc);
     }
+    m_header = ListView_GetHeader(m_lv);
     return true;
 }
 
@@ -71,50 +84,344 @@ void PlaylistView::SetFont(HFONT font) {
     if (m_lv) SendMessageW(m_lv, WM_SETFONT, (WPARAM)font, TRUE);
 }
 
+int PlaylistView::ColumnMin(int column) {
+    return column >= 0 && column < COLUMN_COUNT ? COL_MIN[column] : 0;
+}
+
+std::vector<int> PlaylistView::FlexColumns() const {
+    std::vector<int> flex{1, 2};
+    RECT rc{};
+    if (m_lv && GetClientRect(m_lv, &rc) && rc.right >= ALBUM_MIN_WIDTH)
+        flex.push_back(3);
+    return flex;
+}
+
+void PlaylistView::SetColWidthGuarded(int column, int width) {
+    if (!m_lv || column < 0 || column >= COLUMN_COUNT) return;
+    if ((int)ListView_GetColumnWidth(m_lv, column) == width) return;
+    bool prev = m_applying;
+    m_applying = true;
+    ListView_SetColumnWidth(m_lv, column, width);
+    m_applying = prev;
+}
+
+LRESULT CALLBACK PlaylistView::LvProc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
+                                      UINT_PTR id, DWORD_PTR ref) {
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(h, &PlaylistView::LvProc, id);
+    LRESULT result = DefSubclassProc(h, msg, wp, lp);
+    auto* self = reinterpret_cast<PlaylistView*>(ref);
+    if (self && !self->m_applying && (msg == WM_SIZE || msg == WM_NCCALCSIZE))
+        self->FitToClient();
+    return result;
+}
+
+void PlaylistView::FitToClient() {
+    if (!m_lv || m_applying) return;
+    RECT rc{};
+    GetClientRect(m_lv, &rc);
+    if (rc.right <= 0) return;
+    const bool showAlbum = rc.right >= ALBUM_MIN_WIDTH;
+    const int usable = std::max(0, (int)rc.right - COL_BORDER_SLACK);
+    const std::vector<int> flex = FlexColumns();
+    const int flexAvail = std::max(0, usable - COL_FIXED[0] - COL_FIXED[4]);
+    int widths[COLUMN_COUNT] = {};
+    widths[0] = COL_FIXED[0];
+    widths[4] = COL_FIXED[4];
+    widths[3] = 0;
+
+    int minSum = 0;
+    for (int c : flex) minSum += ColumnMin(c);
+    if (flexAvail <= minSum) {
+        // 极端窄宽: 按最小值等比压缩, 至少保证总宽不溢出。
+        int used = 0;
+        for (size_t i = 0; i < flex.size(); ++i) {
+            int c = flex[i];
+            int w = i + 1 == flex.size() ? flexAvail - used
+                                         : flexAvail * ColumnMin(c) / std::max(1, minSum);
+            widths[c] = std::max(0, w);
+            used += widths[c];
+        }
+    } else {
+        std::vector<int> active = flex;
+        int remaining = flexAvail;
+        while (!active.empty()) {
+            double sumW = 0.0;
+            for (int c : active) sumW += std::max(1.0, m_weight[c]);
+            bool clamped = false;
+            for (auto it = active.begin(); it != active.end();) {
+                int c = *it;
+                int w = (int)std::floor(remaining * std::max(1.0, m_weight[c]) / sumW);
+                if (w < ColumnMin(c)) {
+                    widths[c] = ColumnMin(c);
+                    remaining -= widths[c];
+                    it = active.erase(it);
+                    clamped = true;
+                } else {
+                    ++it;
+                }
+            }
+            if (clamped) continue;
+            int used = 0;
+            int best = active.front();
+            for (int c : active) {
+                int w = (int)std::floor(remaining * std::max(1.0, m_weight[c]) / sumW);
+                widths[c] = std::max(ColumnMin(c), w);
+                used += widths[c];
+                if (m_weight[c] > m_weight[best]) best = c;
+            }
+            widths[best] += remaining - used;
+            break;
+        }
+    }
+    if (!showAlbum) widths[3] = 0;
+
+    for (int i = 0; i < COLUMN_COUNT; ++i)
+        SetColWidthGuarded(i, widths[i]);
+}
+
+void PlaylistView::ApplyAnchoredWidth(int anchor, int desired) {
+    if (!m_lv || m_applying) return;
+    RECT rc{};
+    GetClientRect(m_lv, &rc);
+    const bool showAlbum = rc.right >= ALBUM_MIN_WIDTH;
+    const std::vector<int> flex = FlexColumns();
+    if (std::find(flex.begin(), flex.end(), anchor) == flex.end()) {
+        FitToClient();
+        return;
+    }
+    const int usable = std::max(0, (int)rc.right - COL_BORDER_SLACK);
+    const int flexAvail = std::max(0, usable - COL_FIXED[0] - COL_FIXED[4]);
+    int minSum = 0;
+    for (int c : flex) minSum += ColumnMin(c);
+    if (flexAvail < minSum) {
+        FitToClient();
+        return;
+    }
+
+    int widths[COLUMN_COUNT] = {};
+    for (int i = 0; i < COLUMN_COUNT; ++i)
+        widths[i] = (int)ListView_GetColumnWidth(m_lv, i);
+    widths[0] = COL_FIXED[0];
+    widths[4] = COL_FIXED[4];
+    if (!showAlbum) widths[3] = 0;
+    for (int c : flex)
+        if (c != anchor) widths[c] = std::max(widths[c], ColumnMin(c));
+
+    int othersMin = 0;
+    for (int c : flex) if (c != anchor) othersMin += ColumnMin(c);
+    const int minA = ColumnMin(anchor);
+    const int maxA = std::max(minA, flexAvail - othersMin);
+    widths[anchor] = std::clamp(desired, minA, maxA);
+
+    int othersSum = 0;
+    for (int c : flex) if (c != anchor) othersSum += widths[c];
+    int need = (flexAvail - widths[anchor]) - othersSum;
+
+    if (need != 0) {
+        // 优先由视觉上相邻的列让出/接收宽度, 其次再考虑其余弹性列。
+        int order[COLUMN_COUNT] = {0, 1, 2, 3, 4};
+        if (m_header) {
+            int current[COLUMN_COUNT] = {0, 1, 2, 3, 4};
+            if (Header_GetOrderArray(m_header, COLUMN_COUNT, current) &&
+                std::is_permutation(current, current + COLUMN_COUNT, order))
+                std::copy(current, current + COLUMN_COUNT, order);
+        }
+        int anchorPos = 0;
+        for (int i = 0; i < COLUMN_COUNT; ++i) if (order[i] == anchor) { anchorPos = i; break; }
+        std::vector<int> seq;
+        for (int p = anchorPos + 1; p < COLUMN_COUNT; ++p)
+            if (order[p] != anchor && std::find(flex.begin(), flex.end(), order[p]) != flex.end())
+                seq.push_back(order[p]);
+        for (int p = anchorPos - 1; p >= 0; --p)
+            if (order[p] != anchor && std::find(flex.begin(), flex.end(), order[p]) != flex.end())
+                seq.push_back(order[p]);
+
+        if (need > 0) {
+            double sumW = 0.0;
+            for (int c : seq) sumW += std::max(1.0, m_weight[c]);
+            int distributed = 0;
+            for (size_t k = 0; k < seq.size(); ++k) {
+                int c = seq[k];
+                int add = k + 1 == seq.size()
+                    ? need - distributed
+                    : (int)std::floor(need * std::max(1.0, m_weight[c]) / sumW);
+                widths[c] += add;
+                distributed += add;
+            }
+            need = 0;
+        } else {
+            int shrink = -need;
+            for (int c : seq) {
+                int can = widths[c] - ColumnMin(c);
+                if (can <= 0) continue;
+                int take = std::min(can, shrink);
+                widths[c] -= take;
+                shrink -= take;
+                if (shrink == 0) break;
+            }
+            if (shrink > 0) {
+                widths[anchor] = std::max(minA, widths[anchor] - shrink);
+                shrink = 0;
+            }
+            need = 0;
+        }
+    }
+
+    // 精确对齐总宽 (消除舍入/极端情况下的 1px 差值)
+    int sumFlex = 0;
+    for (int c : flex) sumFlex += widths[c];
+    if (sumFlex != flexAvail) {
+        int diff = flexAvail - sumFlex;
+        if (sumFlex + diff >= minSum) {
+            int target = anchor;
+            if (widths[target] + diff < minA || widths[target] + diff > maxA) target = 1;
+            if (std::find(flex.begin(), flex.end(), target) != flex.end())
+                widths[target] += diff;
+        }
+    }
+
+    for (int i = 0; i < COLUMN_COUNT; ++i)
+        SetColWidthGuarded(i, widths[i]);
+    for (int c : flex)
+        m_weight[c] = std::max(1, widths[c]);
+}
+
+int PlaylistView::AutoFitWidth(int column) const {
+    if (!m_lv || column < 0 || column >= COLUMN_COUNT) return 0;
+    HDC dc = GetDC(m_lv);
+    HFONT font = (HFONT)SendMessageW(m_lv, WM_GETFONT, 0, 0);
+    HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
+    auto measure = [&](const wchar_t* text, int len) {
+        if (len <= 0) return 0;
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, text, len, &sz);
+        return (int)sz.cx;
+    };
+    int maxW = measure(COL_LABELS[column], (int)wcslen(COL_LABELS[column]));
+    wchar_t buf[1024];
+    LVITEMW item{};
+    item.mask = LVIF_TEXT;
+    item.iSubItem = column;
+    item.pszText = buf;
+    item.cchTextMax = 1024;
+    const int rows = (int)m_filterMap.size();
+    for (int r = 0; r < rows; ++r) {
+        int len = (int)SendMessageW(m_lv, LVM_GETITEMTEXTW, (WPARAM)r, (LPARAM)&item);
+        maxW = std::max(maxW, measure(buf, len));
+    }
+    if (old) SelectObject(dc, old);
+    ReleaseDC(m_lv, dc);
+    return maxW + 24;
+}
+
 void PlaylistView::Layout(int x, int y, int w, int h) {
     if (!m_lv) return;
     SetWindowPos(m_lv, NULL, x, y, w, h, SWP_NOZORDER);
-
-    RECT lvrc;
-    GetClientRect(m_lv, &lvrc);
-    int titleW = (lvrc.right - lvrc.left) -
-                 (COL_WIDTHS[0] + COL_WIDTHS[2] + COL_WIDTHS[3]);
-    if (titleW < 120) titleW = 120;
-    ListView_SetColumnWidth(m_lv, 1, titleW);
+    FitToClient();
 }
 
-bool PlaylistView::HandleNotify(LPARAM lp) {
+LRESULT PlaylistView::HandleNotify(LPARAM lp) {
     LPNMHDR nmh = (LPNMHDR)lp;
-    if (!nmh || nmh->hwndFrom != m_lv) return false;
+    if (!nmh) return 0;
+
+    if (m_header && nmh->hwndFrom == m_header) {
+        switch (nmh->code) {
+        case HDN_ITEMCHANGINGW: {
+            auto h = (NMHEADERW*)lp;
+            if (m_applying || !h->pitem || !(h->pitem->mask & HDI_WIDTH)) return 0;
+            const int col = h->iItem;
+            if (col < 0 || col >= COLUMN_COUNT) return 0;
+            const std::vector<int> flex = FlexColumns();
+            if (std::find(flex.begin(), flex.end(), col) == flex.end())
+                return TRUE;   // 固定列 (#/时长) 与隐藏的专辑列不可拖动
+            RECT rc{};
+            GetClientRect(m_lv, &rc);
+            const int usable = std::max(0, (int)rc.right - COL_BORDER_SLACK);
+            const int flexAvail = std::max(0, usable - COL_FIXED[0] - COL_FIXED[4]);
+            int othersMin = 0;
+            for (int c : flex) if (c != col) othersMin += ColumnMin(c);
+            const int minW = ColumnMin(col);
+            const int maxW = std::max(minW, flexAvail - othersMin);
+            h->pitem->cxy = std::clamp(h->pitem->cxy, minW, maxW);
+            return 0;
+        }
+        case HDN_ITEMCHANGEDW: {
+            auto h = (NMHEADERW*)lp;
+            if (m_applying || !h->pitem || !(h->pitem->mask & HDI_WIDTH)) return 0;
+            ApplyAnchoredWidth(h->iItem, h->pitem->cxy);
+            return 0;
+        }
+        case HDN_DIVIDERDBLCLICKW: {
+            auto h = (NMHEADERW*)lp;
+            if (!m_applying) {
+                const int col = h->iItem;
+                const std::vector<int> flex = FlexColumns();
+                if (col >= 0 && col < COLUMN_COUNT &&
+                    std::find(flex.begin(), flex.end(), col) != flex.end()) {
+                    ApplyAnchoredWidth(col, AutoFitWidth(col));
+                }
+            }
+            return TRUE;   // 由本视图自行约束自动列宽
+        }
+        case HDN_ENDDRAG: {
+            auto h = (NMHEADERW*)lp;
+            if (m_applying || !h->pitem || !(h->pitem->mask & HDI_ORDER)) return 0;
+            const int item = h->iItem, newPos = h->pitem->iOrder;
+            if (item < 0 || item >= COLUMN_COUNT || newPos < 0 || newPos >= COLUMN_COUNT)
+                return 0;
+            int order[COLUMN_COUNT] = {0, 1, 2, 3, 4};
+            int current[COLUMN_COUNT] = {0, 1, 2, 3, 4};
+            if (m_header && Header_GetOrderArray(m_header, COLUMN_COUNT, current) &&
+                std::is_permutation(current, current + COLUMN_COUNT, order))
+                std::copy(current, current + COLUMN_COUNT, order);
+            int proposed[COLUMN_COUNT] = {};
+            int n = 0;
+            for (int i = 0; i < COLUMN_COUNT; ++i)
+                if (order[i] != item) proposed[n++] = order[i];
+            for (int i = COLUMN_COUNT - 1; i > newPos; --i)
+                proposed[i] = proposed[i - 1];
+            proposed[newPos] = item;
+            if (proposed[0] != 0 || proposed[COLUMN_COUNT - 1] != 4)
+                return TRUE;   // 保持序号在最左、时长在最右
+            return 0;
+        }
+        default:
+            return 0;
+        }
+    }
+
+    if (nmh->hwndFrom != m_lv) return 0;
 
     switch (nmh->code) {
         case LVN_COLUMNCLICK: {
             LPNMLISTVIEW lv = (LPNMLISTVIEW)lp;
             if (m_listener) m_listener->OnPlaylistColumnClicked(lv->iSubItem);
-            return true;
+            return 0;
         }
         case NM_DBLCLK: {
             LPNMITEMACTIVATE ia = (LPNMITEMACTIVATE)lp;
             int idx = PlaylistIndexAtRow(ia->iItem);
             if (idx >= 0 && m_listener) m_listener->OnPlaylistItemActivated(idx);
-            return true;
+            return 0;
         }
         case NM_RCLICK: {
             LPNMITEMACTIVATE ia = (LPNMITEMACTIVATE)lp;
             int row = ia->iItem;
             int idx = PlaylistIndexAtRow(row);
-            if (idx < 0) return true;
+            if (idx < 0) return 0;
 
+            if (!ListView_GetItemState(m_lv, row, LVIS_SELECTED))
+                ListView_SetItemState(m_lv, -1, 0, LVIS_SELECTED);
             ListView_SetItemState(m_lv, row,
                 LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
 
             POINT pt;
             GetCursorPos(&pt);
             if (m_listener) m_listener->OnPlaylistContextMenu(idx, pt);
-            return true;
+            return 0;
         }
     }
-    return true;
+    return 0;
 }
 
 int PlaylistView::PlaylistIndexAtRow(int row) const {
@@ -139,8 +446,10 @@ void PlaylistView::SelectPlaylistIndex(int playlistIndex) {
 }
 
 void PlaylistView::SetFilterQuery(const std::wstring& query) {
+    auto selected = Selected();
     m_query = query;
     Refresh();
+    Select(selected);
 }
 
 void PlaylistView::SetSortState(int column, bool ascending) {
@@ -153,11 +462,32 @@ void PlaylistView::ApplyColumnClick(int column) {
         m_sortAscending = !m_sortAscending;
     } else {
         m_sortColumn = column;
-        // 时长列首次点击按降序, 其余按升序 (与旧行为一致)
-        m_sortAscending = (column != 3);
+        m_sortAscending = true;
     }
-    m_playlist.Sort(column, m_sortAscending);
+    auto selected = Selected();
     Refresh();
+    Select(selected);
+}
+
+std::vector<int> PlaylistView::Selected() const {
+    std::vector<int> result;
+    for (int i = -1; (i = ListView_GetNextItem(m_lv, i, LVNI_SELECTED)) >= 0; )
+        result.push_back(PlaylistIndexAtRow(i));
+    return result;
+}
+void PlaylistView::Select(const std::vector<int>& indices) {
+    std::set<int> selected(indices.begin(), indices.end());
+    for (int i = 0; i < (int)m_filterMap.size(); ++i)
+        if (selected.contains(m_filterMap[i]))
+            ListView_SetItemState(m_lv, i, LVIS_SELECTED, LVIS_SELECTED);
+}
+void PlaylistView::Mark(int index, bool paused, int scheduled) {
+    if (index == m_playing && paused == m_paused && scheduled == m_scheduled) return;
+    int old = m_playing, oldNext = m_scheduled;
+    m_playing = index;
+    m_scheduled = scheduled;
+    m_paused = paused;
+    for (int i : {old, oldNext, index, scheduled}) if (i >= 0 && i < m_playlist.GetCount()) UpdateRow(i);
 }
 
 void PlaylistView::RebuildFilter() {
@@ -174,11 +504,24 @@ void PlaylistView::RebuildFilter() {
         }
         m_filterMap.swap(filtered);
     }
+    if (m_sortColumn < 0) return;
+    std::stable_sort(m_filterMap.begin(), m_filterMap.end(), [&](int i, int j) {
+        if (!m_sortAscending) std::swap(i, j);
+        auto& a = m_playlist.GetSong(i);
+        auto& b = m_playlist.GetSong(j);
+        switch (m_sortColumn) {
+        case 1: return _wcsicmp(a.title.c_str(), b.title.c_str()) < 0;
+        case 2: return _wcsicmp(a.artist.c_str(), b.artist.c_str()) < 0;
+        case 3: return _wcsicmp(a.album.c_str(), b.album.c_str()) < 0;
+        case 4: return a.duration < b.duration;
+        default: return i < j;
+        }
+    });
 }
 
 bool PlaylistView::SearchMatches(int playlistIndex) const {
     const auto& song = m_playlist.GetSong(playlistIndex);
-    return SearchMatchesText(m_query, song.title, song.artist, song.album);
+    return SearchMatchesText(m_query, song.title, song.artist, song.album + L" " + PathUtil::DisplayName(song.filePath));
 }
 
 void PlaylistView::Refresh() {
@@ -201,15 +544,16 @@ void PlaylistView::Refresh() {
     if (m_sortColumn >= 0) UpdateHeaders();
 
     SendMessageW(m_lv, WM_SETREDRAW, TRUE, 0);
+    FitToClient();
     InvalidateRect(m_lv, NULL, TRUE);
 
     if (m_listener) m_listener->OnPlaylistRefreshed();
 }
 
 void PlaylistView::UpdateHeaders() {
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         std::wstring label = COL_LABELS[i];
-        if (i == m_sortColumn)
+        if (i == m_sortColumn && (i || !m_sortAscending))
             label += m_sortAscending ? L" ▲" : L" ▼";
         LVCOLUMNW lc = {};
         lc.mask = LVCF_TEXT;
@@ -225,18 +569,17 @@ void PlaylistView::UpdateRowAtRow(int displayRow) {
 
     wchar_t num[16];
     swprintf(num, 16, L"%d", displayRow + 1);
+    if (playlistIdx == m_playing) wcscpy(num, m_paused ? L"暂停" : L"▶");
     ListView_SetItemText(m_lv, displayRow, 0, num);
 
     std::wstring display = song.title;
-    if (!song.artist.empty())
-        display = song.title + L" - " + song.artist;
-    ListView_SetItemText(m_lv, displayRow, 1, &display[0]);
-
-    std::wstring alb = song.album.empty() ? L"" : song.album;
-    ListView_SetItemText(m_lv, displayRow, 2, &alb[0]);
-
+    if (song.missing) display += L" · 文件缺失";
+    if (playlistIdx == m_scheduled) display += L" · 下一首";
+    ListView_SetItemText(m_lv, displayRow, 1, display.data());
+    ListView_SetItemText(m_lv, displayRow, 2, const_cast<wchar_t*>(song.artist.c_str()));
+    ListView_SetItemText(m_lv, displayRow, 3, const_cast<wchar_t*>(song.album.c_str()));
     std::wstring dur = FormatDuration(song.duration);
-    ListView_SetItemText(m_lv, displayRow, 3, &dur[0]);
+    ListView_SetItemText(m_lv, displayRow, 4, &dur[0]);
 }
 
 void PlaylistView::UpdateRow(int playlistIndex) {

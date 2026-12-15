@@ -39,10 +39,14 @@ public:
     void Layout(int x, int y, int w, int h);
     HWND Hwnd() const { return m_lv; }
 
-    // 处理 WM_NOTIFY; 返回 true 表示该通知属于本视图
-    bool HandleNotify(LPARAM lp);
+    // 处理 WM_NOTIFY; 返回应由父窗口返回的通知结果 (通常为 0)
+    LRESULT HandleNotify(LPARAM lp);
 
     void Refresh();
+    std::vector<int> Selected() const;
+    const std::vector<int>& Visible() const { return m_filterMap; }
+    void Mark(int index, bool paused, int scheduled);
+    void Select(const std::vector<int>& indices);
     void SetFilterQuery(const std::wstring& query);
     const std::wstring& FilterQuery() const { return m_query; }
 
@@ -53,11 +57,14 @@ public:
     bool SortAscending() const { return m_sortAscending; }
 
     int PlaylistIndexAtRow(int row) const;
+    bool IsPlayingRow(int row) const { return m_playing>=0 && PlaylistIndexAtRow(row)==m_playing; }
+    bool IsPausedRow(int row) const { return IsPlayingRow(row) && m_paused; }
     int RowForPlaylistIndex(int playlistIndex) const;
     void SelectPlaylistIndex(int playlistIndex);
     void UpdateRow(int playlistIndex);
 
     static constexpr int ROW_HEIGHT = 36;
+    static constexpr int COLUMN_COUNT = 5;
 
 private:
     void RebuildFilter();
@@ -65,12 +72,28 @@ private:
     void UpdateHeaders();
     void UpdateRowAtRow(int displayRow);
 
+    // 列宽约束: 序号与时长固定, 中间列按权重分配并受最小宽度约束,
+    // 总宽始终等于列表可用客户区宽度 (时长右边界贴齐)。
+    void FitToClient();
+    void ApplyAnchoredWidth(int anchor, int desired);
+    int AutoFitWidth(int column) const;
+    std::vector<int> FlexColumns() const;
+    static int ColumnMin(int column);
+    int UsableWidth() const;
+    void SetColWidthGuarded(int column, int width);
+    static LRESULT CALLBACK LvProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+
     PlaylistManager& m_playlist;
     PlaylistViewListener* m_listener = nullptr;
     HWND m_lv = nullptr;
+    HWND m_header = nullptr;
     HINSTANCE m_hInst = nullptr;
     std::wstring m_query;
     std::vector<int> m_filterMap;
+    int m_playing = -1, m_scheduled = -1;
+    bool m_paused = false;
     int m_sortColumn = -1;
     bool m_sortAscending = true;
+    bool m_applying = false;
+    double m_weight[COLUMN_COUNT] = {0.0, 461.0, 247.0, 292.0, 0.0};
 };

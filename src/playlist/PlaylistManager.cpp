@@ -141,6 +141,7 @@ void PlaylistManager::UpdateMetadata(int index, const std::wstring& artist,
                                      const std::wstring& album,
                                      double duration) {
     if (index < 0 || index >= (int)m_songs.size()) return;
+    m_songs[index].missing = false;
     if (!title.empty())  m_songs[index].title    = title;
     if (!artist.empty()) m_songs[index].artist   = artist;
     if (!album.empty())  m_songs[index].album    = album;

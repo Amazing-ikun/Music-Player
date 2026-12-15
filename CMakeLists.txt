@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 # 版本号唯一来源: 升级版本只改这里的 VERSION
-project(MusicPlayer VERSION 2.2.1)
+project(MusicPlayer VERSION 2.3.0)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -82,8 +82,10 @@ set(SOURCES
 
     src/playlist/PlaylistManager.h
     src/playlist/PlaylistManager.cpp
+    src/playlist/UserPlaylistStore.cpp
     src/playlist/PlaylistView.h
     src/playlist/PlaylistView.cpp
+    src/ui/PlaylistSidebar.cpp
     src/playlist/DurationCache.h
     src/playlist/DurationCache.cpp
     src/playlist/DurationScanService.h
@@ -140,7 +142,7 @@ target_include_directories(MusicPlayer PRIVATE
 
 # Ensure resource recompilation when icon/version changes
 set_source_files_properties(src/app/app.rc PROPERTIES OBJECT_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/app/icon.ico;${CMAKE_CURRENT_BINARY_DIR}/Version.h")
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/app/app.manifest;${CMAKE_CURRENT_SOURCE_DIR}/src/app/icon.ico;${CMAKE_CURRENT_BINARY_DIR}/Version.h")
 
 # MSVC: UTF-8 source encoding (supports Chinese chars in string literals)
 if (MSVC)
@@ -214,6 +216,7 @@ if (MUSICPLAYER_BUILD_TESTS)
         src/settings/Hotkey.cpp
         src/settings/StateStore.cpp
         src/playlist/PlaylistManager.cpp
+        src/playlist/UserPlaylistStore.cpp
         src/playlist/DurationCache.cpp
         src/playlist/DurationScanService.cpp
         src/playback/ListeningHistory.cpp

@@ -10,6 +10,7 @@ struct SongInfo {
     std::wstring artist;    // 歌手 (来自ID3v1)
     std::wstring album;     // 专辑 (来自ID3v1)
     double       duration;  // 时长(秒), 0 = 未知 (播放时通过BASS获取)
+    bool missing = false;
 };
 
 // PlaylistManager - 播放列表管理器

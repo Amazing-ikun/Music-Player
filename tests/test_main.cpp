@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 // 轻量单元测试入口: 不依赖第三方框架, 失败时返回非 0。
 // 覆盖不依赖 HWND / BASS 的纯逻辑, 供架构迁移期间做行为回归。
+#include "UserPlaylistStore.h"
+#include "PlaylistActions.h"
 #include "Settings.h"
 #include "Hotkey.h"
 #include "PlaylistManager.h"
@@ -178,7 +180,7 @@ void TouchFile(const std::wstring& path) {
 void RemoveTestDir(const std::wstring& dir) {
     const wchar_t* stateFiles[] = {
         L"playlist.mpdf", L"playcount.mpdf", L"lastsong.mpdf",
-        L"lastfolder.mpdf", L"volume.mpdf"
+        L"lastfolder.mpdf", L"lastview.mpdf", L"volume.mpdf"
     };
     for (const wchar_t* name : stateFiles)
         DeleteFileW((dir + L"\\" + name).c_str());
@@ -221,12 +223,19 @@ void TestStateStore() {
     PlaybackProgress progress;
     progress.index = 1;
     progress.position = 12.345;
+    CHECK(store.LoadView() == 0);
+    store.SaveView(12345678901ULL);
+    CHECK(store.LoadView()==12345678901ULL);
+    CHECK(WriteTextUtf8(dir+L"\\lastsong.mpdf",L"0\n1.25\n"+f2+L"\n"));
+    CHECK(store.LoadProgress() && store.LoadProgress()->origin==0);
+    progress.origin = 88;
     progress.path = f2;
     store.SaveProgress(progress);
     auto loadedProgress = store.LoadProgress();
     CHECK(loadedProgress.has_value());
     if (loadedProgress) {
         CHECK(loadedProgress->index == 1);
+        CHECK(loadedProgress->origin == 88);
         CHECK(std::fabs(loadedProgress->position - 12.345) < 0.001);
         CHECK_W_EQ(loadedProgress->path, f2);
     }
@@ -498,6 +507,172 @@ void TestLoudnessAnalyzer() {
     CHECK(std::fabs((stereoLufs - singleLufs) - 3.0103) < 0.02);
 }
 
+void TestBatchActions() {
+    AudioEngine audio;
+    PlaybackController queue(audio);
+    PlaylistActions actions;
+    PlaylistActions::Songs songs;
+    SongPaths paths;
+    for (int i=0;i<734;i++) {
+        paths.push_back(L"C:\\tracks\\"+std::to_wstring(i)+L".wav");
+        songs.push_back({paths.back()});
+    }
+    UserPlaylist list{11,L"长歌单"};
+    CHECK(list.Append(paths)==734);
+    CHECK(list.Append(paths)==0);
+    CHECK(list.paths==paths);
+    queue.SetQueue(11,paths);
+    queue.SchedulePath(paths[3]);
+    auto ok = [](const auto&){return true;};
+    auto fail = [](const auto&){return false;};
+    std::vector<int> indices;
+    CHECK(!actions.Remove(11,songs,queue,{1,3},fail));
+    CHECK(!actions.CanUndo(11) && songs.size()==734 && queue.Count()==734);
+    CHECK(actions.Remove(11,songs,queue,{0,3,733},ok));
+    CHECK(actions.CanUndo(11) && songs.size()==731 && queue.Count()==731);
+    CHECK(songs.front().filePath==paths[1] && songs.back().filePath==paths[732]);
+    CHECK(queue.ScheduledPath().empty());
+    CHECK(!actions.Undo(12,songs,queue,ok,indices));
+    CHECK(!actions.Undo(11,songs,queue,fail,indices));
+    CHECK(actions.CanUndo(11) && queue.Count()==731);
+    CHECK(actions.Undo(11,songs,queue,ok,indices));
+    CHECK(indices==std::vector<int>({0,3,733}) && queue.Paths()==paths);
+    CHECK(!actions.CanUndo(11) && queue.ScheduledPath().empty());
+    CHECK(actions.Remove(12,songs,queue,{3},ok));
+    CHECK(queue.Paths()==paths);
+    CHECK(actions.Undo(12,songs,queue,ok,indices));
+    CHECK(actions.Remove(11,songs,queue,{5},ok));
+    queue.SetQueue(11,{paths[2]});
+    CHECK(actions.Undo(11,songs,queue,ok,indices));
+    CHECK(queue.Count()==1 && queue.Paths()[0]==paths[2]);
+    CHECK(!actions.Remove(11,songs,queue,{-1},ok));
+}
+
+void TestQueueSnapshot() {
+    AudioEngine audio;
+    PlaybackController player(audio);
+    SongPaths original{L"C:\\a.mp3",L"C:\\b.mp3",L"C:\\c.mp3"};
+    player.SetQueue(7, original);
+    auto generation = player.Generation();
+    player.SchedulePath(L"C:\\B.mp3");
+    CHECK(player.NextScheduled() == 1);
+    player.RemovePaths({L"C:\\A.mp3"});
+    CHECK(player.NextScheduled() == 0);
+    CHECK(player.Count() == 2);
+    player.RestoreQueueOrder(original);
+    CHECK(player.NextScheduled() == 1);
+    player.RemovePaths({original[1]});
+    CHECK(player.ScheduledPath().empty());
+    player.SchedulePath(L"C:\\outside.mp3");
+    CHECK(player.ScheduledPath() == L"C:\\outside.mp3");
+    CHECK(!player.PlayQueue(8, {}, 0));
+    CHECK(!player.PlayQueue(9, {L"missing"}, 0));
+    CHECK(player.Generation() == generation && player.Origin() == 7);
+    player.Reset();
+    CHECK(player.Count() == 0 && player.ScheduledPath().empty());
+    CHECK(player.Generation() != generation);
+
+    // 可选集成测试：由调用方提供三首至少数秒的 WAV 文件，常规测试不依赖音频设备。
+    wchar_t dir[MAX_PATH]{};
+    DWORD n = GetEnvironmentVariableW(L"MUSICPLAYER_TEST_WAV_DIR",dir,MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    SongPaths clips;
+    for (int i=0; i<3; ++i) clips.push_back(std::wstring(dir)+L"\\"+std::to_wstring(i)+L".wav");
+    if (!audio.Initialize(nullptr)) { CHECK(false); return; }
+    CHECK(player.PlayQueue(7,{clips[0],clips[1]},0));
+    CHECK(!player.PlayQueue(8,{L"nonexistent.wav"},0));
+    CHECK(audio.IsPlaying() && player.CurrentPath()==clips[0] && player.Origin()==7);
+    player.SchedulePath(clips[2]);
+    player.Next();
+    CHECK(player.CurrentPath()==clips[2]);
+    player.Next();
+    CHECK(player.CurrentPath()==clips[1]);
+    player.Prev();
+    CHECK(player.CurrentPath()==clips[0]);
+    audio.Pause();
+    player.RemovePaths({clips[0]});
+    CHECK(player.CurrentPath()==clips[1] && !audio.IsPlaying());
+    player.RestoreQueueOrder({clips[0],clips[1]});
+    CHECK(player.CurrentIndex()==1);
+    player.RemovePaths({clips[1]});
+    CHECK(!audio.IsLoaded() && player.CurrentIndex()==-1);
+    CHECK(player.PlayQueue(8,clips,0));
+    player.RemovePaths({clips[0],clips[1]});
+    CHECK(player.CurrentPath()==clips[2] && audio.IsPlaying());
+    player.SetMode(PlayMode::Shuffle);
+    CHECK(player.PlayQueue(11,clips,1));
+    auto last = player.CurrentPath();
+    for (int i=0;i<8;i++) {
+        player.Next();
+        CHECK(player.CurrentPath()!=last);
+        last=player.CurrentPath();
+    }
+    player.SetMode(PlayMode::Sequential);
+    CHECK(player.PlayQueue(12,clips,0));
+    player.SchedulePath(clips[2]);
+    player.RemovePaths({clips.front()});
+    CHECK(player.CurrentPath()==clips[2]);
+    player.Reset();
+}
+
+void TestUserPlaylists() {
+    wchar_t dir[MAX_PATH], file[MAX_PATH];
+    CHECK(GetTempPathW(MAX_PATH, dir) != 0);
+    if (!GetTempFileNameW(dir, L"mpl", 0, file)) { CHECK(false); return; }
+    CHECK(DeleteFileW(file));
+    UserPlaylistStore store(file);
+    CHECK(store.Load());
+    CHECK(store.Data().folders.size() == 1);
+    CHECK(store.Data().folders.front().playlists.empty());
+    PlaylistId folder = 0, list = 0, other = 0;
+    SongPaths songs{L"C:\\音乐\\A 01.mp3", L"c:\\音乐\\a 01.MP3", L"\\\\server\\歌曲\\b.flac"};
+    CHECK(store.Edit([&](auto& c){
+        folder = c.CreateFolder(L"  旅途 | \"夏\"  ");
+        list = c.CreateList(folder, L"通勤", songs);
+        other = c.CreateList(folder, L"Study");
+        return c.Rename(0, L"本地库") && c.Move(folder, 0) && c.Move(other, 0);
+    }));
+    CHECK(store.Edit([&](auto& c){ c.Folder(folder)->expanded = false; return true; }));
+    UserPlaylistStore again(file);
+    CHECK(again.Load());
+    auto& data = again.Data();
+    CHECK_W_EQ(data.libraryName, L"本地库");
+    CHECK_W_EQ(data.folders[0].name, L"旅途 | \"夏\"");
+    CHECK(!data.folders[0].expanded);
+    CHECK(data.folders[0].playlists[0].id == other);
+    CHECK(data.List(list) && data.List(list)->paths == SongPaths({songs[0], songs[2]}));
+    CHECK(!store.Edit([&](auto& c){ return c.Rename(list,L"study"); }));
+    CHECK(!store.Edit([&](auto& c){ return c.Rename(list,L"本地库"); }));
+    CHECK(!store.Edit([&](auto& c){ return c.Rename(folder,L"  "); }));
+    CHECK(!store.Edit([&](auto& c){ return c.Rename(folder,std::wstring(101,L'A')); }));
+    CHECK(!store.Edit([&](auto& c){ return c.CreateList(999,L"无效") != 0; }));
+    CHECK(!store.Edit([&](auto& c){ return c.Move(list,5); }));
+    CHECK(!store.Edit([&](auto& c){ return c.Erase(0); }));
+    CHECK(!store.Edit([&](auto& c){ c.folders[0].id = other; return true; }));
+    CHECK(!store.Edit([&](auto& c){ c.List(other)->paths.push_back(L"bad"); return true; }));
+    auto original = ReadTextAuto(file);
+    HANDLE lock = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(lock != INVALID_HANDLE_VALUE);
+    CHECK(!store.Edit([&](auto& c){ return c.Erase(folder); }));
+    CloseHandle(lock);
+    CHECK(store.Data().List(list) != nullptr);
+    CHECK_W_EQ(ReadTextAuto(file),original);
+    CHECK(store.Edit([&](auto& c){return c.Erase(folder) && c.Erase(1);}));
+    CHECK(again.Load());
+    CHECK(data.folders.empty());
+    CHECK(again.Edit([&](auto& c){return c.CreateFolder(L"重建") > other;}));
+    CHECK(again.Load());
+    for (const auto& bad : {std::wstring(), original.substr(0,original.size()-4),
+                             std::wstring(L"MP-PLAYLISTS 99\n"), original + L"extra"}) {
+        CHECK(WriteTextUtf8(file, bad));
+        CHECK(!again.Load());
+        CHECK(!again.Edit([](auto& c){ return c.Erase(1); }));
+        CHECK_W_EQ(ReadTextAuto(file),bad);
+        CHECK(data.folders.size() == 1);
+    }
+    CHECK(DeleteFileW(file));
+}
+
 void TestDurationScanService() {
     PlaylistManager playlist;
     playlist.AddFile(L"C:\\nonexistent_duration_a.mp3");
@@ -523,7 +698,9 @@ void TestDurationScanService() {
     CHECK(service.Step());
     CHECK(service.PendingCount() == 1);
     CHECK(playlist.GetSong(1).duration == 0.0);
-    CHECK(listener.updated.empty());
+    CHECK(listener.updated == std::vector<int>{1});
+    CHECK(playlist.GetSong(1).missing);
+    listener.updated.clear();
 
     CHECK(!service.Step());
     CHECK(service.PendingCount() == 0);
@@ -564,7 +741,8 @@ void TestPlaybackControllerState() {
     playlist.AddFile(L"b.mp3");
     playlist.AddFile(L"c.mp3");
 
-    PlaybackController playback(audio, playlist);
+    PlaybackController playback(audio);
+    playback.SetQueue(0,{L"a.mp3",L"b.mp3",L"c.mp3"});
     CHECK(playback.CurrentIndex() == -1);
     CHECK(playback.Mode() == PlayMode::Sequential);
 
@@ -579,15 +757,16 @@ void TestPlaybackControllerState() {
     CHECK(playback.Mode() == PlayMode::Shuffle);
     playback.SetMode(PlayMode::Sequential);
 
-    playback.ScheduleNext(2);
+    playback.SchedulePath(playlist.GetFile(2));
     CHECK(playback.NextScheduled() == 2);
 
     playlist.RemoveAt(0);
-    CHECK(!playback.OnSongRemoved(0));      // 当前下标为 -1, 没有移除"正在播放"的歌
+    playback.RemovePaths({L"a.mp3"});
+    CHECK(playback.CurrentIndex()==-1);      // 当前下标为 -1, 没有移除"正在播放"的歌
     CHECK(playback.NextScheduled() == 1);   // 预约下标随删除前移
 
     playlist.InsertAt(0, SongInfo{ L"a.mp3", L"a", L"", L"", 0.0 });
-    playback.OnSongInserted(0);
+    playback.RestoreQueueOrder({playlist.GetFile(0),playlist.GetFile(1),playlist.GetFile(2)});
     CHECK(playback.NextScheduled() == 2);   // 撤销插入后预约下标恢复
 
     playback.Reset();
@@ -644,6 +823,9 @@ int main() {
     TestTimeFormat();
     TestLoudnessCache();
     TestLoudnessAnalyzer();
+    TestBatchActions();
+    TestQueueSnapshot();
+    TestUserPlaylists();
     TestDurationScanService();
     TestPlaybackControllerState();
     TestStatsExport();

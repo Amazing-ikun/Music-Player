@@ -1,21 +1,129 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #include "PlaybackController.h"
 #include "AudioEngine.h"
-#include "PlaylistManager.h"
+#include <set>
 
 #include <algorithm>
 #include <cstdlib>
 
-PlaybackController::PlaybackController(AudioEngine& audio, PlaylistManager& playlist)
-    : m_audio(audio), m_playlist(playlist) {}
+std::wstring PlaybackController::CurrentPath() const {
+    if (!m_interlude.empty()) return m_interlude;
+    return m_currentIndex >= 0 && m_currentIndex < Count() ? m_paths[m_currentIndex] : L"";
+}
+
+void PlaybackController::SetQueue(PlaylistId origin, SongPaths paths) {
+    m_origin = origin;
+    m_paths = std::move(paths);
+    ++m_generation;
+    m_currentIndex = m_nextScheduled = -1;
+    m_insert.clear();
+    m_interlude.clear();
+    ClearHistory();
+    m_shuffleOrder.clear();
+    if (m_mode == PlayMode::Shuffle) Reshuffle();
+}
+
+bool PlaybackController::PlayQueue(PlaylistId origin, SongPaths paths, int index) {
+    if (index < 0 || index >= (int)paths.size()) return false;
+    if (origin == m_origin && paths == m_paths) return PlayFromList(index);
+    if (!m_audio.Load(paths[index])) {
+        if (m_listener) m_listener->OnPlaybackFailed(-1, paths[index] + L" · " + m_audio.GetErrorMessage());
+        return false;
+    }
+    SetQueue(origin, std::move(paths));
+    if (m_mode == PlayMode::Shuffle) MoveNextInShuffle(index,m_currentIndex);
+    Started(index);
+    return true;
+}
+
+void PlaybackController::Started(int index, bool autoplay) {
+    if (m_listener) m_listener->OnPlaybackLoadStarted(index);
+    m_currentIndex = index;
+    if (m_listener) m_listener->OnSongLoaded(index);
+    if (m_audio.IsBalanceEnabled()) m_audio.ApplyBalance();
+    if (autoplay) {
+        m_audio.Play();
+        if (m_listener) m_listener->OnPlaybackStarted(index);
+    } else if (m_listener) m_listener->OnPlaybackRestored(index, false);
+}
+
+void PlaybackController::SchedulePath(const std::wstring& path) {
+    m_insert.clear();
+    m_nextScheduled = IndexOfPath(path);
+    if (m_nextScheduled < 0) m_insert = path;
+}
+
+std::wstring PlaybackController::ScheduledPath() const {
+    return m_nextScheduled >= 0 && m_nextScheduled < Count() ? m_paths[m_nextScheduled] : m_insert;
+}
+
+bool PlaybackController::PlayScheduled(bool autoplay) {
+    auto path = ScheduledPath();
+    int target = m_nextScheduled;
+    m_nextScheduled = -1;
+    m_insert.clear();
+    if (path.empty() || !m_audio.Load(path)) return false;
+    if (target >= 0) {
+        m_interlude.clear();
+        RecordHistory(target);
+        if (m_mode == PlayMode::Shuffle) MoveNextInShuffle(target,m_currentIndex);
+        Started(target, autoplay);
+    } else {
+        // 插播仅覆盖当前显示路径，队列游标留在原曲。
+        m_interlude = path;
+        Started(m_currentIndex, autoplay);
+    }
+    return true;
+}
+
+void PlaybackController::RestoreQueueOrder(SongPaths paths) {
+    auto current = m_currentIndex < 0 || m_currentIndex >= Count() ? L"" : m_paths[m_currentIndex];
+    auto scheduled = ScheduledPath();
+    m_paths = std::move(paths);
+    m_currentIndex = IndexOfPath(current);
+    SchedulePath(scheduled);
+    if (m_mode == PlayMode::Shuffle) Reshuffle();
+}
+
+void PlaybackController::RemovePaths(const SongPaths& removed) {
+    std::set<std::wstring, PathLess> gone(removed.begin(), removed.end());
+    auto path = CurrentPath();
+    auto scheduled = ScheduledPath();
+    bool anchorRemoved = m_currentIndex >= 0 && m_currentIndex < Count() && gone.contains(m_paths[m_currentIndex]);
+    int next = 0;
+    for (int i = 0; i < m_currentIndex && i < Count(); ++i) if (!gone.contains(m_paths[i])) ++next;
+    auto drop = [&](const auto& p) { return gone.contains(p); };
+    std::erase_if(m_playHistory, drop);
+    std::erase_if(m_forwardHistory, drop);
+    std::erase_if(m_paths, drop);
+    SchedulePath(gone.contains(scheduled) ? L"" : scheduled);
+    if (!gone.contains(path)) {
+        if (m_currentIndex >= 0) m_currentIndex = m_interlude.empty() ? IndexOfPath(path) : next - int(anchorRemoved);
+        if (m_mode==PlayMode::Shuffle) Reshuffle();
+        return;
+    }
+    bool autoplay = m_audio.IsPlaying() && !m_audio.IsFading();
+    m_interlude.clear();
+    m_currentIndex = -1;
+    if (m_mode==PlayMode::Shuffle) Reshuffle();
+    if (PlayScheduled(autoplay)) return;
+    for (; next < Count(); ++next) {
+        if (m_audio.Load(m_paths[next])) {
+            Started(next, autoplay);
+            return;
+        }
+    }
+    m_audio.Unload();
+    if (m_listener) m_listener->OnPlaybackStopped();
+}
 
 bool PlaybackController::IsLoaded() const { return m_audio.IsLoaded(); }
 double PlaybackController::Position() const { return m_audio.GetPosition(); }
 double PlaybackController::Length() const { return m_audio.GetLength(); }
 
 int PlaybackController::IndexOfPath(const std::wstring& path) const {
-    for (int i = 0; i < m_playlist.GetCount(); i++) {
-        if (m_playlist.GetFile(i) == path) return i;
+    for (int i = 0; i < Count(); i++) {
+        if (SamePath(m_paths[i], path)) return i;
     }
     return -1;
 }
@@ -30,9 +138,9 @@ void PlaybackController::PushPlayHistory(const std::wstring& path) {
 // 一次"前进式"换歌(下一首/自动续播/手动选歌)时记一笔:
 // 当前歌入后退栈, 并清空前进栈(相当于浏览器里跳到了新页面, 旧的前进路径作废)
 void PlaybackController::RecordHistory(int newIndex) {
-    if (m_currentIndex >= 0 && m_currentIndex < m_playlist.GetCount() &&
+    if (m_currentIndex >= 0 && m_currentIndex < Count() &&
         m_currentIndex != newIndex) {
-        PushPlayHistory(m_playlist.GetFile(m_currentIndex));
+        PushPlayHistory(m_paths[m_currentIndex]);
     }
     m_forwardHistory.clear();
 }
@@ -43,8 +151,8 @@ void PlaybackController::ClearHistory() {
 }
 
 void PlaybackController::Reshuffle() {
-    int count = m_playlist.GetCount();
-    if (count == 0) return;
+    int count = Count();
+    if (count == 0) { m_shuffleOrder.clear(); m_shufflePos=0; return; }
     m_shuffleOrder.resize(count);
     for (int i = 0; i < count; i++) m_shuffleOrder[i] = i;
     for (int i = count - 1; i > 0; i--) {
@@ -52,23 +160,26 @@ void PlaybackController::Reshuffle() {
         std::swap(m_shuffleOrder[i], m_shuffleOrder[j]);
     }
     m_shufflePos = 0;
+    auto current = std::find(m_shuffleOrder.begin(),m_shuffleOrder.end(),m_currentIndex);
+    if (current!=m_shuffleOrder.end()) std::iter_swap(m_shuffleOrder.begin(),current);
 }
 
 // 把 index 从随机序列原位置摘出来、插到当前歌之后, 游标随之指向它。
 // 目的: 手动选歌后随机序列依然连续(不跳歌、不重复)
-void PlaybackController::MoveNextInShuffle(int index) {
-    if (m_shuffleOrder.size() != (size_t)m_playlist.GetCount())
+void PlaybackController::MoveNextInShuffle(int index, int previous) {
+    if (m_shuffleOrder.size() != (size_t)Count())
         Reshuffle();
 
     int anchor = -1;
-    if (m_currentIndex >= 0) {
+    if (previous >= 0) {
         for (size_t i = 0; i < m_shuffleOrder.size(); i++) {
-            if (m_shuffleOrder[i] == m_currentIndex) { anchor = (int)i; break; }
+            if (m_shuffleOrder[i] == previous) { anchor = (int)i; break; }
         }
     }
 
     auto it = std::find(m_shuffleOrder.begin(), m_shuffleOrder.end(), index);
     if (it == m_shuffleOrder.end()) return;
+    if (it - m_shuffleOrder.begin() < anchor) --anchor;
     m_shuffleOrder.erase(it);
 
     int insertAt = anchor + 1;
@@ -79,39 +190,32 @@ void PlaybackController::MoveNextInShuffle(int index) {
 }
 
 bool PlaybackController::PlayAt(int index, bool recordHistory) {
-    if (index < 0 || index >= m_playlist.GetCount()) return false;
+    if (index < 0 || index >= Count()) return false;
 
-    if (m_listener) m_listener->OnPlaybackLoadStarted(index);
-
-    const std::wstring& path = m_playlist.GetFile(index);
-    if (!m_audio.Load(path)) {
+    if (!m_audio.Load(m_paths[index])) {
         if (m_listener) m_listener->OnPlaybackFailed(index, m_audio.GetErrorMessage());
         return false;
     }
-
+    m_interlude.clear();
     if (recordHistory) RecordHistory(index);
-    m_currentIndex = index;
-
-    if (m_listener) m_listener->OnSongLoaded(index);
-    if (m_audio.IsBalanceEnabled()) m_audio.ApplyBalance();
-
-    m_audio.Play();
-    if (m_listener) m_listener->OnPlaybackStarted(index);
+    Started(index);
     return true;
 }
 
 bool PlaybackController::PlayFromList(int index) {
-    if (index < 0 || index >= m_playlist.GetCount()) return false;
-    if (m_mode == PlayMode::Shuffle && index != m_currentIndex)
-        MoveNextInShuffle(index);
-    return PlayAt(index);
+    if (index < 0 || index >= Count()) return false;
+    int old=m_currentIndex;
+    if (!PlayAt(index)) return false;
+    if (m_mode==PlayMode::Shuffle && old!=index) MoveNextInShuffle(index,old);
+    return true;
 }
 
 bool PlaybackController::Restore(int index, double position, bool autoplay) {
-    if (index < 0 || index >= m_playlist.GetCount()) return false;
-    if (!m_audio.Load(m_playlist.GetFile(index))) return false;
+    if (index < 0 || index >= Count()) return false;
+    if (!m_audio.Load(m_paths[index])) return false;
 
     m_currentIndex = index;
+    if (m_mode==PlayMode::Shuffle) Reshuffle();
     if (position > 0) m_audio.SetPosition(position);
 
     if (m_listener) m_listener->OnSongLoaded(index);
@@ -141,7 +245,7 @@ void PlaybackController::Restart() {
 }
 
 void PlaybackController::Next() {
-    int count = m_playlist.GetCount();
+    int count = Count();
     if (count == 0) return;
 
     // 回退过之后再点下一首, 先沿前进栈返回(浏览器式)
@@ -151,15 +255,16 @@ void PlaybackController::Next() {
         int idx = IndexOfPath(path);
         if (idx < 0 || idx == m_currentIndex) continue;
         if (m_currentIndex >= 0 && m_currentIndex < count)
-            PushPlayHistory(m_playlist.GetFile(m_currentIndex));
+            PushPlayHistory(m_paths[m_currentIndex]);
         PlayAt(idx, false);
         return;
     }
 
+    if (PlayScheduled()) return;
     int idx;
     if (m_mode == PlayMode::Shuffle) {
         m_shufflePos++;
-        if (m_shufflePos >= (int)m_shuffleOrder.size()) Reshuffle();
+        if (m_shufflePos >= (int)m_shuffleOrder.size()) { Reshuffle(); m_shufflePos = count>1 ? 1 : 0; }
         idx = m_shuffleOrder[m_shufflePos];
     } else {
         idx = (m_currentIndex + 1) % count;
@@ -168,7 +273,7 @@ void PlaybackController::Next() {
 }
 
 void PlaybackController::Prev() {
-    int count = m_playlist.GetCount();
+    int count = Count();
     if (count == 0) return;
 
     // 后退: 回到"刚才播放过的那首", 而不是歌单里的前一格
@@ -178,7 +283,7 @@ void PlaybackController::Prev() {
         int idx = IndexOfPath(path);
         if (idx < 0 || idx == m_currentIndex) continue;
         if (m_currentIndex >= 0 && m_currentIndex < count)
-            m_forwardHistory.push_back(m_playlist.GetFile(m_currentIndex));
+            m_forwardHistory.push_back(m_paths[m_currentIndex]);
         PlayAt(idx, false);
         return;
     }
@@ -192,39 +297,35 @@ void PlaybackController::HandleSongEnded() {
     if (m_listener) m_listener->OnPlaybackEnded();
     m_audio.NotifyEndOfSong();
 
-    int count = m_playlist.GetCount();
-    if (count == 0) return;
-
-    int next = -1;
-    switch (m_mode) {
-        case PlayMode::RepeatOne:
-            next = m_currentIndex;
-            break;
-        case PlayMode::Shuffle:
-            m_shufflePos++;
-            if (m_shufflePos >= (int)m_shuffleOrder.size())
-                Reshuffle();
-            if (!m_shuffleOrder.empty())
-                next = m_shuffleOrder[m_shufflePos];
-            break;
-        case PlayMode::Sequential:
-        default:
-            if (m_currentIndex + 1 < count)
-                next = m_currentIndex + 1;
-            break;
-    }
-
-    if (m_nextScheduled >= 0 && m_nextScheduled < count) {
-        next = m_nextScheduled;
-        m_nextScheduled = -1;
-    }
-
-    if (next >= 0 && next < count) {
-        PlayAt(next);
-    } else {
-        m_currentIndex = -1;
+    int count = Count();
+    if (count == 0) {
+        m_currentIndex=-1;
+        m_interlude.clear();
         if (m_listener) m_listener->OnPlaybackStopped();
+        return;
     }
+
+    if (PlayScheduled()) return;
+    int next = m_currentIndex + 1;
+    if (m_mode == PlayMode::RepeatOne && m_interlude.empty()) next = m_currentIndex;
+    if (m_mode == PlayMode::Shuffle) {
+        if (++m_shufflePos >= count) { Reshuffle(); m_shufflePos = count>1 ? 1 : 0; }
+        next = m_shuffleOrder[m_shufflePos];
+    }
+    m_interlude.clear();
+    for (int tries = 0; tries < count && next >= 0 && next < count; ++tries) {
+        if (m_audio.Load(m_paths[next])) {
+            RecordHistory(next);
+            Started(next);
+            return;
+        }
+        if (m_mode == PlayMode::Shuffle) {
+            m_shufflePos = (m_shufflePos + 1) % count;
+            next = m_shuffleOrder[m_shufflePos];
+        } else ++next;
+    }
+    m_currentIndex = -1;
+    if (m_listener) m_listener->OnPlaybackStopped();
 }
 
 void PlaybackController::HandleFadeComplete() {
@@ -251,52 +352,5 @@ void PlaybackController::CycleMode() {
 
 void PlaybackController::Reset() {
     m_audio.Unload();
-    m_currentIndex = -1;
-    m_nextScheduled = -1;
-    ClearHistory();
-}
-
-void PlaybackController::ScheduleNext(int index) {
-    m_nextScheduled = index;
-}
-
-bool PlaybackController::OnSongRemoved(int index) {
-    if (m_nextScheduled == index)
-        m_nextScheduled = -1;
-    else if (m_nextScheduled > index)
-        m_nextScheduled--;
-
-    bool removedCurrent = false;
-    if (m_currentIndex == index) {
-        m_audio.Unload();
-        m_currentIndex = -1;
-        removedCurrent = true;
-    } else if (m_currentIndex > index) {
-        m_currentIndex--;
-    }
-
-    if (m_mode == PlayMode::Shuffle || !m_shuffleOrder.empty())
-        Reshuffle();
-    return removedCurrent;
-}
-
-void PlaybackController::OnSongInserted(int index) {
-    if (m_currentIndex >= index) m_currentIndex++;
-    if (m_nextScheduled >= index) m_nextScheduled++;
-    if (m_mode == PlayMode::Shuffle || !m_shuffleOrder.empty())
-        Reshuffle();
-}
-
-void PlaybackController::RemapCurrentIndex(const std::wstring& currentPath) {
-    m_currentIndex = currentPath.empty() ? -1 : IndexOfPath(currentPath);
-}
-
-void PlaybackController::OnPlaylistReordered(const std::wstring& currentPath) {
-    RemapCurrentIndex(currentPath);
-    if (m_mode == PlayMode::Shuffle) Reshuffle();
-}
-
-void PlaybackController::EnsureShuffleValid() {
-    if (m_shuffleOrder.size() != (size_t)m_playlist.GetCount())
-        Reshuffle();
+    SetQueue(LibraryId, {});
 }

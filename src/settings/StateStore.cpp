@@ -32,9 +32,13 @@ std::vector<std::wstring> StateStore::LoadPlaylist() const {
 
 void StateStore::SavePlaylist(const std::vector<std::wstring>& paths) const {
     if (paths.empty()) return;   // 与旧行为一致: 空歌单不覆盖已有文件
+    ReplacePlaylist(paths);
+}
+
+bool StateStore::ReplacePlaylist(const std::vector<std::wstring>& paths) const {
     std::wstring text;
     for (const auto& path : paths) text += path + L"\n";
-    WriteTextUtf8(File(L"playlist"), text);
+    return WriteAtomicFile(File(L"playlist"), WideToUtf8(text));
 }
 
 std::map<std::wstring, int> StateStore::LoadPlayCount() const {
@@ -57,6 +61,13 @@ void StateStore::SavePlayCount(const std::map<std::wstring, int>& counts) const 
     WriteTextUtf8(File(L"playcount"), text);
 }
 
+std::uint64_t StateStore::LoadView() const {
+    return wcstoull(ReadTextAuto(File(L"lastview")).c_str(), nullptr, 10);
+}
+void StateStore::SaveView(std::uint64_t id) const {
+    WriteTextUtf8(File(L"lastview"), std::to_wstring(id));
+}
+
 std::optional<PlaybackProgress> StateStore::LoadProgress() const {
     std::vector<std::wstring> lines = ReadLinesAuto(File(L"lastsong"));
     if (lines.size() < 2) return std::nullopt;
@@ -65,6 +76,7 @@ std::optional<PlaybackProgress> StateStore::LoadProgress() const {
     p.index = _wtoi(lines[0].c_str());
     p.position = _wtof(lines[1].c_str());
     if (lines.size() >= 3) p.path = lines[2];
+    if (lines.size() >= 4) p.origin = wcstoull(lines[3].c_str(), nullptr, 10);
     return p;
 }
 
@@ -75,6 +87,7 @@ void StateStore::SaveProgress(const PlaybackProgress& progress) const {
     swprintf(idxBuf, 64, L"%d\n", progress.index);
     swprintf(posBuf, 64, L"%.3f\n", progress.position);
     std::wstring text = std::wstring(idxBuf) + posBuf + progress.path + L"\n";
+    text += std::to_wstring(progress.origin) + L"\n";
     WriteTextUtf8(File(L"lastsong"), text);
 }
 

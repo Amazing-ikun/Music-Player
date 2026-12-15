@@ -38,3 +38,5 @@ std::wstring DataFile(const wchar_t* name);  // 数据目录下 name + ".mpdf" �
 // 把旧版散落在 exe 目录的 .<name>.txt 一次性搬进 Data\(*.mpdf)。
 // 旧文件不存在、或新文件已存在时均跳过, 绝不覆盖已有数据。
 void MigrateLegacyStateFiles();
+
+bool WriteAtomicFile(const std::wstring& file, const std::string& bytes);

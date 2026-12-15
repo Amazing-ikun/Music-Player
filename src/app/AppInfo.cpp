@@ -7,6 +7,11 @@ const wchar_t* APP_VERSION = APP_VERSION_STRING_W;
 
 // Changelog — shown in the About dialog
 const wchar_t* CHANGELOG =
+    L"v2.3.0\r\n"
+    L"  - 新增个人歌单和文件夹，支持重命名、折叠、长按排序和批量操作。\r\n"
+    L"  - 浏览与播放队列分离，切换歌单时保持当前播放。\r\n"
+    L"  - 更新主界面、搜索、播放控制栏与音量提示，文件及设置命令移入齿轮菜单。\r\n"
+    L"\r\n"
     L"v2.2.1\r\n"
     L"  - 修复: 刷新或清空列表后，全量时长扫描可能中断且无法重新启动\r\n"
     L"  - 修复: 取消快捷键设置时丢弃未确认的修改\r\n"

@@ -21,6 +21,7 @@
 #include "TrayController.h"
 #include "DurationScanService.h"
 #include "DurationCache.h"
+#include "Marquee.h"
 
 #include <algorithm>
 #include <cmath>
@@ -808,6 +809,48 @@ void TestStatsExport() {
     CHECK(csvTotal.find("每日听歌记录") == std::string::npos);
 }
 
+void TestMarquee() {
+    // 未超出视口或无效宽度时不滚动
+    CHECK(Marquee::OffsetAt(0, 80, 100) == 0);
+    CHECK(Marquee::OffsetAt(50000, 100, 100) == 0);
+    CHECK(Marquee::OffsetAt(50000, 200, 0) == 0);
+
+    const int text = 300, view = 100, endX = view - text;
+    // 初始停顿显示开头
+    CHECK(Marquee::OffsetAt(0, text, view) == 0);
+    CHECK(Marquee::OffsetAt(Marquee::kDwellMs - 1, text, view) == 0);
+    // 自右向左滚动: 偏移单调减小
+    int prev = Marquee::OffsetAt(Marquee::kDwellMs, text, view);
+    for (unsigned long long t = Marquee::kDwellMs + 400; t < 5000; t += 400) {
+        int x = Marquee::OffsetAt(t, text, view);
+        CHECK(x < prev);
+        CHECK(x >= endX && x <= 0);
+        prev = x;
+    }
+    // 滚动到末尾后停顿在末尾
+    const unsigned long long scrollFirst =
+        (unsigned long long)std::llround((text - view) / (Marquee::kSpeedPxPerSec / 1000.0));
+    const unsigned long long atEnd = Marquee::kDwellMs + scrollFirst;
+    CHECK(Marquee::OffsetAt(atEnd, text, view) == endX);
+    CHECK(Marquee::OffsetAt(atEnd + Marquee::kDwellMs - 1, text, view) == endX);
+    // 停顿结束后从右侧重新开始, 再向左滚动
+    const unsigned long long restart = atEnd + Marquee::kDwellMs;
+    CHECK(Marquee::OffsetAt(restart, text, view) == view);
+    CHECK(Marquee::OffsetAt(restart + 1000, text, view) == view - Marquee::kSpeedPxPerSec);
+    // 跳过开头停顿: 悬停即开始滚动
+    CHECK(Marquee::OffsetAt(0, text, view, false) == 0);
+    CHECK(Marquee::OffsetAt(1000, text, view, false) == -Marquee::kSpeedPxPerSec);
+    CHECK(Marquee::OffsetAt(scrollFirst, text, view, false) == endX);
+    CHECK(Marquee::OffsetAt(scrollFirst + Marquee::kDwellMs, text, view, false) == view);
+    // 完整循环后回到右侧重新进入
+    const unsigned long long scrollLoop =
+        (unsigned long long)std::llround(text / (Marquee::kSpeedPxPerSec / 1000.0));
+    const unsigned long long cycle = scrollLoop + Marquee::kDwellMs;
+    CHECK(Marquee::OffsetAt(restart + cycle, text, view) == view);
+    CHECK(Marquee::OffsetAt(restart + scrollLoop, text, view) == endX);
+    CHECK(Marquee::OffsetAt(restart + scrollLoop + Marquee::kDwellMs - 1, text, view) == endX);
+}
+
 }  // namespace
 
 int main() {
@@ -829,6 +872,7 @@ int main() {
     TestDurationScanService();
     TestPlaybackControllerState();
     TestStatsExport();
+    TestMarquee();
 
     std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

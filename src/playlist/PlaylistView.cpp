@@ -6,6 +6,7 @@
 #include "PlaylistManager.h"
 #include "Resource.h"
 #include "TimeFormat.h"
+#include "Marquee.h"
 
 #include <commctrl.h>
 #include <windows.h>
@@ -53,7 +54,7 @@ PlaylistView::PlaylistView(PlaylistManager& playlist) : m_playlist(playlist) {}
 bool PlaylistView::Create(HWND parent, HINSTANCE hInst) {
     m_hInst = hInst;
     m_lv = CreateWindowExW(0, WC_LISTVIEWW, NULL,
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL |
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_CLIPSIBLINGS |
         LVS_REPORT | LVS_SHOWSELALWAYS,
         0, 0, 0, 0, parent, (HMENU)IDC_PLAYLIST, hInst, NULL);
     if (!m_lv) return false;
@@ -107,12 +108,188 @@ void PlaylistView::SetColWidthGuarded(int column, int width) {
 
 LRESULT CALLBACK PlaylistView::LvProc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
                                       UINT_PTR id, DWORD_PTR ref) {
-    if (msg == WM_NCDESTROY) RemoveWindowSubclass(h, &PlaylistView::LvProc, id);
-    LRESULT result = DefSubclassProc(h, msg, wp, lp);
     auto* self = reinterpret_cast<PlaylistView*>(ref);
+    if (msg == WM_NCDESTROY) {
+        if (self && self->m_marqueeTimerRunning) KillTimer(h, 1);
+        RemoveWindowSubclass(h, &PlaylistView::LvProc, id);
+    }
+    if (self && msg == WM_TIMER && wp == 1) {
+        ULONGLONG now = GetTickCount64();
+        double dt = (now - self->m_marqueeLastTick) / 1000.0;
+        self->m_marqueeLastTick = now;
+        if (self->m_marqueeHoverRow < 0) {
+            self->StopMarqueeTimer();
+            return 0;
+        }
+        // 悬停期间窗口宽度/列宽变化可能导致文本不再溢出, 此时停止动画
+        RECT cell{};
+        int textWidth = 0, view = 0;
+        if (!self->CellMetrics(self->m_marqueeHoverRow, self->m_marqueeHoverSubItem, cell, textWidth, view) ||
+            textWidth <= view) {
+            self->m_marqueeHoverRow = -1;
+            self->m_marqueeHoverSubItem = -1;
+            self->m_marqueeSeconds = 0.0;
+            self->StopMarqueeTimer();
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        if (dt > 0 && dt < 0.5) {
+            self->m_marqueeSeconds += dt;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    }
+    LRESULT result = DefSubclassProc(h, msg, wp, lp);
+    if (self && msg == WM_MOUSEMOVE) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        ScreenToClient(h, &pt);
+        int row = -1, sub = -1;
+        if (!self->OverflowCellAt(pt, row, sub)) { row = -1; sub = -1; }
+        if (row != self->m_marqueeHoverRow || sub != self->m_marqueeHoverSubItem) {
+            self->m_marqueeHoverRow = row;
+            self->m_marqueeHoverSubItem = sub;
+            self->m_marqueeSeconds = 0.0;
+            if (row >= 0) {
+                self->EnsureMarqueeTimer();
+                TRACKMOUSEEVENT tm{sizeof(tm), TME_LEAVE, h, 0};
+                TrackMouseEvent(&tm);
+            } else {
+                self->StopMarqueeTimer();
+            }
+            InvalidateRect(h, nullptr, FALSE);
+        }
+    } else if (self && msg == WM_MOUSELEAVE) {
+        if (self->m_marqueeHoverRow >= 0) {
+            self->m_marqueeHoverRow = -1;
+            self->m_marqueeHoverSubItem = -1;
+            self->m_marqueeSeconds = 0.0;
+            self->StopMarqueeTimer();
+            InvalidateRect(h, nullptr, FALSE);
+        }
+    }
     if (self && !self->m_applying && (msg == WM_SIZE || msg == WM_NCCALCSIZE))
         self->FitToClient();
     return result;
+}
+
+void PlaylistView::ResetMarqueeAnimation() {
+    m_marqueeSeconds = 0.0;
+    m_marqueeHoverRow = -1;
+    m_marqueeHoverSubItem = -1;
+    StopMarqueeTimer();
+}
+
+void PlaylistView::EnsureMarqueeTimer() {
+    if (!m_lv || m_marqueeTimerRunning) return;
+    m_marqueeLastTick = GetTickCount64();
+    if (SetTimer(m_lv, 1, Marquee::kFrameMs, nullptr))
+        m_marqueeTimerRunning = true;
+}
+
+void PlaylistView::StopMarqueeTimer() {
+    if (!m_lv || !m_marqueeTimerRunning) return;
+    KillTimer(m_lv, 1);
+    m_marqueeTimerRunning = false;
+}
+
+std::wstring PlaylistView::CellText(int playlistIndex, int column) const {
+    const auto& song = m_playlist.GetSong(playlistIndex);
+    if (column == 1) {
+        std::wstring display = song.title;
+        if (song.missing) display += L" · 文件缺失";
+        if (playlistIndex == m_scheduled) display += L" · 下一首";
+        return display;
+    }
+    if (column == 2) return song.artist;
+    if (column == 3) return song.album;
+    return L"";
+}
+
+bool PlaylistView::CellMetrics(int row, int subItem, RECT& cell, int& textWidth, int& view) const {
+    if (!m_lv || subItem < 1 || subItem > 3 ||
+        row < 0 || row >= (int)m_filterMap.size()) return false;
+    std::wstring text = CellText(m_filterMap[row], subItem);
+    if (text.empty()) return false;
+    if (!ListView_GetSubItemRect(m_lv, row, subItem, LVIR_BOUNDS, &cell)) return false;
+    if (cell.right <= cell.left || cell.bottom <= cell.top) return false;
+    HFONT font = (HFONT)SendMessageW(m_lv, WM_GETFONT, 0, 0);
+    HDC dc = GetDC(m_lv);
+    HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
+    SIZE sz{};
+    GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
+    if (oldFont) SelectObject(dc, oldFont);
+    ReleaseDC(m_lv, dc);
+    constexpr int pad = 6;
+    textWidth = (int)sz.cx;
+    view = (int)(cell.right - cell.left) - pad * 2;
+    return view > 0;
+}
+
+bool PlaylistView::OverflowCellAt(POINT pt, int& row, int& subItem) const {
+    if (!m_lv) return false;
+    LVHITTESTINFO hti{};
+    hti.pt = pt;
+    ListView_SubItemHitTest(m_lv, &hti);
+    row = hti.iItem;
+    subItem = hti.iSubItem;
+    if (row < 0 || subItem < 1 || subItem > 3) return false;
+    RECT cell{};
+    int textWidth = 0, view = 0;
+    if (!CellMetrics(row, subItem, cell, textWidth, view)) return false;
+    if (!PtInRect(&cell, pt)) return false;
+    return textWidth > view;
+}
+
+bool PlaylistView::DrawMarqueeCell(HDC dc, int row, int subItem, COLORREF bkColor, COLORREF textColor) {
+    if (!m_lv || subItem < 1 || subItem > 3 ||
+        row < 0 || row >= (int)m_filterMap.size()) return false;
+    std::wstring text = CellText(m_filterMap[row], subItem);
+    if (text.empty()) return false;
+    RECT cell{};
+    if (!ListView_GetSubItemRect(m_lv, row, subItem, LVIR_BOUNDS, &cell)) return false;
+    if (cell.right <= cell.left || cell.bottom <= cell.top) return false;
+    HFONT font = (HFONT)SendMessageW(m_lv, WM_GETFONT, 0, 0);
+    int saved = SaveDC(dc);
+    HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
+    SIZE sz{};
+    GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
+    constexpr int pad = 6;
+    const int view = (int)(cell.right - cell.left) - pad * 2;
+    if (view <= 0 || sz.cx <= view) {
+        if (oldFont) SelectObject(dc, oldFont);
+        RestoreDC(dc, saved);
+        return false;
+    }
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, bkColor);
+    FillRect(dc, &cell, (HBRUSH)GetStockObject(DC_BRUSH));
+    const bool hovered = row == m_marqueeHoverRow && subItem == m_marqueeHoverSubItem;
+    int clipSaved = SaveDC(dc);
+    IntersectClipRect(dc, cell.left, cell.top, cell.right, cell.bottom);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, textColor);
+    if (hovered) {
+        // 悬停时立即开始从右向左滚动
+        const int x = Marquee::OffsetAt((unsigned long long)(m_marqueeSeconds * 1000.0),
+                                        (int)sz.cx, view, false);
+        RECT draw = cell;
+        draw.left = cell.left + pad + x;
+        draw.right = draw.left + sz.cx + 8;
+        DrawTextW(dc, text.c_str(), (int)text.size(), &draw,
+                  DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+    } else {
+        // 未悬停时使用省略号显示
+        RECT draw = cell;
+        draw.left += pad;
+        draw.right -= pad;
+        DrawTextW(dc, text.c_str(), (int)text.size(), &draw,
+                  DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+    RestoreDC(dc, clipSaved);
+    if (oldFont) SelectObject(dc, oldFont);
+    RestoreDC(dc, saved);
+    return true;
 }
 
 void PlaylistView::FitToClient() {
@@ -526,6 +703,7 @@ bool PlaylistView::SearchMatches(int playlistIndex) const {
 
 void PlaylistView::Refresh() {
     if (!m_lv) return;
+    ResetMarqueeAnimation();
     if (m_listener) m_listener->OnPlaylistRefreshStarting();
 
     SendMessageW(m_lv, WM_SETREDRAW, FALSE, 0);

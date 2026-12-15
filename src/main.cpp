@@ -44,8 +44,10 @@
 #include "PlaylistSidebar.h"
 #include "PlaylistActions.h"
 #include "TimeFormat.h"
+#include "Marquee.h"
 #include <chrono>
 #include <set>
+#include <gdiplus.h>
 
 namespace {
     const wchar_t CLASS_NAME[]  = L"MusicPlayerClass";
@@ -58,6 +60,61 @@ namespace {
         HIGHCONTRASTW hc{sizeof(hc)};
         return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
                (hc.dwFlags & HCF_HIGHCONTRASTON);
+    }
+
+    bool EnsureMainGdiplus() {
+        static ULONG_PTR token = 0;
+        static bool tried = false;
+        if (!tried) {
+            tried = true;
+            Gdiplus::GdiplusStartupInput input;
+            Gdiplus::GdiplusStartup(&token, &input, nullptr);
+        }
+        return token != 0;
+    }
+
+    void FillCircleAntiAliased(HDC dc, const RECT& rc, COLORREF color) {
+        if (!EnsureMainGdiplus()) {
+            int saved = SaveDC(dc);
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(dc, color);
+            Ellipse(dc, rc.left, rc.top, rc.right, rc.bottom);
+            RestoreDC(dc, saved);
+            return;
+        }
+        Gdiplus::Graphics g(dc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        Gdiplus::SolidBrush brush(Gdiplus::Color(255, GetRValue(color), GetGValue(color), GetBValue(color)));
+        const Gdiplus::REAL w = (Gdiplus::REAL)(rc.right - rc.left);
+        const Gdiplus::REAL h = (Gdiplus::REAL)(rc.bottom - rc.top);
+        g.FillEllipse(&brush, (Gdiplus::REAL)rc.left, (Gdiplus::REAL)rc.top, w, h);
+    }
+
+    // 将专辑封面缩放为正方形并抗锯齿裁剪为圆形, 失败时回退到纯色圆底
+    bool FillCoverArtAntiAliased(HDC dc, const RECT& rc, HBITMAP art) {
+        if (!art || !EnsureMainGdiplus()) return false;
+        Gdiplus::Bitmap src(art, nullptr);
+        if (src.GetLastStatus() != Gdiplus::Ok) return false;
+        const int sw = src.GetWidth(), sh = src.GetHeight();
+        const int w = rc.right - rc.left, h = rc.bottom - rc.top;
+        if (sw <= 0 || sh <= 0 || w <= 0 || h <= 0) return false;
+        const int size = std::min(sw, sh);
+        Gdiplus::Bitmap scaled(w, h, PixelFormat32bppPARGB);
+        if (scaled.GetLastStatus() != Gdiplus::Ok) return false;
+        Gdiplus::Graphics sg(&scaled);
+        sg.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        sg.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        sg.DrawImage(&src, Gdiplus::Rect(0, 0, w, h),
+                     (sw - size) / 2, (sh - size) / 2, size, size, Gdiplus::UnitPixel);
+        Gdiplus::Graphics g(dc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        g.TranslateTransform((Gdiplus::REAL)rc.left, (Gdiplus::REAL)rc.top);
+        Gdiplus::TextureBrush brush(&scaled, Gdiplus::WrapModeClamp);
+        g.FillEllipse(&brush, 0.0f, 0.0f, (Gdiplus::REAL)w, (Gdiplus::REAL)h);
+        return true;
     }
 
     // 明确的双竖线暂停图标 (与底栏播放按钮共用), 不依赖容易与罗马数字混淆的字符
@@ -203,6 +260,23 @@ private:
 
     HFONT m_hFont{}, m_titleFont{}, m_iconFont{};
     HWND m_heading{}, m_count{}, m_find{}, m_nav{}, m_gear{}, m_more{}, m_cover{}, m_endTime{}, m_empty{};
+    HWND m_tips{};
+    std::wstring m_modeTipText;
+    struct MarqueeLine {
+        HWND hwnd{};
+        MainWindow* owner{};
+        std::wstring text;
+        COLORREF color{RGB(20,23,28)};
+        int textWidth{};
+        int viewWidth{};
+        int x{};
+        unsigned long long phaseMs{};
+        bool overflow{};
+        bool hovered{};
+    };
+    MarqueeLine m_marqueeTitle, m_marqueeArtist;
+    bool m_marqueeTimerOn{};
+    unsigned long long m_marqueeLastTick{};
     PlaylistSidebar m_sidebar;
     HBITMAP m_art{};
     HMENU m_mainMenu{};
@@ -254,7 +328,9 @@ private:
             if (rc.right>12) {
                 SetDCBrushColor(dc,RGB(214,220,230));
                 RoundRect(dc,5,y-2,rc.right-4,y+4,4,4);
-                if (x>5) {
+                int pos=(int)SendMessageW(hwnd,TBM_GETPOS,0,0);
+                int minPos=(int)SendMessageW(hwnd,TBM_GETRANGEMIN,0,0);
+                if (pos>minPos && x>5) {
                     SetDCBrushColor(dc,accent);
                     RoundRect(dc,5,y-2,x+1,y+4,4,4);
                 }
@@ -263,7 +339,6 @@ private:
             Ellipse(dc,x-7,y-7,x+8,y+8);
             SetDCBrushColor(dc,RGB(255,255,255));
             Ellipse(dc,x-5,y-5,x+6,y+6);
-            if (GetFocus()==hwnd) DrawFocusRect(dc,&rc);
             RestoreDC(dc,old);
             if (msg==WM_PAINT) EndPaint(hwnd,&ps);
             return 0;
@@ -330,6 +405,56 @@ private:
         return result;
     }
 
+    static LRESULT CALLBACK MarqueeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                        UINT_PTR id, DWORD_PTR ref) {
+        auto* line = reinterpret_cast<MarqueeLine*>(ref);
+        if (msg == WM_NCDESTROY) {
+            RemoveWindowSubclass(hwnd, &MainWindow::MarqueeProc, id);
+            return DefSubclassProc(hwnd, msg, wp, lp);
+        }
+        if (msg == WM_ERASEBKGND) return 1;
+        if (msg == WM_PAINT) {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            int saved = SaveDC(dc);
+            IntersectClipRect(dc, rc.left, rc.top, rc.right, rc.bottom);
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(dc, RGB(249,250,252));
+            FillRect(dc, &rc, (HBRUSH)GetStockObject(DC_BRUSH));
+            if (line && !line->text.empty()) {
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, line->color);
+                HFONT font = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
+                HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
+                RECT draw = rc;
+                int x = line->overflow ? line->x : 0;
+                draw.left = rc.left + x;
+                draw.right = draw.left + std::max(line->textWidth + 8, (int)(rc.right - rc.left) + 8);
+                DrawTextW(dc, line->text.c_str(), (int)line->text.size(), &draw,
+                          DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+                if (old) SelectObject(dc, old);
+            }
+            RestoreDC(dc, saved);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        if (msg == WM_MOUSEMOVE) {
+            if (line && !line->hovered) {
+                line->hovered = true;
+                TRACKMOUSEEVENT tm{sizeof(tm), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&tm);
+            }
+            return 0;
+        }
+        if (msg == WM_MOUSELEAVE) {
+            if (line) line->hovered = false;
+            return 0;
+        }
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+
     LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_KEYDOWN) {
             if (HandleAccelerator((int)wp)) return 0;
@@ -355,6 +480,7 @@ private:
                 }
                 return DefWindowProcW(m_hwnd,msg,wp,lp);
             case WM_DESTROY:
+                if (m_marqueeTimerOn) KillTimer(m_hwnd, TIMER_ID_MARQUEE);
                 if (m_art) DeleteObject(m_art);
                 DeleteObject(m_hFont);
                 DeleteObject(m_titleFont);
@@ -377,6 +503,7 @@ private:
             case WM_TIMER:
                 if (wp == TIMER_ID_SEEK) OnTimer();
                 else if (wp == TIMER_ID_DURATION_SCAN) OnTimerDurationScan();
+                else if (wp == TIMER_ID_MARQUEE) OnMarqueeTimer();
                 else m_tray.HandleTimer(wp);
                 return 0;
             case WM_HOTKEY:            OnGlobalHotkey((int)wp);     return 0;
@@ -408,24 +535,24 @@ private:
                     }
                     if (nm->code==NM_CUSTOMDRAW) {
                         auto d=(NMLVCUSTOMDRAW*)lp;
-                        if (d->nmcd.dwDrawStage==CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                        if (d->nmcd.dwDrawStage==CDDS_PREPAINT) {
+                            return CDRF_NOTIFYITEMDRAW;
+                        }
                         if (d->nmcd.dwDrawStage==CDDS_ITEMPREPAINT) {
                             int row=(int)d->nmcd.dwItemSpec;
                             bool playing=m_playlistView.IsPlayingRow(row);
                             if (playing && !IsHighContrastActive()) d->clrText=RGB(7,90,255);
-                            if (m_playlistView.IsPausedRow(row))
-                                return CDRF_NOTIFYSUBITEMDRAW | CDRF_NEWFONT;
-                            return CDRF_NEWFONT;
+                            return CDRF_NOTIFYSUBITEMDRAW | CDRF_NEWFONT;
                         }
                         if (d->nmcd.dwDrawStage==(CDDS_ITEMPREPAINT|CDDS_SUBITEM)) {
                             int row=(int)d->nmcd.dwItemSpec;
+                            bool selected=(ListView_GetItemState(m_playlistView.Hwnd(),row,LVIS_SELECTED)&LVIS_SELECTED)!=0;
+                            bool hc=IsHighContrastActive();
                             if (d->iSubItem==0 && m_playlistView.IsPausedRow(row)) {
                                 RECT rc{};
                                 if (ListView_GetSubItemRect(m_playlistView.Hwnd(),row,0,LVIR_BOUNDS,&rc)) {
                                     // 子项 0 的 rect 是整行范围, 首列宽度由序号列列宽决定
                                     rc.right=rc.left+ListView_GetColumnWidth(m_playlistView.Hwnd(),0);
-                                    bool selected=(ListView_GetItemState(m_playlistView.Hwnd(),row,LVIS_SELECTED)&LVIS_SELECTED)!=0;
-                                    bool hc=IsHighContrastActive();
                                     FillRect(d->nmcd.hdc,&rc,
                                         GetSysColorBrush(selected?COLOR_HIGHLIGHT:COLOR_WINDOW));
                                     COLORREF color=selected?GetSysColor(COLOR_HIGHLIGHTTEXT)
@@ -433,6 +560,14 @@ private:
                                     DrawPauseBars(d->nmcd.hdc,rc,color,3,12,4);
                                 }
                                 return CDRF_SKIPDEFAULT;
+                            }
+                            if (d->iSubItem>=1 && d->iSubItem<=3) {
+                                bool playing=m_playlistView.IsPlayingRow(row);
+                                COLORREF bk=selected?GetSysColor(COLOR_HIGHLIGHT):GetSysColor(COLOR_WINDOW);
+                                COLORREF tx=selected?GetSysColor(COLOR_HIGHLIGHTTEXT)
+                                    :(playing&&!hc?RGB(7,90,255):GetSysColor(COLOR_WINDOWTEXT));
+                                if (m_playlistView.DrawMarqueeCell(d->nmcd.hdc,row,d->iSubItem,bk,tx))
+                                    return CDRF_SKIPDEFAULT;
                             }
                             return CDRF_DODEFAULT;
                         }
@@ -561,6 +696,7 @@ private:
         Browse(m_stateStore.LoadView());
         m_sidebar.Reload(m_source);
         Heading();
+        LayoutControls();
 
         RegisterHotKeys();
         m_tray.Add();
@@ -755,11 +891,20 @@ private:
             WS_CHILD | WS_VISIBLE, 0, 0, 0, 0,
             m_hwnd, (HMENU)IDC_STAT_TIME, m_hInst, NULL);
         m_staticSong = CreateWindowExW(0, L"STATIC", L"就绪",
-            WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS | SS_NOPREFIX | SS_CENTERIMAGE,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_NOTIFY,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_STAT_SONG, m_hInst, NULL);
         m_staticArtist = CreateWindowExW(0, L"STATIC", L"",
-            WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS | SS_NOPREFIX | SS_CENTERIMAGE,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_NOTIFY,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_STAT_ARTIST, m_hInst, NULL);
+        m_marqueeTitle.hwnd = m_staticSong;
+        m_marqueeTitle.owner = this;
+        m_marqueeTitle.text = L"就绪";
+        m_marqueeTitle.color = RGB(20,23,28);
+        m_marqueeArtist.hwnd = m_staticArtist;
+        m_marqueeArtist.owner = this;
+        m_marqueeArtist.color = RGB(88,98,117);
+        SetWindowSubclass(m_staticSong, &MainWindow::MarqueeProc, 1, (DWORD_PTR)&m_marqueeTitle);
+        SetWindowSubclass(m_staticArtist, &MainWindow::MarqueeProc, 2, (DWORD_PTR)&m_marqueeArtist);
 
         HWND ctls[] = { m_btnMode, m_btnPrev, m_btnPlay, m_btnNext, m_btnLocate, m_btnRestart, m_btnMute, m_btnLyrics,
                         m_sliderVol, m_trackSeek, m_staticVolPct,
@@ -773,7 +918,7 @@ private:
         SendMessageW(m_searchEdit,WM_SETFONT,(WPARAM)m_hFont,TRUE);
         SendMessageW(m_searchEdit,EM_SETCUEBANNER,TRUE,(LPARAM)L"搜索音乐");
         m_playlistView.SetFont(m_hFont);
-        HWND tips=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,
+        m_tips=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,
             WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,CW_USEDEFAULT,CW_USEDEFAULT,
             CW_USEDEFAULT,CW_USEDEFAULT,m_hwnd,nullptr,m_hInst,nullptr);
         auto tip=[&](HWND h,const wchar_t* text) {
@@ -782,13 +927,14 @@ private:
             info.uFlags=TTF_IDISHWND|TTF_SUBCLASS;
             info.uId=(UINT_PTR)h;
             info.lpszText=const_cast<wchar_t*>(text);
-            SendMessageW(tips,TTM_ADDTOOLW,0,(LPARAM)&info);
+            SendMessageW(m_tips,TTM_ADDTOOLW,0,(LPARAM)&info);
         };
         tip(m_find,L"搜索音乐 (Ctrl+F)");
         tip(m_nav,L"展开或收起歌单栏");
         tip(m_gear,L"文件和设置 (Alt+F / Alt+S)");
         tip(m_cover,L"定位当前歌曲");
-        tip(m_btnMode,L"切换播放模式");
+        m_modeTipText=L"顺序播放";
+        tip(m_btnMode,m_modeTipText.c_str());
         tip(m_btnPrev,L"上一首");
         tip(m_btnPlay,L"播放 / 暂停");
         tip(m_btnNext,L"下一首");
@@ -821,9 +967,9 @@ private:
             LayoutControls();
             InvalidateRect(m_heading,nullptr,TRUE);
         }
-        auto count = std::to_wstring(m_playlist.GetCount()) + L" 首";
+        auto count = L"共 " + std::to_wstring(m_playlist.GetCount()) + L" 首";
         if (!m_playlistView.FilterQuery().empty())
-            count = std::to_wstring(m_playlistView.Visible().size()) + L" / " + count;
+            count += L" · 已查询到 " + std::to_wstring(m_playlistView.Visible().size()) + L" 首";
         int n = ListView_GetSelectedCount(m_playlistView.Hwnd());
         if (n > 1) count += L" · 已选 " + std::to_wstring(n) + L" 首";
         SetWindowTextW(m_count,count.c_str());
@@ -844,15 +990,21 @@ private:
         int w = rc.right, h = rc.bottom;
         if (!w || !h) return;
         bool narrow = w<=780, compact=w<=900;
-        int left=narrow?0:std::max(175,w*193/1000);
+        if (!narrow) m_openSide=false;
+        bool sidebarDocked = !narrow && !m_settings.sidebarCollapsed;
+        int left=sidebarDocked?std::max(175,w*193/1000):0;
         int top=compact?62:80, panel=compact?72:84, y=h-panel;
         auto place=[](HWND item,int x,int y,int w,int h,bool show=true) {
             SetWindowPos(item,nullptr,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE|(show?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
         };
-        place(m_sidebar.hwnd,0,0,narrow?215:left,y,!narrow||m_openSide);
+        if (narrow)
+            place(m_sidebar.hwnd,0,top,215,std::max(0,y-top),m_openSide);
+        else
+            place(m_sidebar.hwnd,0,0,left,y,!m_settings.sidebarCollapsed);
         if (narrow && m_openSide) BringWindowToTop(m_sidebar.hwnd);
-        place(m_nav,5,10,40,40,narrow);
-        int x=left+(narrow?48:20);
+        // 三横线按钮常驻在标题左侧：宽窗控制侧栏折叠/展开，窄窗控制临时覆盖栏
+        place(m_nav,left+5,(top-40)/2,40,40,true);
+        int x=left+48;
         bool search=GetFocus()==m_searchEdit || GetWindowTextLengthW(m_searchEdit)>0 || m_searchOpen;
         int searchWidth=search?(w-left)/3:40;
         // 按标题控件实际使用的字体测量当前文字, 宽度同时受右侧搜索/齿轮区域限制。
@@ -876,13 +1028,18 @@ private:
         m_playlistView.Layout(left+10,top,w-left-20,y-top-5);
         place(m_empty,(left+w)/2-78,(top+y)/2,156,38,m_playlistView.Visible().empty());
         BringWindowToTop(m_empty);
-        if (narrow && m_openSide) BringWindowToTop(m_sidebar.hwnd);
+        if (narrow && m_openSide) {
+            BringWindowToTop(m_sidebar.hwnd);
+            // 侧栏在隐藏状态下调整过大小，显示时需要整窗擦除重绘，避免只画出顶部条目区域
+            RedrawWindow(m_sidebar.hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN);
+        }
         int mid=y+panel/2, cover=compact?36:48;
         place(m_cover,12,mid-cover/2,cover,cover);
         int info=w*19/100;
         int textWidth=std::max(0,info-cover-23);
         place(m_staticSong,20+cover,mid-22,textWidth,22);
         place(m_staticArtist,20+cover,mid,textWidth,22);
+        RefreshMarqueeLines(false);
         int volume=w*16/100, bh=compact?34:42;
         int controls=w-volume-(narrow?4:7)*bh-12;
         place(m_staticTime,info,mid-11,53,22);
@@ -928,27 +1085,12 @@ private:
             label.clear();
         } else if (b==m_btnPlay || b==m_cover) {
             InflateRect(&rc,-2,-2);
-            SetDCBrushColor(dc,b==m_cover ? RGB(222,235,255) : RGB(7,90,255));
-            Ellipse(dc,rc.left,rc.top,rc.right,rc.bottom);
+            COLORREF circleColor = b==m_cover ? RGB(222,235,255) : RGB(7,90,255);
+            bool artDrawn = b==m_cover && FillCoverArtAntiAliased(dc,rc,m_art);
+            if (!artDrawn) FillCircleAntiAliased(dc,rc,circleColor);
             SetTextColor(dc,b==m_cover?RGB(7,90,255):RGB(255,255,255));
             label=b==m_cover? L"♫" : m_audio.IsPlaying()&&!m_audio.IsFading()? L"" : L"▶";
-            if (b==m_cover && m_art) {
-                HRGN clip=CreateEllipticRgn(rc.left,rc.top,rc.right,rc.bottom);
-                SelectClipRgn(dc,clip);
-                DeleteObject(clip);
-                BITMAP bm{};
-                GetObject(m_art,sizeof(bm),&bm);
-                HDC src=CreateCompatibleDC(dc);
-                auto old=SelectObject(src,m_art);
-                int size=std::min(bm.bmWidth,bm.bmHeight);
-                SetStretchBltMode(dc,HALFTONE);
-                SetBrushOrgEx(dc,0,0,nullptr);
-                StretchBlt(dc,rc.left,rc.top,rc.right-rc.left,rc.bottom-rc.top,src,
-                    (bm.bmWidth-size)/2,(bm.bmHeight-size)/2,size,size,SRCCOPY);
-                SelectObject(src,old);
-                DeleteDC(src);
-                label.clear();
-            }
+            if (artDrawn) label.clear();
         } else if (b==m_btnMode) label=m_playback.Mode()==PlayMode::Sequential?L"≡":m_playback.Mode()==PlayMode::Shuffle?L"⤨":L"↻¹";
         else if (b==m_btnRestart) label=L"↺";
         else if (b==m_btnLocate) label=L"◎";
@@ -959,7 +1101,10 @@ private:
         DrawTextW(dc,label.c_str(),-1,&rc,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
         if (b==m_btnPlay && m_audio.IsPlaying() && !m_audio.IsFading())
             DrawPauseBars(dc,rc,RGB(255,255,255),4,14,4);
-        if (d.itemState&ODS_FOCUS) DrawFocusRect(dc,&rc);
+        bool bottomBarButton = b==m_cover || b==m_btnMode || b==m_btnPrev || b==m_btnPlay ||
+                               b==m_btnNext || b==m_btnRestart || b==m_btnLocate ||
+                               b==m_btnLyrics || b==m_btnMute || b==m_more;
+        if ((d.itemState&ODS_FOCUS) && !bottomBarButton && b!=m_gear) DrawFocusRect(dc,&rc);
         RestoreDC(dc,state);
     }
 
@@ -1173,7 +1318,9 @@ private:
             }
         } else {
             WORD code = HIWORD(wp);
-            if (code == BN_CLICKED) {
+            // 快速连续点击时 Windows 会把第二次点击作为 BN_DOUBLECLICKED 发送;
+            // 与 BN_CLICKED 一样响应, 避免按钮出现"冷却"无法连续切换。
+            if (code == BN_CLICKED || code == BN_DOUBLECLICKED) {
                 if      (hCtrl == m_btnPlay) TogglePlayback();
                 else if (hCtrl == m_btnPrev) m_playback.Prev();
                 else if (hCtrl == m_btnNext) m_playback.Next();
@@ -1184,7 +1331,13 @@ private:
                 else if (hCtrl==m_btnLyrics) m_lyricsCtl.SetVisible(!m_settings.lyricsShow);
                 else if (hCtrl==m_find) ShowSearch();
                 else if (hCtrl==m_gear) ShowCommands();
-                else if (hCtrl==m_nav) { m_openSide=!m_openSide; LayoutControls(); }
+                else if (hCtrl==m_nav) {
+                    RECT cr{}; GetClientRect(m_hwnd,&cr);
+                    if (cr.right<=780) m_openSide=!m_openSide;
+                    else m_settings.sidebarCollapsed=!m_settings.sidebarCollapsed;
+                    if (cr.right>780) SaveSettings();
+                    LayoutControls();
+                }
                 else if (hCtrl==m_more) More();
                 else if (hCtrl==m_cover) LocateCurrentSong();
                 else if (hCtrl==m_empty) {
@@ -1562,9 +1715,87 @@ private:
         UpdateTrayTip();
     }
 
+    int MeasureMarqueeLine(const MarqueeLine& line) {
+        if (!line.hwnd || line.text.empty()) return 0;
+        HDC dc = GetDC(line.hwnd);
+        HFONT font = (HFONT)SendMessageW(line.hwnd, WM_GETFONT, 0, 0);
+        HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, line.text.c_str(), (int)line.text.size(), &sz);
+        if (old) SelectObject(dc, old);
+        ReleaseDC(line.hwnd, dc);
+        return (int)sz.cx;
+    }
+
+    void RecalcMarqueeLine(MarqueeLine& line, bool resetPhase) {
+        if (!line.hwnd) return;
+        RECT rc{};
+        GetClientRect(line.hwnd, &rc);
+        int oldView = line.viewWidth;
+        bool oldOverflow = line.overflow;
+        line.viewWidth = std::max(0, (int)rc.right);
+        line.textWidth = MeasureMarqueeLine(line);
+        line.overflow = line.viewWidth > 0 && line.textWidth > line.viewWidth;
+        if (resetPhase || oldView != line.viewWidth || oldOverflow != line.overflow) {
+            line.phaseMs = 0;
+            line.x = 0;
+        } else if (line.overflow) {
+            line.x = Marquee::OffsetAt(line.phaseMs, line.textWidth, line.viewWidth);
+        }
+        InvalidateRect(line.hwnd, nullptr, FALSE);
+    }
+
+    void UpdateMarqueeTimer() {
+        bool need = (m_marqueeTitle.overflow || m_marqueeArtist.overflow) &&
+                    !IsIconic(m_hwnd) && IsWindowVisible(m_hwnd);
+        if (need && !m_marqueeTimerOn) {
+            m_marqueeLastTick = GetTickCount64();
+            SetTimer(m_hwnd, TIMER_ID_MARQUEE, Marquee::kFrameMs, nullptr);
+            m_marqueeTimerOn = true;
+        } else if (!need && m_marqueeTimerOn) {
+            KillTimer(m_hwnd, TIMER_ID_MARQUEE);
+            m_marqueeTimerOn = false;
+        }
+    }
+
+    void RefreshMarqueeLines(bool resetPhase) {
+        if (!m_staticSong) return;
+        RecalcMarqueeLine(m_marqueeTitle, resetPhase);
+        RecalcMarqueeLine(m_marqueeArtist, resetPhase);
+        UpdateMarqueeTimer();
+    }
+
+    void OnMarqueeTimer() {
+        unsigned long long now = GetTickCount64();
+        unsigned long long dt = now - m_marqueeLastTick;
+        m_marqueeLastTick = now;
+        if (IsIconic(m_hwnd) || !IsWindowVisible(m_hwnd)) {
+            UpdateMarqueeTimer();
+            return;
+        }
+        for (MarqueeLine* line : {&m_marqueeTitle, &m_marqueeArtist}) {
+            if (!line->overflow) continue;
+            if (!line->hovered) line->phaseMs += dt;
+            int nx = Marquee::OffsetAt(line->phaseMs, line->textWidth, line->viewWidth);
+            if (nx != line->x) {
+                line->x = nx;
+                InvalidateRect(line->hwnd, nullptr, FALSE);
+            }
+        }
+    }
+
+    void SetMarqueeText(MarqueeLine& line, const std::wstring& text) {
+        if (!line.hwnd) return;
+        if (line.text == text) return;
+        line.text = text;
+        SetWindowTextW(line.hwnd, text.c_str());
+        RecalcMarqueeLine(line, true);
+        UpdateMarqueeTimer();
+    }
+
     void SetSongLines(const std::wstring& title, const std::wstring& artist) {
-        if (m_staticSong) SetWindowTextW(m_staticSong, title.c_str());
-        if (m_staticArtist) SetWindowTextW(m_staticArtist, artist.c_str());
+        SetMarqueeText(m_marqueeTitle, title);
+        SetMarqueeText(m_marqueeArtist, artist);
     }
 
     void UpdateNowPlayingStatus(int index) {
@@ -1764,10 +1995,22 @@ private:
     }
 
     // 播放控制逻辑已迁移到 PlaybackController; 这里只保留模式对应的界面刷新。
+    void UpdateModeTooltip(const wchar_t* text) {
+        if (!m_tips || !m_btnMode) return;
+        m_modeTipText = text;
+        TOOLINFOW info{sizeof(info)};
+        info.hwnd = m_hwnd;
+        info.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        info.uId = (UINT_PTR)m_btnMode;
+        info.lpszText = m_modeTipText.data();
+        SendMessageW(m_tips, TTM_UPDATETIPTEXTW, 0, (LPARAM)&info);
+    }
+
     void UpdateModeUI() {
         PlayMode pm = m_playback.Mode();
         const wchar_t* labels[] = { L"顺序播放", L"单曲循环", L"随机播放" };
         SetWindowTextW(m_btnMode, labels[(int)pm]);
+        if (m_modeTipText != labels[(int)pm]) UpdateModeTooltip(labels[(int)pm]);
         InvalidateRect(m_btnMode,nullptr,FALSE);
 
         CheckMenuItem(m_playSubMenu, ID_PLAY_SEQUENTIAL,
@@ -2085,6 +2328,7 @@ private:
         }
         m_audio.SetVolume(vol);
         SendMessageW(m_sliderVol, TBM_SETPOS, TRUE, vol);
+        InvalidateRect(m_sliderVol,nullptr,FALSE);
         UpdateVolLabel();
     }
 

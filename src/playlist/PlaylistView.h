@@ -59,6 +59,9 @@ public:
     int PlaylistIndexAtRow(int row) const;
     bool IsPlayingRow(int row) const { return m_playing>=0 && PlaylistIndexAtRow(row)==m_playing; }
     bool IsPausedRow(int row) const { return IsPlayingRow(row) && m_paused; }
+    // 列表单元格过长文本: 默认省略号; 悬停时滚动, 移开恢复省略号
+    bool DrawMarqueeCell(HDC dc, int row, int subItem, COLORREF bkColor, COLORREF textColor);
+    void ResetMarqueeAnimation();
     int RowForPlaylistIndex(int playlistIndex) const;
     void SelectPlaylistIndex(int playlistIndex);
     void UpdateRow(int playlistIndex);
@@ -95,5 +98,15 @@ private:
     int m_sortColumn = -1;
     bool m_sortAscending = true;
     bool m_applying = false;
+    std::wstring CellText(int playlistIndex, int column) const;
+    bool CellMetrics(int row, int subItem, RECT& cell, int& textWidth, int& view) const;
+    bool OverflowCellAt(POINT pt, int& row, int& subItem) const;
+    void EnsureMarqueeTimer();
+    void StopMarqueeTimer();
     double m_weight[COLUMN_COUNT] = {0.0, 461.0, 247.0, 292.0, 0.0};
+    double m_marqueeSeconds = 0.0;
+    ULONGLONG m_marqueeLastTick = 0;
+    bool m_marqueeTimerRunning = false;
+    int m_marqueeHoverRow = -1;
+    int m_marqueeHoverSubItem = -1;
 };

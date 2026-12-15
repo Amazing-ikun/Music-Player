@@ -7,6 +7,12 @@ const wchar_t* APP_VERSION = APP_VERSION_STRING_W;
 
 // Changelog — shown in the About dialog
 const wchar_t* CHANGELOG =
+    L"v2.3.1\r\n"
+    L"  - 优化圆形播放/封面边缘、侧栏折叠与窄窗展开，去除底栏及设置按钮焦点框。\r\n"
+    L"  - 歌曲数量显示“共 N 首”；播放模式提示显示当前模式。\r\n"
+    L"  - 底栏长曲名/歌手自动滚动（悬停暂停）；列表过长默认省略号，悬停时滚动。\r\n"
+    L"  - 修复快速连点按钮间隔失效及静音后音量条残留进度。\r\n"
+    L"\r\n"
     L"v2.3.0\r\n"
     L"  - 新增个人歌单和文件夹，支持重命名、折叠、长按排序和批量操作。\r\n"
     L"  - 浏览与播放队列分离，切换歌单时保持当前播放。\r\n"

@@ -20,6 +20,7 @@ struct Settings {
     int  autoplay = 1;             // 0=不进行操作, 1=自动播放
     bool rememberProgress = true;
     bool trayMinimize = true;
+    bool sidebarCollapsed = false;
     bool balanceEnabled = true;
     int  playMode = 0;             // 0=顺序 1=单曲 2=随机
     double playSpeed = 1.0;

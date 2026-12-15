@@ -68,6 +68,7 @@ constexpr UINT_PTR TIMER_ID_SEEK   = 3001;
 constexpr UINT_PTR TIMER_ID_DURATION_SCAN = 3002;
 constexpr UINT_PTR TIMER_ID_TRAY_READD = 3003;
 constexpr UINT_PTR TIMER_ID_TRAY_WATCHDOG = 3004;
+constexpr UINT_PTR TIMER_ID_MARQUEE = 3005;
 
 // Resource ID (must be #define — RC compiler doesn't understand constexpr)
 #define IDI_APP_ICON 101

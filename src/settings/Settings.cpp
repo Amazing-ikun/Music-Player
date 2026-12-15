@@ -50,7 +50,7 @@ void Settings::Load(const std::wstring& path) {
     if (hFile == INVALID_HANDLE_VALUE) return;
 
     DWORD size = GetFileSize(hFile, NULL);
-    int iRemember = 0, iTray = 0, iBalance = 0, iLyricsShow = 0, iLyricsLocked = 0, iLyricsTranslation = 0;
+    int iRemember = 0, iTray = 0, iSidebar = 0, iBalance = 0, iLyricsShow = 0, iLyricsLocked = 0, iLyricsTranslation = 0;
     if (size > 0 && size < 2048) {
         char buf[2048] = {};
         DWORD read;
@@ -64,6 +64,7 @@ void Settings::Load(const std::wstring& path) {
                 if (sscanf(p, "autoplay=%d", &autoplay) == 1) {}
                 else if (sscanf(p, "remember_progress=%d", &iRemember) == 1) { rememberProgress = (iRemember != 0); }
                 else if (sscanf(p, "tray_minimize=%d", &iTray) == 1) { trayMinimize = (iTray != 0); }
+                else if (sscanf(p, "sidebar_collapsed=%d", &iSidebar) == 1) { sidebarCollapsed = (iSidebar != 0); }
                 else if (sscanf(p, "loudness_balance=%d", &iBalance) == 1) { balanceEnabled = (iBalance != 0); }
                 else if (sscanf(p, "lyrics_show=%d", &iLyricsShow) == 1) { lyricsShow = (iLyricsShow != 0); }
                 else if (strncmp(p, "lyrics_color=", 13) == 0) {
@@ -106,11 +107,12 @@ void Settings::Save(const std::wstring& path) const {
         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE) return;
     DWORD written;
-    char buf[300];
-    int len = sprintf(buf, "autoplay=%d\nremember_progress=%d\ntray_minimize=%d\nplay_mode=%d\nplay_speed=%.2f\nloudness_balance=%d\nlyrics_show=%d\nlyrics_color=#%02X%02X%02X\nlyrics_nextcolor=#%02X%02X%02X\nlyrics_locked=%d\nlyrics_translation=%d\nlyrics_fontsize=%d\nlyrics_secondfontsize=%d\n",
+    char buf[512];
+    int len = sprintf(buf, "autoplay=%d\nremember_progress=%d\ntray_minimize=%d\nsidebar_collapsed=%d\nplay_mode=%d\nplay_speed=%.2f\nloudness_balance=%d\nlyrics_show=%d\nlyrics_color=#%02X%02X%02X\nlyrics_nextcolor=#%02X%02X%02X\nlyrics_locked=%d\nlyrics_translation=%d\nlyrics_fontsize=%d\nlyrics_secondfontsize=%d\n",
                       autoplay,
                       rememberProgress ? 1 : 0,
                       trayMinimize ? 1 : 0,
+                      sidebarCollapsed ? 1 : 0,
                       playMode,
                       playSpeed,
                       balanceEnabled ? 1 : 0,

@@ -7,6 +7,11 @@ const wchar_t* APP_VERSION = APP_VERSION_STRING_W;
 
 // Changelog — shown in the About dialog
 const wchar_t* CHANGELOG =
+    L"v2.2.1\r\n"
+    L"  - 修复: 刷新或清空列表后，全量时长扫描可能中断且无法重新启动\r\n"
+    L"  - 修复: 取消快捷键设置时丢弃未确认的修改\r\n"
+    L"  - 重构: 拆分音频分析、列表视图、托盘、时长扫描和对话框模块\r\n"
+    L"\r\n"
     L"v2.2.0\r\n"
     L"  - 新增: 播放控制栏「从头开始」按钮, 当前歌曲无论进度都回到 00:00 并继续播放\r\n"
     L"  - 修复: 自定义快捷键使用 F1~F12 等名称表之外的键时, 重启后绑定丢失; 解析未知键名时不再崩溃\r\n"

@@ -33,12 +33,12 @@ bass/
 │   ├── bass.h
 │   └── bass_fx.h
 └── lib/x64/
-    ├── bass.dll          bass.lib
-    ├── bass_fx.dll       bass_fx.lib
-    └── bassflac.dll      bassflac.lib
+    ├── bass.dll
+    ├── bass_fx.dll
+    └── bassflac.dll
 ```
 
-- `include\` 放头文件，`lib\x64\` 放 64 位 DLL 与对应的导入库（`.lib`）。
+- `include\` 放头文件，`lib\x64\` 放 64 位 DLL。播放器在运行时加载 DLL，无需导入库。
 - BASS 的压缩包里 `C\` 目录对应 `include\`，`X64\`（或 `C\X64\`）对应 `lib\x64\`。
 - 放在别处也可以，配置时加 `-DBASS_DIR=<你的目录>` 指定即可。
 - 32 位构建则用 `lib\x86\`（并相应调整 `BASS_DIR`）。

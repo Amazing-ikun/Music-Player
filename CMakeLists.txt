@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 # 版本号唯一来源: 升级版本只改这里的 VERSION
-project(MusicPlayer VERSION 2.2.0)
+project(MusicPlayer VERSION 2.2.1)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,7 +12,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Extract the ZIP and place contents in project's "bass" directory:
 #
 #   ${PROJECT_SOURCE_DIR}/bass/include/bass.h
-#   ${PROJECT_SOURCE_DIR}/bass/lib/x64/bass.lib
 #   ${PROJECT_SOURCE_DIR}/bass/lib/x64/bass.dll
 #
 # Alternatively, set BASS_DIR to point to your BASS installation:
@@ -30,9 +29,11 @@ else()
 endif()
 
 # BASS 是专有软件, 不在本仓库中分发; 缺失时给出明确指引, 而不是让编译到一半才报错
-if (NOT EXISTS "${BASS_DIR}/include/bass.h" OR NOT EXISTS "${BASS_LIB_DIR}/bass.lib")
+if (NOT EXISTS "${BASS_DIR}/include/bass.h" OR NOT EXISTS "${BASS_DIR}/include/bass_fx.h"
+    OR NOT EXISTS "${BASS_LIB_DIR}/bass.dll" OR NOT EXISTS "${BASS_LIB_DIR}/bass_fx.dll"
+    OR NOT EXISTS "${BASS_LIB_DIR}/bassflac.dll")
     message(FATAL_ERROR
-        "未找到 BASS 音频库 (需要 ${BASS_DIR}/include/bass.h 与 ${BASS_LIB_DIR}/bass.lib)。\n"
+        "请检查 ${BASS_DIR}/include 下的 bass.h、bass_fx.h 和 ${BASS_LIB_DIR} 下的 bass.dll、bass_fx.dll、bassflac.dll。\n"
         "BASS 是 Un4seen Developments 的专有软件, 本项目不包含它, 请自行下载:\n"
         "    https://www.un4seen.com/bass.html   (BASS / BASS_FX / BASSFLAC)\n"
         "然后按 README.md 的说明放到 ${PROJECT_SOURCE_DIR}/bass,\n"
@@ -40,7 +41,6 @@ if (NOT EXISTS "${BASS_DIR}/include/bass.h" OR NOT EXISTS "${BASS_LIB_DIR}/bass.
 endif()
 
 include_directories("${BASS_DIR}/include")
-link_directories("${BASS_LIB_DIR}")
 
 # 模块目录同时作为头文件搜索路径, 源文件之间继续使用裸文件名 include
 set(MUSICPLAYER_INCLUDE_DIRS
@@ -152,8 +152,7 @@ if (MINGW)
     # app.rc 里的版本信息含中文, 指定输入代码页为 UTF-8 以免乱码
     set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} --codepage=65001")
     # 静态链接 gcc 运行库, 把运行时依赖从 3 个 DLL 减到 1 个。
-    # 不用整体 -static: ld 会拒绝 bass/bass_fx 的导入库(.lib 只有 DLL 导入库版本),
-    # 且会引入 __intrinsic_setjmpex / __ms_vsnprintf 等静态运行库符号冲突。
+    # 避免整体 -static 引入静态运行库符号冲突。
     # 静态 libstdc++ 仍会引用 winpthread, 故 libwinpthread-1.dll 需随包分发。
     target_link_options(MusicPlayer PRIVATE -static-libgcc -static-libstdc++)
 
@@ -173,8 +172,6 @@ target_link_options(MusicPlayer PRIVATE $<$<CONFIG:Release>:-s>)
 
 # Link Libraries
 target_link_libraries(MusicPlayer
-    bass.lib
-    bass_fx.lib
     winmm.lib
     comctl32.lib
     ole32.lib

@@ -538,10 +538,23 @@ void TestDurationScanService() {
     CHECK(!service.StartFullRescan());
     CHECK(service.PendingCount() == 2);
 
+    // 刷新时即使所有歌曲已有时长，也不能丢失全量扫描或卡住标志。
+    playlist.GetSongs()[1].duration = 42.0;
+    CHECK(service.EnqueueMissing());
+    CHECK(service.PendingCount() == 2);
+    CHECK(service.IsFullScanRunning());
+
     // 处理完全部条目后全量标志自动清除
     while (service.Step()) {}
     CHECK(!service.IsFullScanRunning());
     CHECK(!service.IsRunning());
+
+    CHECK(service.StartFullRescan());
+    playlist.Clear();
+    CHECK(!service.EnqueueMissing());
+    CHECK(!service.IsFullScanRunning());
+    playlist.AddFile(L"new.mp3");
+    CHECK(service.StartFullRescan());
 }
 
 void TestPlaybackControllerState() {

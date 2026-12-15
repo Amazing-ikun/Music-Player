@@ -22,9 +22,10 @@ void DurationScanService::ApplyCache() {
 bool DurationScanService::EnqueueMissing() {
     m_pending.clear();
     for (int i = 0; i < m_playlist.GetCount(); i++) {
-        if (m_playlist.GetSong(i).duration <= 0)
+        if (m_fullScan || m_playlist.GetSong(i).duration <= 0)
             m_pending.push_back(i);
     }
+    if (m_pending.empty()) m_fullScan = false;
     return !m_pending.empty();
 }
 

@@ -29,6 +29,9 @@ public:
     // 是否已加载有效歌词 (供开关模块决定是否显示悬浮窗)
     bool IsLoaded() const { return !m_lines.empty(); }
 
+    // false 表示纯文本歌词 (无时间戳, 不支持同步高亮)
+    bool IsSynced() const { return m_synced; }
+
     // 元信息标签 ([ti:] [ar:] [al:])
     const std::wstring& Title()  const { return m_title; }
     const std::wstring& Artist() const { return m_artist; }
@@ -52,6 +55,7 @@ private:
     std::vector<LyricLine> m_lines;
     std::wstring m_title, m_artist, m_album;
     double m_offsetMs = 0.0;   // [offset:] 标签, 单位毫秒
+    bool m_synced = true;      // 是否含时间戳
 };
 
 // 由音频文件路径推导同目录同名的 .lrc 路径; 文件不存在返回空串

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 # 版本号唯一来源: 升级版本只改这里的 VERSION
-project(MusicPlayer VERSION 2.3.1)
+project(MusicPlayer VERSION 2.4.0)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -86,6 +86,8 @@ set(SOURCES
     src/playlist/PlaylistView.h
     src/playlist/PlaylistView.cpp
     src/ui/PlaylistSidebar.cpp
+    src/ui/NowPlayingView.h
+    src/ui/NowPlayingView.cpp
     src/playlist/DurationCache.h
     src/playlist/DurationCache.cpp
     src/playlist/DurationScanService.h

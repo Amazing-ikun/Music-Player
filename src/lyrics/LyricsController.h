@@ -30,6 +30,7 @@ struct LyricsHost {
     std::function<void()>            visibilityChanged; // 显示状态变化 → 同步按钮/菜单
     std::function<int()>             songCount;         // 歌单歌曲数 (匹配扫描)
     std::function<std::wstring(int)> songPathAt;        // 歌单第 i 首路径 (匹配扫描)
+    std::function<void()>            lyricsChanged;     // 歌词内容/显示设置变化
 };
 
 class LyricsController : public LyricWindowListener {
@@ -45,6 +46,14 @@ public:
     void Tick();                    // 定时器: 按播放位置刷新高亮行
     void SetVisible(bool on);
     bool Visible() const { return m_window.Visible(); }
+
+    // 只读状态供正在播放页复用同一份解析结果
+    const std::vector<LyricLine>& Lines() const { return m_parser.Lines(); }
+    bool IsSynced() const { return m_parser.IsSynced(); }
+    bool HasLyrics() const { return m_parser.IsLoaded(); }
+    const std::wstring& EmptyText() const { return m_emptyText; }
+    int CurrentLine() const { return m_parser.FindIndex(CurrentPosition()); }
+    bool ShowTranslation() const;
 
     void MatchAll();                // 扫描报告: 统计能同目录找到歌词的歌曲数
     void MatchForSong(int songIdx); // 手动为单首歌曲选择 .lrc
@@ -67,5 +76,6 @@ private:
     LyricsHost m_host;
     LyricParser m_parser;
     LyricWindow m_window;
+    std::wstring m_emptyText = L"暂无歌词";
     std::map<std::wstring, std::wstring> m_map;  // 歌曲路径 → lrc 路径
 };

@@ -43,6 +43,10 @@ double LyricsController::CurrentPosition() const {
     return m_host.playbackPosition ? m_host.playbackPosition() : 0.0;
 }
 
+bool LyricsController::ShowTranslation() const {
+    return m_settings && m_settings->lyricsTranslation;
+}
+
 // 切歌时加载当前歌曲的 .lrc 歌词并刷新悬浮窗
 void LyricsController::LoadForCurrentSong() {
     m_parser.Clear();
@@ -62,9 +66,11 @@ void LyricsController::LoadForCurrentSong() {
             if (!lrc.empty()) m_parser.LoadFile(lrc);
         }
     }
+    m_emptyText = emptyText;
     m_window.SetEmptyText(emptyText);
     m_window.SetLyrics(m_parser);
     m_window.SetCurrentIndex(m_parser.FindIndex(CurrentPosition()));
+    if (m_host.lyricsChanged) m_host.lyricsChanged();
 }
 
 // 显示桌面歌词悬浮窗 (首次时创建)
@@ -197,6 +203,7 @@ void LyricsController::OnLockedChanged(bool locked) {
 void LyricsController::OnTranslationChanged(bool show) {
     if (m_settings) m_settings->lyricsTranslation = show;
     if (m_host.persistSettings) m_host.persistSettings();
+    if (m_host.lyricsChanged) m_host.lyricsChanged();
 }
 
 void LyricsController::OnPrevNext(bool next) {

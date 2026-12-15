@@ -143,9 +143,12 @@ void LyricParser::Clear() {
     m_artist.clear();
     m_album.clear();
     m_offsetMs = 0.0;
+    m_synced = true;
 }
 
 bool LyricParser::Parse(const std::wstring& text) {
+    std::vector<LyricLine> timed;
+    std::vector<std::wstring> plain;
     // 按行拆分 (兼容 \n 与 \r\n)
     size_t start = 0;
     while (start <= text.size()) {
@@ -156,6 +159,7 @@ bool LyricParser::Parse(const std::wstring& text) {
 
         size_t pos = 0;
         std::vector<double> times;   // 本行所有时间戳
+        bool metaOnly = true;
 
         // 循环解析行首的多个 [timestamp] 或 [meta]
         while (pos < line.size() && line[pos] == L'[') {
@@ -163,6 +167,7 @@ bool LyricParser::Parse(const std::wstring& text) {
             size_t save = pos;
             if (ParseTimestamp(line, pos, ms)) {
                 times.push_back(ms);
+                metaOnly = false;
                 continue;
             }
             // 非时间戳 → 尝试元信息标签
@@ -176,6 +181,7 @@ bool LyricParser::Parse(const std::wstring& text) {
                 else if (key == L"offset") m_offsetMs = wcstod(value.c_str(), NULL);
                 continue;
             }
+            metaOnly = false;
             break;  // 无法识别, 当作正文
         }
 
@@ -183,23 +189,34 @@ bool LyricParser::Parse(const std::wstring& text) {
         std::wstring content = line.substr(pos);
         Trim(content);
 
-        // 每个时间戳生成一行 (一行多时间戳会被拆成多行)
-        for (double t : times) {
-            m_lines.push_back({ t, content });
+        if (!times.empty()) {
+            // 每个时间戳生成一行 (一行多时间戳会被拆成多行)
+            for (double t : times) timed.push_back({ t, content });
+        } else if (!content.empty() || !metaOnly) {
+            if (!content.empty()) plain.push_back(content);
         }
 
         start = nl + 1;
     }
 
-    // 按时间升序排序 (稳定排序: 保留同一时间戳下「原文在前、译文在后」的文件顺序)
-    std::stable_sort(m_lines.begin(), m_lines.end(),
-              [](const LyricLine& a, const LyricLine& b) { return a.timeMs < b.timeMs; });
+    if (!timed.empty()) {
+        // 按时间升序排序 (稳定排序: 保留同一时间戳下「原文在前、译文在后」的文件顺序)
+        std::stable_sort(timed.begin(), timed.end(),
+                  [](const LyricLine& a, const LyricLine& b) { return a.timeMs < b.timeMs; });
+        m_lines = std::move(timed);
+        m_synced = true;
+    } else if (!plain.empty()) {
+        // 无任何时间戳: 作为纯文本歌词保存, 供正在播放页手动滚动查看
+        m_lines.reserve(plain.size());
+        for (auto& line : plain) m_lines.push_back({ -1.0, std::move(line) });
+        m_synced = false;
+    }
 
     return !m_lines.empty();
 }
 
 int LyricParser::FindIndex(double positionSeconds) const {
-    if (m_lines.empty()) return -1;
+    if (m_lines.empty() || !m_synced) return -1;
     // 应用 offset: 正值 = 歌词延后, 即用 position - offset 去匹配原始时间戳
     double tMs = positionSeconds * 1000.0 - m_offsetMs;
     int idx = -1;

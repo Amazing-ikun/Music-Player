@@ -41,6 +41,7 @@
 #include "TrayController.h"
 #include "DurationScanService.h"
 #include "PlaylistView.h"
+#include "NowPlayingView.h"
 #include "PlaylistSidebar.h"
 #include "PlaylistActions.h"
 #include "TimeFormat.h"
@@ -134,7 +135,8 @@ namespace {
 // MainWindow
 class MainWindow : public PlaybackListener,
                    public PlaylistViewListener,
-                   public DurationScanListener {
+                   public DurationScanListener,
+                   public NowPlayingViewListener {
 public:
     MainWindow()
         : m_hwnd(NULL), m_hInst(NULL)
@@ -261,6 +263,8 @@ private:
     HFONT m_hFont{}, m_titleFont{}, m_iconFont{};
     HWND m_heading{}, m_count{}, m_find{}, m_nav{}, m_gear{}, m_more{}, m_cover{}, m_endTime{}, m_empty{};
     HWND m_tips{};
+    std::wstring m_staticTimeText = L"00:00";
+    std::wstring m_endTimeText;
     std::wstring m_modeTipText;
     struct MarqueeLine {
         HWND hwnd{};
@@ -278,9 +282,14 @@ private:
     bool m_marqueeTimerOn{};
     unsigned long long m_marqueeLastTick{};
     PlaylistSidebar m_sidebar;
+    NowPlayingView m_nowPlaying;
+    bool m_nowPlayingActive = false;
+    HWND m_returnFocus = nullptr;
     HBITMAP m_art{};
     HMENU m_mainMenu{};
     bool m_headingPending=false, m_searchOpen=false, m_openSide=false;
+    int m_barTop = 0, m_barHeight = 0;
+    bool m_lastPageActive = false;
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         MainWindow* win = (MainWindow*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -321,12 +330,16 @@ private:
             if (rc.right>16) x=std::clamp(x,8,(int)rc.right-8);
             SelectObject(dc,GetStockObject(NULL_PEN));
             SelectObject(dc,GetStockObject(DC_BRUSH));
-            SetDCBrushColor(dc,RGB(249,250,252));
-            FillRect(dc,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
+            bool darkBar = host && host->DrawBarBackground(dc,hwnd,rc.right,rc.bottom);
+            if (!darkBar) {
+                SetDCBrushColor(dc,RGB(249,250,252));
+                FillRect(dc,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
+            }
             bool enabled=IsWindowEnabled(hwnd)!=FALSE;
-            COLORREF accent=enabled?RGB(7,90,255):RGB(185,195,208);
+            COLORREF accent=enabled?(darkBar?RGB(72,138,255):RGB(7,90,255))
+                                    :(darkBar?RGB(100,108,122):RGB(185,195,208));
             if (rc.right>12) {
-                SetDCBrushColor(dc,RGB(214,220,230));
+                SetDCBrushColor(dc,darkBar?RGB(112,122,140):RGB(214,220,230));
                 RoundRect(dc,5,y-2,rc.right-4,y+4,4,4);
                 int pos=(int)SendMessageW(hwnd,TBM_GETPOS,0,0);
                 int minPos=(int)SendMessageW(hwnd,TBM_GETRANGEMIN,0,0);
@@ -405,6 +418,76 @@ private:
         return result;
     }
 
+    std::wstring& TimeText(HWND hwnd) {
+        return hwnd == m_staticTime ? m_staticTimeText : m_endTimeText;
+    }
+
+    static void PaintBarTime(MainWindow* owner, HWND hwnd, HDC dc) {
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        int saved = SaveDC(dc);
+        // 与“词”按钮一致: 直接复用底栏背景, 不保留原生静态控件背景
+        bool dark = owner && owner->DrawBarBackground(dc, hwnd, rc.right, rc.bottom);
+        if (!dark) {
+            HBRUSH br = CreateSolidBrush(RGB(249, 250, 252));
+            FillRect(dc, &rc, br);
+            DeleteObject(br);
+        }
+        std::wstring text;
+        if (owner) text = owner->TimeText(hwnd);
+        HFONT font = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
+        HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, dark ? (IsHighContrastActive() ? GetSysColor(COLOR_WINDOWTEXT) : RGB(234, 240, 250))
+                              : RGB(20, 23, 28));
+        DrawTextW(dc, text.c_str(), (int)text.size(), &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (old) SelectObject(dc, old);
+        RestoreDC(dc, saved);
+    }
+
+    static LRESULT CALLBACK BarTimeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                        UINT_PTR id, DWORD_PTR ref) {
+        MainWindow* owner = reinterpret_cast<MainWindow*>(ref);
+        if (msg == WM_NCDESTROY) {
+            RemoveWindowSubclass(hwnd, &MainWindow::BarTimeProc, id);
+            return DefSubclassProc(hwnd, msg, wp, lp);
+        }
+        if (msg == WM_ERASEBKGND) return 1;
+        // 自己保存文本, 不交给原生 STATIC 处理 WM_SETTEXT: 原生 STATIC 在改文本时会立刻用
+        // WM_CTLCOLORSTATIC 的浅色画刷自绘一遍, 把自定义的底栏背景/文字覆盖成原生方块。
+        if (msg == WM_SETTEXT) {
+            if (owner) {
+                const wchar_t* s = reinterpret_cast<const wchar_t*>(lp);
+                owner->TimeText(hwnd) = s ? s : L"";
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return TRUE;
+        }
+        if (msg == WM_GETTEXT) {
+            std::wstring text = owner ? owner->TimeText(hwnd) : std::wstring();
+            if (!lp || wp == 0) return 0;
+            size_t n = std::min(text.size(), (size_t)wp - 1);
+            if (n) memcpy(reinterpret_cast<wchar_t*>(lp), text.data(), n * sizeof(wchar_t));
+            reinterpret_cast<wchar_t*>(lp)[n] = L'\0';
+            return (LRESULT)n;
+        }
+        if (msg == WM_GETTEXTLENGTH) {
+            return (LRESULT)(owner ? owner->TimeText(hwnd).size() : 0);
+        }
+        if (msg == WM_PAINT) {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            PaintBarTime(owner, hwnd, dc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        if (msg == WM_PRINTCLIENT) {
+            PaintBarTime(owner, hwnd, (HDC)wp);
+            return 0;
+        }
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+
     static LRESULT CALLBACK MarqueeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                         UINT_PTR id, DWORD_PTR ref) {
         auto* line = reinterpret_cast<MarqueeLine*>(ref);
@@ -420,12 +503,20 @@ private:
             GetClientRect(hwnd, &rc);
             int saved = SaveDC(dc);
             IntersectClipRect(dc, rc.left, rc.top, rc.right, rc.bottom);
-            SelectObject(dc, GetStockObject(DC_BRUSH));
-            SetDCBrushColor(dc, RGB(249,250,252));
-            FillRect(dc, &rc, (HBRUSH)GetStockObject(DC_BRUSH));
+            bool darkBar = line && line->owner && line->owner->DrawBarBackground(dc, hwnd, rc.right, rc.bottom);
+            if (!darkBar) {
+                SelectObject(dc, GetStockObject(DC_BRUSH));
+                SetDCBrushColor(dc, RGB(249,250,252));
+                FillRect(dc, &rc, (HBRUSH)GetStockObject(DC_BRUSH));
+            }
             if (line && !line->text.empty()) {
                 SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, line->color);
+                COLORREF textColor = line->color;
+                if (darkBar && line->owner) {
+                    if (IsHighContrastActive()) textColor = GetSysColor(COLOR_WINDOWTEXT);
+                    else textColor = (hwnd == line->owner->m_staticSong) ? RGB(245,248,255) : RGB(196,206,222);
+                }
+                SetTextColor(dc, textColor);
                 HFONT font = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
                 HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
                 RECT draw = rc;
@@ -465,7 +556,12 @@ private:
                 GetClientRect(m_hwnd,&rc);
                 HDC dc=(HDC)wp;
                 FillRect(dc,&rc,(HBRUSH)GetStockObject(WHITE_BRUSH));
-                rc.top=rc.bottom-(rc.right<=900?72:84);
+                int panel = rc.right<=900?72:84;
+                if (m_nowPlayingActive && m_nowPlaying.Hwnd() && m_barHeight==panel &&
+                    m_nowPlaying.FillBarBackground(dc, 0, rc.bottom-panel, 0, 0, rc.right, panel))
+                    return 1;
+                rc.top=rc.bottom-panel;
+                SelectObject(dc,GetStockObject(DC_BRUSH));
                 SetDCBrushColor(dc,RGB(249,250,252));
                 FillRect(dc,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
                 return 1;
@@ -489,6 +585,10 @@ private:
                 PostQuitMessage(0);          return 0;
             case WM_CLOSE:             OnCloseRequest();            return 0;
             case WM_SIZE:              OnSize(LOWORD(lp), HIWORD(lp)); return 0;
+            case WM_SHOWWINDOW:
+                if (m_nowPlaying.Hwnd())
+                    m_nowPlaying.OnHostVisibilityChanged(wp != FALSE && !IsIconic(m_hwnd));
+                return 0;
             case WM_GETMINMAXINFO:     OnMinMaxInfo((MINMAXINFO*)lp);  return 0;
             case WM_CONTEXTMENU:
                 if ((HWND)wp==m_btnMode) {
@@ -581,6 +681,20 @@ private:
                     SetBkColor((HDC)wp,RGB(255,255,255));
                     SetTextColor((HDC)wp,hCtrl==m_heading?RGB(20,23,28):RGB(88,98,117));
                     return (LRESULT)GetStockObject(WHITE_BRUSH);
+                }
+                if (hCtrl == m_staticVolPct && m_nowPlayingActive) {
+                    HDC hdc = (HDC)wp;
+                    SetDCBrushColor(hdc, RGB(44, 49, 64));
+                    SetBkColor(hdc, RGB(44, 49, 64));
+                    SetTextColor(hdc, RGB(240, 244, 252));
+                    return (LRESULT)GetStockObject(DC_BRUSH);
+                }
+                if ((hCtrl == m_staticTime || hCtrl == m_endTime) && m_nowPlayingActive) {
+                    HDC hdc = (HDC)wp;
+                    SetDCBrushColor(hdc, RGB(40, 45, 60));
+                    SetBkColor(hdc, RGB(40, 45, 60));
+                    SetTextColor(hdc, RGB(234, 240, 250));
+                    return (LRESULT)GetStockObject(DC_BRUSH);
                 }
                 if (hCtrl == m_staticVolPct ||
                     hCtrl == m_endTime || hCtrl == m_staticTime ||
@@ -684,6 +798,8 @@ private:
             if (i < 0 || i >= m_playlist.GetCount()) return L"";
             return m_playlist.GetFile(i);
         };
+        lyricsHost.lyricsChanged = [this] { UpdateNowPlayingLyrics(); };
+        m_nowPlaying.SetTrack(L"", L"就绪", L"", false);
         m_lyricsCtl.Init(&m_settings, lyricsHost);
         m_lyricsCtl.LoadMap();
 
@@ -727,6 +843,7 @@ private:
         SaveSettings();
         UnregisterHotKeys();
         m_tray.Remove();
+        m_nowPlaying.Destroy();
         m_lyricsCtl.Destroy();
         m_audio.Cleanup();
         DestroyWindow(m_hwnd);
@@ -816,6 +933,8 @@ private:
         m_sidebar.Create(m_hwnd,m_hFont,m_store);
 
         m_playlistView.Create(m_hwnd, m_hInst);
+        m_nowPlaying.Create(m_hwnd, m_hInst);
+        m_nowPlaying.SetListener(this);
 
         auto label=[&](HFONT font){
             HWND h=CreateWindowW(L"STATIC",L"",WS_VISIBLE|WS_CHILD|SS_ENDELLIPSIS|SS_NOPREFIX,
@@ -830,7 +949,7 @@ private:
         m_find=NewButton(L"⚲",1032);
         m_nav=NewButton(L"☰",1033);
         m_more=NewButton(L"•••",1034);
-        m_cover=NewButton(L"♫",1035);
+        m_cover=NewButton(L"打开正在播放",1035);
         m_empty=NewButton(L"添加歌曲",1036);
         m_searchEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_LEFT,
@@ -905,6 +1024,8 @@ private:
         m_marqueeArtist.color = RGB(88,98,117);
         SetWindowSubclass(m_staticSong, &MainWindow::MarqueeProc, 1, (DWORD_PTR)&m_marqueeTitle);
         SetWindowSubclass(m_staticArtist, &MainWindow::MarqueeProc, 2, (DWORD_PTR)&m_marqueeArtist);
+        SetWindowSubclass(m_staticTime, &MainWindow::BarTimeProc, 11, (DWORD_PTR)this);
+        SetWindowSubclass(m_endTime, &MainWindow::BarTimeProc, 12, (DWORD_PTR)this);
 
         HWND ctls[] = { m_btnMode, m_btnPrev, m_btnPlay, m_btnNext, m_btnLocate, m_btnRestart, m_btnMute, m_btnLyrics,
                         m_sliderVol, m_trackSeek, m_staticVolPct,
@@ -932,7 +1053,7 @@ private:
         tip(m_find,L"搜索音乐 (Ctrl+F)");
         tip(m_nav,L"展开或收起歌单栏");
         tip(m_gear,L"文件和设置 (Alt+F / Alt+S)");
-        tip(m_cover,L"定位当前歌曲");
+        tip(m_cover,L"打开正在播放");
         m_modeTipText=L"顺序播放";
         tip(m_btnMode,m_modeTipText.c_str());
         tip(m_btnPrev,L"上一首");
@@ -994,44 +1115,64 @@ private:
         bool sidebarDocked = !narrow && !m_settings.sidebarCollapsed;
         int left=sidebarDocked?std::max(175,w*193/1000):0;
         int top=compact?62:80, panel=compact?72:84, y=h-panel;
+        m_barTop = y; m_barHeight = panel;
         auto place=[](HWND item,int x,int y,int w,int h,bool show=true) {
             SetWindowPos(item,nullptr,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE|(show?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
         };
-        if (narrow)
-            place(m_sidebar.hwnd,0,top,215,std::max(0,y-top),m_openSide);
-        else
-            place(m_sidebar.hwnd,0,0,left,y,!m_settings.sidebarCollapsed);
-        if (narrow && m_openSide) BringWindowToTop(m_sidebar.hwnd);
-        // 三横线按钮常驻在标题左侧：宽窗控制侧栏折叠/展开，窄窗控制临时覆盖栏
-        place(m_nav,left+5,(top-40)/2,40,40,true);
-        int x=left+48;
-        bool search=GetFocus()==m_searchEdit || GetWindowTextLengthW(m_searchEdit)>0 || m_searchOpen;
-        int searchWidth=search?(w-left)/3:40;
-        // 按标题控件实际使用的字体测量当前文字, 宽度同时受右侧搜索/齿轮区域限制。
-        HDC dc=GetDC(m_hwnd);
-        HFONT headingFont=(HFONT)SendMessageW(m_heading,WM_GETFONT,0,0);
-        if (!headingFont) headingFont=m_titleFont;
-        HGDIOBJ old=headingFont?SelectObject(dc,headingFont):nullptr;
-        SIZE titleSize{};
-        wchar_t title[512]{};
-        int titleLen=GetWindowTextW(m_heading,title,512);
-        if (titleLen>0) GetTextExtentPoint32W(dc,title,titleLen,&titleSize);
-        if (old) SelectObject(dc,old);
-        ReleaseDC(m_hwnd,dc);
-        int maxTitleWidth=std::max(0,(w-55-searchWidth-x)/2);
-        int titleWidth=std::min(std::max(0,(int)titleSize.cx+20),maxTitleWidth);
-        place(m_heading,x,(top-36)/2,titleWidth,36);
-        place(m_count,x+titleWidth,(top-24)/2,w-62-searchWidth-x-titleWidth,24);
-        place(m_gear,w-50,(top-40)/2,40,40);
-        place(m_find,w-55-searchWidth,(top-40)/2,40,40,!search);
-        place(m_searchEdit,w-55-searchWidth,(top-30)/2,searchWidth,30,search);
-        m_playlistView.Layout(left+10,top,w-left-20,y-top-5);
-        place(m_empty,(left+w)/2-78,(top+y)/2,156,38,m_playlistView.Visible().empty());
-        BringWindowToTop(m_empty);
-        if (narrow && m_openSide) {
-            BringWindowToTop(m_sidebar.hwnd);
-            // 侧栏在隐藏状态下调整过大小，显示时需要整窗擦除重绘，避免只画出顶部条目区域
-            RedrawWindow(m_sidebar.hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN);
+        if (m_nowPlayingActive) {
+            place(m_sidebar.hwnd,0,0,0,0,false);
+            place(m_nav,0,0,0,0,false);
+            place(m_heading,0,0,0,0,false);
+            place(m_count,0,0,0,0,false);
+            place(m_gear,0,0,0,0,false);
+            place(m_find,0,0,0,0,false);
+            place(m_searchEdit,0,0,0,0,false);
+            place(m_empty,0,0,0,0,false);
+            ShowWindow(m_playlistView.Hwnd(), SW_HIDE);
+            bool fullPage = (w >= 900 && h >= 520);
+            m_nowPlaying.Layout(0,0,w,y,fullPage,panel);
+            m_nowPlaying.SetVisible(true);
+            BringWindowToTop(m_nowPlaying.Hwnd());
+            if (m_nowPlaying.Hwnd()) m_nowPlaying.OnHostVisibilityChanged(IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd));
+        } else {
+            m_nowPlaying.SetVisible(false);
+            if (narrow)
+                place(m_sidebar.hwnd,0,top,215,std::max(0,y-top),m_openSide);
+            else
+                place(m_sidebar.hwnd,0,0,left,y,!m_settings.sidebarCollapsed);
+            if (narrow && m_openSide) BringWindowToTop(m_sidebar.hwnd);
+            // 三横线按钮常驻在标题左侧：宽窗控制侧栏折叠/展开，窄窗控制临时覆盖栏
+            place(m_nav,left+5,(top-40)/2,40,40,true);
+            int x=left+48;
+            bool search=GetFocus()==m_searchEdit || GetWindowTextLengthW(m_searchEdit)>0 || m_searchOpen;
+            int searchWidth=search?(w-left)/3:40;
+            // 按标题控件实际使用的字体测量当前文字, 宽度同时受右侧搜索/齿轮区域限制。
+            HDC dc=GetDC(m_hwnd);
+            HFONT headingFont=(HFONT)SendMessageW(m_heading,WM_GETFONT,0,0);
+            if (!headingFont) headingFont=m_titleFont;
+            HGDIOBJ old=headingFont?SelectObject(dc,headingFont):nullptr;
+            SIZE titleSize{};
+            wchar_t title[512]{};
+            int titleLen=GetWindowTextW(m_heading,title,512);
+            if (titleLen>0) GetTextExtentPoint32W(dc,title,titleLen,&titleSize);
+            if (old) SelectObject(dc,old);
+            ReleaseDC(m_hwnd,dc);
+            int maxTitleWidth=std::max(0,(w-55-searchWidth-x)/2);
+            int titleWidth=std::min(std::max(0,(int)titleSize.cx+20),maxTitleWidth);
+            place(m_heading,x,(top-36)/2,titleWidth,36);
+            place(m_count,x+titleWidth,(top-24)/2,w-62-searchWidth-x-titleWidth,24);
+            place(m_gear,w-50,(top-40)/2,40,40);
+            place(m_find,w-55-searchWidth,(top-40)/2,40,40,!search);
+            place(m_searchEdit,w-55-searchWidth,(top-30)/2,searchWidth,30,search);
+            m_playlistView.Layout(left+10,top,w-left-20,y-top-5);
+            ShowWindow(m_playlistView.Hwnd(), m_playlistView.Visible().empty() ? SW_HIDE : SW_SHOWNA);
+            place(m_empty,(left+w)/2-78,(top+y)/2,156,38,m_playlistView.Visible().empty());
+            BringWindowToTop(m_empty);
+            if (narrow && m_openSide) {
+                BringWindowToTop(m_sidebar.hwnd);
+                // 侧栏在隐藏状态下调整过大小，显示时需要整窗擦除重绘，避免只画出顶部条目区域
+                RedrawWindow(m_sidebar.hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN);
+            }
         }
         int mid=y+panel/2, cover=compact?36:48;
         place(m_cover,12,mid-cover/2,cover,cover);
@@ -1055,7 +1196,31 @@ private:
         place(m_btnMute,w-volume,mid-18,34,36);
         place(m_sliderVol,w-volume+34,mid-15,volume-45,30);
         ShowWindow(m_staticVolPct,SW_HIDE);
+        if (m_nowPlayingActive || m_lastPageActive) InvalidateBottomBar();
+        m_lastPageActive = m_nowPlayingActive;
         InvalidateRect(m_hwnd,nullptr,TRUE);
+    }
+
+    bool DrawBarBackground(HDC dc, HWND child, int w, int h) {
+        if (!m_nowPlayingActive || !child || w<=0 || h<=0 || !m_nowPlaying.Hwnd()) return false;
+        RECT wr{};
+        if (!GetWindowRect(child,&wr)) return false;
+        POINT pt{wr.left,wr.top};
+        ScreenToClient(m_hwnd,&pt);
+        return m_nowPlaying.FillBarBackground(dc,0,0,pt.x,pt.y-m_barTop,w,h);
+    }
+
+    void InvalidateBottomBar() {
+        HWND ctls[] = { m_cover, m_staticSong, m_staticArtist, m_staticTime, m_endTime,
+                        m_trackSeek, m_btnMode, m_btnPrev, m_btnPlay, m_btnNext,
+                        m_btnRestart, m_btnLocate, m_btnLyrics, m_more, m_btnMute,
+                        m_sliderVol, m_staticVolPct };
+        for (HWND h : ctls) if (h && IsWindow(h)) InvalidateRect(h,nullptr,TRUE);
+        RECT rc{};
+        if (GetClientRect(m_hwnd,&rc) && m_barHeight>0) {
+            RECT bar{0,rc.bottom-m_barHeight,rc.right,rc.bottom};
+            InvalidateRect(m_hwnd,&bar,TRUE);
+        }
     }
 
     void DrawControl(const DRAWITEMSTRUCT& d) {
@@ -1067,13 +1232,29 @@ private:
         SelectObject(dc,GetStockObject(DC_BRUSH));
         SelectObject(dc,GetStockObject(NULL_PEN));
         SetBkMode(dc,TRANSPARENT);
-        SetDCBrushColor(dc,d.itemState&ODS_SELECTED?RGB(215,229,250):RGB(249,250,252));
-        FillRect(dc,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
+        bool darkBar = m_nowPlayingActive && DrawBarBackground(dc,b,rc.right-rc.left,rc.bottom-rc.top);
+        if (!darkBar) {
+            SetDCBrushColor(dc,d.itemState&ODS_SELECTED?RGB(215,229,250):RGB(249,250,252));
+            FillRect(dc,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
+        } else if (d.itemState&ODS_SELECTED) {
+            if (EnsureMainGdiplus()) {
+                Gdiplus::Graphics g(dc);
+                Gdiplus::SolidBrush ov(Gdiplus::Color(40,255,255,255));
+                g.FillRectangle(&ov, (Gdiplus::REAL)rc.left, (Gdiplus::REAL)rc.top,
+                                (Gdiplus::REAL)(rc.right - rc.left),
+                                (Gdiplus::REAL)(rc.bottom - rc.top));
+            }
+        }
         wchar_t buf[100]{};
         GetWindowTextW(b,buf,100);
         std::wstring label=buf;
         SelectObject(dc,m_iconFont);
-        SetTextColor(dc,d.itemState&ODS_DISABLED?RGB(149,155,167):RGB(24,33,48));
+        bool hcBar = darkBar && IsHighContrastActive();
+        COLORREF fg = d.itemState&ODS_DISABLED ? RGB(149,155,167)
+                                               : (dc == nullptr ? RGB(24,33,48)
+                                                  : (darkBar ? (hcBar?GetSysColor(COLOR_WINDOWTEXT):RGB(236,242,252))
+                                                             : RGB(24,33,48)));
+        SetTextColor(dc,fg);
         if (b==m_find) {
             HPEN pen=CreatePen(PS_SOLID,2,RGB(35,51,73));
             SelectObject(dc,pen);
@@ -1096,7 +1277,8 @@ private:
         else if (b==m_btnLocate) label=L"◎";
         else if (b==m_btnPrev) label=L"Ⅰ◀";
         else if (b==m_btnNext) label=L"▶Ⅰ";
-        else if (b==m_btnLyrics && m_settings.lyricsShow) SetTextColor(dc,RGB(7,90,255));
+        else if (b==m_btnLyrics && m_settings.lyricsShow)
+            SetTextColor(dc, darkBar?(hcBar?GetSysColor(COLOR_HOTLIGHT):RGB(130,182,255)):RGB(7,90,255));
         else if (b==m_empty) SelectObject(dc,m_hFont);
         DrawTextW(dc,label.c_str(),-1,&rc,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
         if (b==m_btnPlay && m_audio.IsPlaying() && !m_audio.IsFading())
@@ -1109,14 +1291,22 @@ private:
     }
 
     void LoadArtwork() {
-        if (m_art) { DeleteObject(m_art); m_art=nullptr; }
+        HBITMAP newArt=nullptr;
         IShellItemImageFactory* factory=nullptr;
         auto path=m_playback.CurrentPath();
         if (!path.empty() && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(),nullptr,IID_PPV_ARGS(&factory)))) {
-            factory->GetImage({64,64},SIIGBF_THUMBNAILONLY,&m_art);
+            const SIZE sizes[] = {{1024,1024},{256,256},{64,64}};
+            for (SIZE sz : sizes) {
+                if (SUCCEEDED(factory->GetImage(sz, SIIGBF_THUMBNAILONLY|SIIGBF_BIGGERSIZEOK, &newArt)) && newArt)
+                    break;
+            }
             factory->Release();
         }
+        if (m_art) DeleteObject(m_art);
+        m_art=newArt;
+        if (m_nowPlaying.Hwnd()) m_nowPlaying.SetCoverArt(m_art);
         InvalidateRect(m_cover,nullptr,FALSE);
+        if (m_nowPlayingActive) InvalidateBottomBar();
     }
     void CenterWindow() {
         RECT rc;
@@ -1129,7 +1319,11 @@ private:
             0, 0, SWP_NOSIZE | SWP_NOZORDER);
     }
 
-    void OnSize(int, int) { LayoutControls(); }
+    void OnSize(int w, int h) {
+        LayoutControls();
+        if (m_nowPlaying.Hwnd())
+            m_nowPlaying.OnHostVisibilityChanged(w > 0 && h > 0 && IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd));
+    }
     void OnMinMaxInfo(MINMAXINFO* mmi) {
         mmi->ptMinTrackSize.x = MIN_W;
         mmi->ptMinTrackSize.y = MIN_H;
@@ -1187,6 +1381,10 @@ public:
             UpdateTimeDisplay();
             UpdateSeekDisplay();
             return true;
+        }
+        if (m_nowPlayingActive) {
+            if (key == VK_ESCAPE) { ExitNowPlaying(); return true; }
+            if (ctrl && key == 'F') return true;
         }
         if (h==m_searchEdit) {
             if (key==VK_ESCAPE) {
@@ -1339,7 +1537,7 @@ private:
                     LayoutControls();
                 }
                 else if (hCtrl==m_more) More();
-                else if (hCtrl==m_cover) LocateCurrentSong();
+                else if (hCtrl==m_cover) EnterNowPlaying();
                 else if (hCtrl==m_empty) {
                     if (!m_playlistView.FilterQuery().empty()) SetWindowTextW(m_searchEdit,L"");
                     else if (m_source) Browse(0);
@@ -1375,6 +1573,7 @@ private:
                 if (len > 0 && std::isfinite(len)) {
                     m_audio.SetPosition(len * pos / SEEK_RES);
                     UpdateTimeDisplay();
+                    if (m_nowPlayingActive) UpdateNowPlayingLyrics();
                 }
                 if (code == TB_ENDTRACK) {
                     if (m_settings.rememberProgress) SaveLastSong();
@@ -1574,6 +1773,7 @@ private:
             UpdateSeekDisplay();
             UpdateTimeDisplay();
             m_lyricsCtl.Tick();
+            if (m_nowPlayingActive) UpdateNowPlayingLyrics();
             // 兜底: 暂停淡出的同步回调若丢失(休眠/设备丢失), 到点主动收尾, 否则会一直卡在"正在播放"
             if (m_audio.IsFadeStuck()) {
                 Log(L"暂停淡出超时未完成, 主动收尾为已暂停");
@@ -1601,6 +1801,46 @@ private:
                 m_history.Save(DataFile(L"history"));
             }
         }
+    }
+
+    // ---- NowPlayingViewListener ----
+    void OnNowPlayingBack() override { ExitNowPlaying(); }
+    void OnNowPlayingTogglePlayback() override { TogglePlayback(); }
+
+    void UpdateNowPlayingLyrics() {
+        if (!m_nowPlaying.Hwnd()) return;
+        m_nowPlaying.SetLyrics(m_lyricsCtl.Lines(), m_lyricsCtl.IsSynced(),
+                               m_lyricsCtl.CurrentLine(), m_lyricsCtl.EmptyText(),
+                               m_lyricsCtl.ShowTranslation());
+    }
+
+    void EnterNowPlaying() {
+        if (m_nowPlayingActive) return;
+        m_returnFocus = GetFocus();
+        m_nowPlayingActive = true;
+        LayoutControls();
+        UpdateNowPlayingLyrics();
+        if (m_nowPlaying.Hwnd()) {
+            m_nowPlaying.SetPlaybackState(m_audio.IsPlaying() && !m_audio.IsFading());
+            SetFocus(m_nowPlaying.Hwnd());
+        }
+    }
+
+    void ExitNowPlaying(bool restoreFocus = true) {
+        if (!m_nowPlayingActive) return;
+        m_nowPlayingActive = false;
+        LayoutControls();
+        if (m_nowPlaying.Hwnd()) {
+            m_nowPlaying.SetVisible(false);
+            m_nowPlaying.OnHostVisibilityChanged(IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd));
+        }
+        if (restoreFocus) {
+            HWND target = m_returnFocus;
+            if (!target || !IsWindow(target) || !IsWindowVisible(target))
+                target = m_playlistView.Hwnd();
+            if (target) SetFocus(target);
+        }
+        m_returnFocus = nullptr;
     }
 
     // ---- PlaybackListener ----
@@ -1680,6 +1920,10 @@ private:
         LoadArtwork();
         StopListening();  // 播放完毕，关闭计时，避免空闲时间被计入
         SetSongLines(L"播放完毕", L"");
+        if (m_nowPlaying.Hwnd()) {
+            m_nowPlaying.SetTrack(L"", L"播放完毕", L"", false);
+            m_nowPlaying.SetPlaybackState(false);
+        }
         UpdateSeekDisplay();
         UpdateTimeDisplay();
         EnableWindow(m_trackSeek, FALSE);
@@ -1825,6 +2069,8 @@ private:
             second += tag;
         }
         SetSongLines(title, second);
+        if (m_nowPlaying.Hwnd())
+            m_nowPlaying.SetTrack(path, title, second, true);
     }
 
     // Open folder
@@ -2260,6 +2506,8 @@ private:
         }
         UpdateModeUI();
         UpdateVolLabel();
+        if (m_nowPlaying.Hwnd())
+            m_nowPlaying.SetPlaybackState(m_audio.IsPlaying() && !m_audio.IsFading());
         if (!loaded) {
             UpdateSeekDisplay();
             UpdateTimeDisplay();
@@ -2278,6 +2526,7 @@ private:
     void LocateCurrentSong() {
         auto path = m_playback.CurrentPath();
         if (path.empty()) return;
+        if (m_nowPlayingActive) ExitNowPlaying(false);
         if (FindInView(path) < 0) {
             auto p = m_store.Data().List(m_playback.Origin());
             Browse(p ? p->id : LibraryId);
@@ -2287,6 +2536,8 @@ private:
         if (index < 0) { MessageBoxW(m_hwnd,L"当前曲目已不在原来源或音乐库中。",L"定位",MB_ICONINFORMATION); return; }
         if (m_playlistView.RowForPlaylistIndex(index) < 0) SetWindowTextW(m_searchEdit, L"");
         ListView_EnsureVisible(m_playlistView.Hwnd(), m_playlistView.RowForPlaylistIndex(index), FALSE);
+        if (m_nowPlayingActive) ExitNowPlaying(false);
+        SetFocus(m_playlistView.Hwnd());
     }
 
 

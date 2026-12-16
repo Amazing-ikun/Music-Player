@@ -3,12 +3,12 @@
 #include <string>
 #include <vector>
 
-// SongInfo - 单曲信息 (延迟加载: 启动时只读ID3v1快速标签)
+// SongInfo - 单曲信息 (列表初始化时从文件标签读取, 无标签回退到文件名)
 struct SongInfo {
     std::wstring filePath;
-    std::wstring title;     // 显示标题 (来自ID3v1或回退到文件名)
-    std::wstring artist;    // 歌手 (来自ID3v1)
-    std::wstring album;     // 专辑 (来自ID3v1)
+    std::wstring title;     // 显示标题 (来自内嵌标签, 回退到文件名)
+    std::wstring artist;    // 歌手
+    std::wstring album;     // 专辑
     double       duration;  // 时长(秒), 0 = 未知 (播放时通过BASS获取)
     bool missing = false;
 };
@@ -47,8 +47,8 @@ public:
 private:
     void ScanDirectory(const std::wstring& dirPath);
 
-    // 快速读取ID3v1标签 (不依赖BASS, 只读文件末尾128字节)
-    static bool ReadID3v1(const std::wstring& filePath, SongInfo& info);
+    // 读取文件标签 (MP3 ID3v2/ID3v1、FLAC Vorbis、WAV INFO/ID3), 标题为空时回退文件名
+    static void ReadFileTags(const std::wstring& filePath, SongInfo& info);
 
     // 从文件路径提取显示名 (无扩展名)
     static std::wstring GetDisplayNameFromPath(const std::wstring& path);

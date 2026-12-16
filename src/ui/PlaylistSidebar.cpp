@@ -6,6 +6,7 @@
 #include <commctrl.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <gdiplus.h>
 
 namespace {
 struct Prompt {
@@ -91,14 +92,45 @@ void PlaylistSidebar::Reload(PlaylistId source) {
     InvalidateRect(hwnd,nullptr,TRUE);
 }
 
+void PlaylistSidebar::SetAppearance(const Theme::Palette& p, bool wallpaper, WallpaperPainter painter) {
+    palette = p;
+    useWallpaper = wallpaper;
+    wallpaperPainter = std::move(painter);
+    RefreshAppearance();
+}
+
+void PlaylistSidebar::RefreshAppearance() {
+    if (hwnd) InvalidateRect(hwnd, nullptr, TRUE);
+}
+
 void PlaylistSidebar::Draw(const DRAWITEMSTRUCT& d) {
     if (d.itemID >= rows.size()) return;
     auto& r=rows[d.itemID];
     RECT rc=d.rcItem;
     SetBkMode(d.hDC,TRANSPARENT);
-    SetDCBrushColor(d.hDC,r.id==active ? RGB(199,222,255) : RGB(238,243,250));
-    FillRect(d.hDC,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
-    SetTextColor(d.hDC,r.id==active ? RGB(7,80,215) : RGB(28,39,55));
+    bool activeRow = r.id == active;
+    bool hoverRow = (int)d.itemID == hover && !activeRow;
+    bool painted = false;
+    if (useWallpaper && wallpaperPainter && owner) {
+        POINT origin{rc.left, rc.top};
+        MapWindowPoints(hwnd, owner, &origin, 1);
+        painted = wallpaperPainter(d.hDC, rc.left, rc.top, rc.right - rc.left,
+                                   rc.bottom - rc.top, origin.x, origin.y);
+    }
+    if (painted) {
+        Theme::AlphaFillRect(d.hDC, rc, palette.sidebarBg, Theme::IsDark() ? 96 : 64);
+    } else {
+        SetDCBrushColor(d.hDC, palette.sidebarBg);
+        FillRect(d.hDC,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
+    }
+    if (activeRow) {
+        SetDCBrushColor(d.hDC, palette.sidebarActiveBg);
+        FillRect(d.hDC,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
+    } else if (hoverRow) {
+        SetDCBrushColor(d.hDC, palette.sidebarHoverBg);
+        FillRect(d.hDC,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
+    }
+    SetTextColor(d.hDC, activeRow ? palette.sidebarActiveText : palette.sidebarText);
     if (!r.parent) {
         RECT plus = rc;
         plus.left = plus.right-34;
@@ -113,9 +145,12 @@ void PlaylistSidebar::Draw(const DRAWITEMSTRUCT& d) {
         RECT line=d.rcItem;
         if (drop>pressed) line.top=line.bottom-2;
         else line.bottom=line.top+2;
-        SetDCBrushColor(d.hDC,RGB(7,90,255));
+        SetDCBrushColor(d.hDC,palette.accent);
         FillRect(d.hDC,&line,(HBRUSH)GetStockObject(DC_BRUSH));
     }
+    // 右侧分隔线
+    RECT border{rc.right + (r.parent ? 0 : 0), d.rcItem.top, d.rcItem.right, d.rcItem.bottom};
+    (void)border;
 }
 
 void PlaylistSidebar::ReportError() {
@@ -248,6 +283,25 @@ LRESULT CALLBACK PlaylistSidebar::Proc(HWND h,UINT msg,WPARAM w,LPARAM l,UINT_PT
     auto& self=*reinterpret_cast<PlaylistSidebar*>(ref);
     POINT pt{GET_X_LPARAM(l),GET_Y_LPARAM(l)};
     switch(msg) {
+    case WM_ERASEBKGND: {
+        HDC dc = (HDC)w;
+        RECT cr{};
+        GetClientRect(h, &cr);
+        bool painted = false;
+        if (self.useWallpaper && self.wallpaperPainter && self.owner) {
+            POINT org{0, 0};
+            MapWindowPoints(h, self.owner, &org, 1);
+            painted = self.wallpaperPainter(dc, 0, 0, cr.right, cr.bottom, org.x, org.y);
+        }
+        if (painted) {
+            Theme::AlphaFillRect(dc, cr, self.palette.sidebarBg, Theme::IsDark() ? 96 : 64);
+        } else {
+            HBRUSH br = CreateSolidBrush(self.palette.sidebarBg);
+            FillRect(dc, &cr, br);
+            DeleteObject(br);
+        }
+        return 1;
+    }
     case WM_LBUTTONDBLCLK: return 0;
     case WM_LBUTTONDOWN: {
         SetFocus(h);
@@ -283,6 +337,25 @@ LRESULT CALLBACK PlaylistSidebar::Proc(HWND h,UINT msg,WPARAM w,LPARAM l,UINT_PT
     case WM_MOUSEMOVE:
         if (self.dragging) self.Move(pt);
         else if (self.pressed>=0 && (abs(pt.x-self.start.x)>6 || abs(pt.y-self.start.y)>6)) self.Cancel();
+        if (!self.hoverTrack) {
+            TRACKMOUSEEVENT tm{sizeof(tm), TME_LEAVE, h, 0};
+            TrackMouseEvent(&tm);
+            self.hoverTrack = true;
+        }
+        {
+            int hov = self.Hit(pt);
+            if (hov != self.hover) {
+                self.hover = hov;
+                InvalidateRect(h, nullptr, FALSE);
+            }
+        }
+        break;
+    case WM_MOUSELEAVE:
+        self.hoverTrack = false;
+        if (self.hover >= 0) {
+            self.hover = -1;
+            InvalidateRect(h, nullptr, FALSE);
+        }
         break;
     case WM_LBUTTONUP: {
         if (self.pressed<0) return 0;

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 # 版本号唯一来源: 升级版本只改这里的 VERSION
-project(MusicPlayer VERSION 2.4.0)
+project(MusicPlayer VERSION 2.5.0)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -88,6 +88,10 @@ set(SOURCES
     src/ui/PlaylistSidebar.cpp
     src/ui/NowPlayingView.h
     src/ui/NowPlayingView.cpp
+    src/ui/Theme.h
+    src/ui/Theme.cpp
+    src/ui/Wallpaper.h
+    src/ui/Wallpaper.cpp
     src/playlist/DurationCache.h
     src/playlist/DurationCache.cpp
     src/playlist/DurationScanService.h
@@ -124,11 +128,14 @@ set(SOURCES
     src/ui/dialogs/Dialogs.h
     src/ui/dialogs/DialogHost.h
     src/ui/dialogs/DialogHost.cpp
+    src/ui/dialogs/DialogUi.h
+    src/ui/dialogs/DialogUi.cpp
     src/ui/dialogs/SpeedDialog.cpp
     src/ui/dialogs/LyricsSettingsDialog.cpp
     src/ui/dialogs/AboutDialog.cpp
     src/ui/dialogs/StatsDialog.cpp
     src/ui/dialogs/HotkeyDialog.cpp
+    src/ui/dialogs/PersonalizationDialog.cpp
 )
 
 # 单一版本源: Version.h.in → <build>/Version.h, 供 app.rc 与 AppInfo.cpp 共用
@@ -183,6 +190,8 @@ target_link_libraries(MusicPlayer
     user32.lib
     gdi32.lib
     gdiplus.lib
+    msimg32.lib
+    windowscodecs.lib
     oleaut32.lib
 )
 
@@ -234,12 +243,13 @@ if (MUSICPLAYER_BUILD_TESTS)
         src/app/AppInfo.cpp
         src/ui/TrayIcon.cpp
         src/ui/TrayController.cpp
+        src/ui/Theme.cpp
     )
     target_include_directories(MusicPlayerTests PRIVATE
         ${MUSICPLAYER_INCLUDE_DIRS}
         ${CMAKE_CURRENT_BINARY_DIR})
     target_link_libraries(MusicPlayerTests PRIVATE
-        winmm comctl32 ole32 shell32 user32 gdi32 gdiplus oleaut32)
+        winmm comctl32 ole32 shell32 user32 gdi32 gdiplus msimg32 oleaut32)
     if (MINGW)
         target_link_options(MusicPlayerTests PRIVATE -static-libgcc -static-libstdc++)
     endif()

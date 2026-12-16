@@ -22,6 +22,7 @@
 #include "DurationScanService.h"
 #include "DurationCache.h"
 #include "Marquee.h"
+#include "Theme.h"
 
 #include <algorithm>
 #include <cmath>
@@ -369,6 +370,214 @@ void TestMetadataParser() {
     // 无效 ID3v1
     char notTag[4] = { 'X', 'X', 'X', 0 };
     CHECK(!MetadataParser::ParseId3v1(notTag, t5));
+
+    // 专辑字段: Vorbis / ID3v2(TALB) / ID3v1
+    const char vorbisAlbum[] = "ARTIST=A\0TITLE=T\0ALBUM=Album Name\0\0";
+    MetadataParser::TrackTags ta;
+    MetadataParser::ParseVorbis(vorbisAlbum, ta);
+    CHECK(ta.album == "Album Name");
+    std::vector<char> utf8Album = { 0x03, 'A', 'l', 'b', 'u', 'm' };
+    auto id3Album = MakeId3v2Tag(3, { MakeId3Frame("TALB", utf8Album) });
+    MetadataParser::TrackTags tb;
+    CHECK(MetadataParser::ParseId3v2(id3Album.data(), tb));
+    CHECK(tb.album == "Album");
+    std::vector<char> id3v1Album(128, ' ');
+    memcpy(id3v1Album.data(), "TAG", 3);
+    memcpy(id3v1Album.data() + 3, "Song", 4);
+    memcpy(id3v1Album.data() + 33, "Artist", 6);
+    memcpy(id3v1Album.data() + 63, "Record", 6);
+    MetadataParser::TrackTags tc;
+    CHECK(MetadataParser::ParseId3v1(id3v1Album.data(), tc));
+    CHECK(tc.album == "Record");
+
+    // 直接读文件: ID3v2、扩展名错误的 FLAC、WAV(INFO)
+    std::wstring dir = MakeTempDir();
+    CHECK(!dir.empty());
+    if (!dir.empty()) {
+        auto writeBytes = [&](const std::wstring& path, const std::vector<unsigned char>& bytes) {
+            std::string raw(bytes.begin(), bytes.end());
+            CHECK(WriteAtomicFile(path, raw));
+        };
+        auto utf8Frame = [](const char* id, const char* text) {
+            std::vector<char> data = { 0x03 };
+            data.insert(data.end(), text, text + strlen(text));
+            return MakeId3Frame(id, data);
+        };
+        auto id3 = MakeId3v2Tag(3, {
+            utf8Frame("TIT2", "File Title"),
+            utf8Frame("TPE1", "File Artist"),
+            utf8Frame("TALB", "File Album"),
+        });
+        std::wstring id3Path = dir + L"\\id3.mp3";
+        writeBytes(id3Path, std::vector<unsigned char>(id3.begin(), id3.end()));
+        MetadataParser::TrackTags ft;
+        CHECK(MetadataParser::ParseFileTags(id3Path, ft));
+        CHECK(ft.title == "File Title");
+        CHECK(ft.artist == "File Artist");
+        CHECK(ft.album == "File Album");
+
+        // FLAC 伪装成 .mp3 扩展名, 仍应按文件头识别
+        std::vector<unsigned char> flac;
+        const unsigned char sig[] = { 'f','L','a','C' };
+        flac.insert(flac.end(), sig, sig + 4);
+        flac.insert(flac.end(), { 0x00, 0x00, 0x00, 0x22 });
+        flac.insert(flac.end(), 34, 0);
+        std::vector<unsigned char> vc;
+        auto put32 = [&](std::vector<unsigned char>& v, uint32_t x) {
+            v.push_back((unsigned char)(x & 0xFF));
+            v.push_back((unsigned char)((x >> 8) & 0xFF));
+            v.push_back((unsigned char)((x >> 16) & 0xFF));
+            v.push_back((unsigned char)((x >> 24) & 0xFF));
+        };
+        put32(vc, 0);
+        put32(vc, 3);
+        const char* entries[] = { "ARTIST=Flac Artist", "TITLE=Flac Title", "ALBUM=Flac Album" };
+        for (const char* e : entries) {
+            put32(vc, (uint32_t)strlen(e));
+            vc.insert(vc.end(), e, e + strlen(e));
+        }
+        flac.push_back((unsigned char)(0x80 | 4));
+        flac.push_back((unsigned char)((vc.size() >> 16) & 0xFF));
+        flac.push_back((unsigned char)((vc.size() >> 8) & 0xFF));
+        flac.push_back((unsigned char)(vc.size() & 0xFF));
+        flac.insert(flac.end(), vc.begin(), vc.end());
+        std::wstring flacPath = dir + L"\\fake.mp3";
+        writeBytes(flacPath, flac);
+        MetadataParser::TrackTags ff;
+        CHECK(MetadataParser::ParseFileTags(flacPath, ff));
+        CHECK(ff.title == "Flac Title");
+        CHECK(ff.artist == "Flac Artist");
+        CHECK(ff.album == "Flac Album");
+
+        // WAV: LIST/INFO 子块
+        std::vector<unsigned char> wav = { 'R','I','F','F', 0,0,0,0, 'W','A','V','E' };
+        std::vector<unsigned char> info = { 'I','N','F','O' };
+        auto addInfo = [&](const char* id, const char* val) {
+            info.insert(info.end(), id, id + 4);
+            uint32_t len = (uint32_t)strlen(val) + 1;
+            put32(info, len);
+            info.insert(info.end(), val, val + strlen(val));
+            info.push_back(0);
+            if (len & 1) info.push_back(0);
+        };
+        addInfo("INAM", "Wav Title");
+        addInfo("IART", "Wav Artist");
+        addInfo("IPRD", "Wav Album");
+        wav.insert(wav.end(), { 'L','I','S','T' });
+        put32(wav, (uint32_t)info.size());
+        wav.insert(wav.end(), info.begin(), info.end());
+        std::wstring wavPath = dir + L"\\info.wav";
+        writeBytes(wavPath, wav);
+        MetadataParser::TrackTags fw;
+        CHECK(MetadataParser::ParseFileTags(wavPath, fw));
+        CHECK(fw.title == "Wav Title");
+        CHECK(fw.artist == "Wav Artist");
+        CHECK(fw.album == "Wav Album");
+
+        DeleteFileW(id3Path.c_str());
+        DeleteFileW(flacPath.c_str());
+        DeleteFileW(wavPath.c_str());
+        RemoveDirectoryW(dir.c_str());
+    }
+}
+
+void TestThemePalette() {
+    Theme::Prefs light;
+    Theme::Palette pl = Theme::Build(light, true /* 系统深色但显式浅色 */, false);
+    CHECK(!pl.dark);
+    CHECK(pl.accent == RGB(0, 127, 119));   // 默认强调色: 青绿
+    CHECK(pl.windowBg == RGB(255, 255, 255));
+    CHECK(pl.accentText == RGB(255, 255, 255));
+
+    Theme::Prefs dark;
+    dark.mode = 1;
+    Theme::Palette pd = Theme::Build(dark, false, false);
+    CHECK(pd.dark);
+    CHECK(pd.windowBg == RGB(18, 20, 26));
+    CHECK(pd.text != pd.windowBg);
+
+    Theme::Prefs sys;
+    sys.mode = 2;
+    CHECK(!Theme::Build(sys, 0, false).dark);
+    CHECK(Theme::Build(sys, 1, false).dark);
+
+    CHECK(Theme::PresetColor(0) == RGB(7, 90, 255));
+    CHECK(Theme::PresetColor(1) == RGB(0, 127, 119));
+    CHECK(Theme::PresetColor(2) == RGB(119, 85, 200));
+    CHECK(Theme::PresetColor(3) == RGB(166, 90, 18));
+    Theme::Prefs customLight;
+    customLight.accentPreset = 4;
+    customLight.accentCustom = RGB(250, 250, 250);
+    Theme::Palette pc = Theme::Build(customLight, 0, false);
+    CHECK(pc.accent == Theme::AdjustAccent(RGB(250, 250, 250), false));
+    CHECK(pc.accentText != RGB(255, 255, 255));
+    Theme::Prefs customDark;
+    customDark.mode = 1;
+    customDark.accentPreset = 4;
+    customDark.accentCustom = RGB(4, 4, 4);
+    Theme::Palette pcd = Theme::Build(customDark, 0, false);
+    CHECK(pcd.accent != RGB(4, 4, 4));
+    CHECK(pcd.accentText == Theme::ContrastText(pcd.accent));
+
+    Theme::Palette ph = Theme::Build(light, 0, true);
+    CHECK(ph.highContrast);
+    CHECK(ph.windowBg == GetSysColor(COLOR_WINDOW));
+    CHECK(ph.text == GetSysColor(COLOR_WINDOWTEXT));
+    CHECK(ph.accent == GetSysColor(COLOR_HIGHLIGHT));
+}
+
+void TestThemeSettings() {
+    std::wstring dir = MakeTempDir();
+    CHECK(!dir.empty());
+    if (dir.empty()) return;
+    std::wstring file = dir + L"\\settings.mpdf";
+    Settings s;
+    s.themeMode = 2;
+    s.accentPreset = 4;
+    s.accentCustom = RGB(12, 34, 56);
+    s.wallpaperEnabled = true;
+    s.wallpaperFile = L"wallpaper_0123456789ab.png";
+    s.wallpaperVisible = 77;
+    s.wallpaperBlur = 33;
+    s.wallpaperBar = true;
+    s.Save(file);
+    Settings loaded;
+    loaded.Load(file);
+    CHECK(loaded.themeMode == 2);
+    CHECK(loaded.accentPreset == 4);
+    CHECK(loaded.accentCustom == RGB(12, 34, 56));
+    CHECK(loaded.wallpaperEnabled);
+    CHECK_W_EQ(loaded.wallpaperFile, L"wallpaper_0123456789ab.png");
+    CHECK(loaded.wallpaperVisible == 77);
+    CHECK(loaded.wallpaperBlur == 33);
+    CHECK(loaded.wallpaperBar);
+
+    CHECK(WriteTextUtf8(file,
+        L"theme_mode=9\naccent_preset=8\nwallpaper_visible=999\nwallpaper_blur=-4\n"
+        L"wallpaper_file=..\\evil.png\n"));
+    Settings bad;
+    bad.Load(file);
+    CHECK(bad.themeMode == 0);
+    CHECK(bad.accentPreset == 1);
+    CHECK(bad.wallpaperVisible == 100);
+    CHECK(bad.wallpaperBlur == 0);
+    CHECK(bad.wallpaperFile.empty());
+
+    // 旧版本 settings 没有 accent_scheme_version: accent_preset=0 视为旧默认蓝 -> 迁移到青绿
+    CHECK(WriteTextUtf8(file, L"accent_preset=0\n"));
+    Settings legacy;
+    legacy.Load(file);
+    CHECK(legacy.accentPreset == 1);
+    // 新版本显式保存蔚蓝(0) 时会写入版本号, 重新加载保持蔚蓝
+    Settings blue;
+    blue.accentPreset = 0;
+    blue.Save(file);
+    Settings blueLoaded;
+    blueLoaded.Load(file);
+    CHECK(blueLoaded.accentPreset == 0);
+
+    DeleteFileW(file.c_str());
+    RemoveDirectoryW(dir.c_str());
 }
 
 void TestTrayTip() {
@@ -862,6 +1071,8 @@ int main() {
     TestAudioExtension();
     TestStateStore();
     TestMetadataParser();
+    TestThemePalette();
+    TestThemeSettings();
     TestTrayTip();
     TestTimeFormat();
     TestLoudnessCache();

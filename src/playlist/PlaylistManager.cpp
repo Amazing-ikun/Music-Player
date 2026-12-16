@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #include "PlaylistManager.h"
+#include "MetadataParser.h"
+#include "TextFile.h"
 #include <windows.h>
 #include <cstring>
 #include <algorithm>
@@ -41,10 +43,7 @@ void PlaylistManager::ScanDirectory(const std::wstring& dirPath) {
                 SongInfo info;
                 info.filePath = fullPath;
                 info.duration = 0;
-                // 快速读取ID3v1标签, 失败或标题为空时回退到文件名
-                if (!ReadID3v1(fullPath, info) || info.title.empty()) {
-                    info.title = GetDisplayNameFromPath(fullPath);
-                }
+                ReadFileTags(fullPath, info);
                 m_songs.push_back(info);
             }
         }
@@ -52,37 +51,13 @@ void PlaylistManager::ScanDirectory(const std::wstring& dirPath) {
     FindClose(hFind);
 }
 
-// ID3v1 快速解析 (文件末尾128字节)
-bool PlaylistManager::ReadID3v1(const std::wstring& filePath, SongInfo& info) {
-    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ,
-        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return false;
-
-    BYTE buf[128];
-    DWORD read;
-    SetFilePointer(hFile, -128, NULL, FILE_END);
-    BOOL ok = ReadFile(hFile, buf, 128, &read, NULL) && read == 128;
-    CloseHandle(hFile);
-    if (!ok || memcmp(buf, "TAG", 3) != 0) return false;
-
-    auto trim = [](const char* data, int len) -> std::string {
-        std::string s(data, len);
-        while (!s.empty() && (s.back() == ' ' || s.back() == '\0')) s.pop_back();
-        return s;
-    };
-    auto toWide = [](const std::string& s) -> std::wstring {
-        if (s.empty()) return L"";
-        int len = MultiByteToWideChar(CP_ACP, 0, s.c_str(), -1, NULL, 0);
-        if (len <= 0) return L"";
-        std::wstring ws(len - 1, L'\0');
-        MultiByteToWideChar(CP_ACP, 0, s.c_str(), -1, &ws[0], len);
-        return ws;
-    };
-
-    info.title  = toWide(trim((const char*)buf + 3, 30));
-    info.artist = toWide(trim((const char*)buf + 33, 30));
-    info.album  = toWide(trim((const char*)buf + 63, 30));
-    return true;
+void PlaylistManager::ReadFileTags(const std::wstring& filePath, SongInfo& info) {
+    MetadataParser::TrackTags tags;
+    MetadataParser::ParseFileTags(filePath, tags);
+    if (!tags.title.empty())  info.title  = Utf8OrAnsiToWide(tags.title);
+    if (!tags.artist.empty()) info.artist = Utf8OrAnsiToWide(tags.artist);
+    if (!tags.album.empty())  info.album  = Utf8OrAnsiToWide(tags.album);
+    if (info.title.empty()) info.title = GetDisplayNameFromPath(filePath);
 }
 
 std::wstring PlaylistManager::GetDisplayNameFromPath(const std::wstring& path) {
@@ -103,9 +78,7 @@ void PlaylistManager::AddFile(const std::wstring& filePath) {
     SongInfo info;
     info.filePath = filePath;
     info.duration = 0;
-    if (!ReadID3v1(filePath, info) || info.title.empty()) {
-        info.title = GetDisplayNameFromPath(filePath);
-    }
+    ReadFileTags(filePath, info);
     m_songs.push_back(info);
 }
 

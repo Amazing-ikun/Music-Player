@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #pragma once
 #include <windows.h>
+#include <functional>
 #include <map>
 #include <string>
+#include "Theme.h"
 
 // ============================================
 // 对话框模块
@@ -41,3 +43,16 @@ void ShowStatsWindow(HINSTANCE hInst, HWND owner, const StatsData& data);
 
 // 快捷键对话框: 返回 true 表示确定 (bindings 为 in/out), false 表示取消
 bool ShowHotkeyDialog(HINSTANCE hInst, HWND owner, HotkeyBinding* bindings, int count);
+
+// 个性化设置窗口 (模态): draft 为窗口内部草稿; 预览/应用/取消由宿主回调处理。
+struct PersonalizeCallbacks {
+    // 草稿变化时实时预览 (sourceOverride 非空表示预览暂存的新壁纸路径)
+    std::function<void(const Theme::Prefs& draft, const std::wstring& sourceOverride)> onPreview;
+    // 应用当前草稿; stagedFile/relName 非空表示需把暂存图片提交为壁纸资源
+    std::function<bool(const Theme::Prefs& draft, const std::wstring& stagedFile,
+                       const std::wstring& relName, std::wstring& error)> onApply;
+    // 取消/关闭窗口时恢复到上次已应用状态
+    std::function<void()> onCancel;
+};
+void ShowPersonalizationDialog(HINSTANCE hInst, HWND owner, const Theme::Prefs& applied,
+                               const PersonalizeCallbacks& callbacks);

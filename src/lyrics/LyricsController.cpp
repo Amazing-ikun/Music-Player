@@ -202,6 +202,7 @@ void LyricsController::OnLockedChanged(bool locked) {
 
 void LyricsController::OnTranslationChanged(bool show) {
     if (m_settings) m_settings->lyricsTranslation = show;
+    m_window.SetShowTranslation(show);
     if (m_host.persistSettings) m_host.persistSettings();
     if (m_host.lyricsChanged) m_host.lyricsChanged();
 }

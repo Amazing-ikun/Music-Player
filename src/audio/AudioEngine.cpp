@@ -441,21 +441,28 @@ std::wstring AudioEngine::GetFormattedMetadata() const {
     if (!m_stream) return L"";
 
     MetadataParser::TrackTags tags;
+    // 优先使用与音乐列表一致的直接文件标签读取 (含 FLAC/ID3v2/ID3v1/WAV)
+    if (!m_currentPath.empty())
+        MetadataParser::ParseFileTags(m_currentPath, tags);
 
-    // FLAC / Ogg 的 Vorbis 注释 (UTF-8)
-    MetadataParser::ParseVorbis(
-        (const char*)BASS_ChannelGetTags(m_stream, BASS_TAG_OGG), tags);
-
-    // ID3v2 (MP3): TIT2/TPE1
     if (tags.artist.empty() || tags.title.empty()) {
-        MetadataParser::ParseId3v2(
-            (const char*)BASS_ChannelGetTags(m_stream, BASS_TAG_ID3V2), tags);
-    }
-
-    // ID3v1 兜底 (系统编码，中文环境下为 GBK)
-    if (tags.artist.empty() || tags.title.empty()) {
-        MetadataParser::ParseId3v1(
-            (const char*)BASS_ChannelGetTags(m_stream, BASS_TAG_ID3), tags);
+        MetadataParser::TrackTags bassTags;
+        // FLAC / Ogg 的 Vorbis 注释 (UTF-8)
+        MetadataParser::ParseVorbis(
+            (const char*)BASS_ChannelGetTags(m_stream, BASS_TAG_OGG), bassTags);
+        // ID3v2 (MP3): TIT2/TPE1/TALB
+        if (bassTags.artist.empty() || bassTags.title.empty()) {
+            MetadataParser::ParseId3v2(
+                (const char*)BASS_ChannelGetTags(m_stream, BASS_TAG_ID3V2), bassTags);
+        }
+        // ID3v1 兜底 (系统编码，中文环境下为 GBK)
+        if (bassTags.artist.empty() || bassTags.title.empty()) {
+            MetadataParser::ParseId3v1(
+                (const char*)BASS_ChannelGetTags(m_stream, BASS_TAG_ID3), bassTags);
+        }
+        if (tags.artist.empty()) tags.artist = bassTags.artist;
+        if (tags.title.empty()) tags.title = bassTags.title;
+        if (tags.album.empty()) tags.album = bassTags.album;
     }
 
     // 编码转换：UTF-8/ANSI → UTF-16

@@ -34,6 +34,16 @@ struct Settings {
     int lyricsFontSize = 30;                          // 首行字号
     int lyricsSecondFontSize = 20;                    // 次行字号
 
+    // ---- 个性化 (主题 / 强调色 / 壁纸) ----
+    int  themeMode = 0;                               // 0=浅色 1=深色 2=跟随系统
+    int  accentPreset = 1;                            // 0=蔚蓝 1=青绿(默认) 2=紫罗兰 3=暖琥珀, 4=自定义
+    COLORREF accentCustom = RGB(7, 90, 255);
+    bool wallpaperEnabled = false;
+    std::wstring wallpaperFile;                       // Data 目录下的相对资源文件名
+    int  wallpaperVisible = 40;                       // 0..100
+    int  wallpaperBlur = 0;                           // 0..100
+    bool wallpaperBar = false;                        // 同时覆盖底部播放栏
+
     void Load(const std::wstring& path);
     void Save(const std::wstring& path) const;
 };

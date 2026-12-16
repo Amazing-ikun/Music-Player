@@ -161,6 +161,7 @@ struct NowPlayingView::Impl {
     bool resizeBgPending = false;
     unsigned long long resizeBgDeadline = 0;
     bool hasCover = false;
+    COLORREF accentColor = RGB(120, 170, 255);
 
     // ---- Track / playback ----
     std::wstring trackPath, trackTitle, trackArtist;
@@ -206,12 +207,15 @@ struct NowPlayingView::Impl {
 
     // ---- Interaction ----
     bool backPressed = false;
+    bool transPressed = false;
     bool recordPressed = false;
     bool hoverBack = false;
+    bool hoverTrans = false;
     bool trackingMouse = false;
 
     // ---- Geometry ----
     RECT backRect{};
+    RECT transRect{};
     RECT lyricsRect{};
     RECT recordRect{};
     RECT animRect{};
@@ -412,6 +416,8 @@ struct NowPlayingView::Impl {
         bool wasFull = fullLayout;
         // fullLayout 由宿主根据主窗口客户区阈值设置; 此处仅按尺寸计算几何
         backRect = {24, 18, 24 + 92, 18 + 34};
+        constexpr int kTransBtnW = 128;
+        transRect = {width - 24 - kTransBtnW, 18, width - 24, 18 + 34};
         if (fullLayout) {
             int leftW = std::max(300, (int)(width * 0.46f));
             if (leftW > width - 300) leftW = std::max(260, width - 300);
@@ -436,8 +442,11 @@ struct NowPlayingView::Impl {
             int rightX = leftW + 16;
             int rightW = width - rightX - 32;
             if (rightW < 220) { rightX = leftW + 8; rightW = width - rightX - 16; }
-            titleRect = {rightX, 38, rightX + rightW, 38 + 38};
-            artistRect = {rightX, 78, rightX + rightW, 78 + 26};
+            // 右上角“显示/隐藏歌词译文”按钮与标题同排, 标题/歌手右侧避让按钮
+            int rightEdge = rightX + rightW;
+            if (transRect.left - 16 < rightEdge) rightEdge = std::max(rightX, (int)transRect.left - 16);
+            titleRect = {rightX, 38, rightEdge, 38 + 38};
+            artistRect = {rightX, 78, rightEdge, 78 + 26};
             int ly = 118;
             lyricsRect = {rightX, ly, width - 32, height - 24};
             if (lyricsRect.bottom < lyricsRect.top + 40) lyricsRect.bottom = lyricsRect.top + 40;
@@ -857,19 +866,20 @@ struct NowPlayingView::Impl {
     // ========================================================
     // Static layer drawing
     // ========================================================
-    void DrawBackButton(GP::Graphics& g, bool hc) {
-        float x = (float)backRect.left, y = (float)backRect.top;
-        float w = (float)(backRect.right - backRect.left);
-        float h = (float)(backRect.bottom - backRect.top);
+    void DrawPillButton(GP::Graphics& g, const RECT& rect, const wchar_t* label,
+                        bool pressed, bool hover, bool hc) {
+        float x = (float)rect.left, y = (float)rect.top;
+        float w = (float)(rect.right - rect.left);
+        float h = (float)(rect.bottom - rect.top);
         GP::GraphicsPath path;
         AddRoundRect(path, x, y, w, h, h * 0.5f);
-        GP::Color fill = hc ? ToColor(GetSysColor(backPressed ? COLOR_HIGHLIGHT : COLOR_BTNFACE))
-                            : (backPressed ? GP::Color(205, 52, 62, 82)
-                                           : (hoverBack ? GP::Color(185, 38, 45, 60)
-                                                        : GP::Color(128, 0, 0, 0)));
+        GP::Color fill = hc ? ToColor(GetSysColor(pressed ? COLOR_HIGHLIGHT : COLOR_BTNFACE))
+                            : (pressed ? GP::Color(205, 52, 62, 82)
+                                       : (hover ? GP::Color(185, 38, 45, 60)
+                                                : GP::Color(128, 0, 0, 0)));
         GP::Color border = hc ? ToColor(GetSysColor(COLOR_WINDOWTEXT))
-                              : (hoverBack ? GP::Color(180, 255, 255, 255)
-                                           : GP::Color(80, 255, 255, 255));
+                              : (hover ? GP::Color(180, 255, 255, 255)
+                                       : GP::Color(80, 255, 255, 255));
         GP::SolidBrush brush(fill);
         g.FillPath(&brush, &path);
         GP::Pen pen(border, 1.0f);
@@ -879,9 +889,19 @@ struct NowPlayingView::Impl {
         GP::StringFormat fmt;
         fmt.SetAlignment(GP::StringAlignmentCenter);
         fmt.SetLineAlignment(GP::StringAlignmentCenter);
-        GP::SolidBrush text(hc ? ToColor(GetSysColor(backPressed ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT))
+        GP::SolidBrush text(hc ? ToColor(GetSysColor(pressed ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT))
                                : GP::Color(255, 245, 248, 255));
-        g.DrawString(L"← 返回", -1, &font, GP::RectF(x, y, w, h), &fmt, &text);
+        g.DrawString(label, -1, &font, GP::RectF(x, y, w, h), &fmt, &text);
+    }
+
+    void DrawBackButton(GP::Graphics& g, bool hc) {
+        DrawPillButton(g, backRect, L"← 返回", backPressed, hoverBack, hc);
+    }
+
+    void DrawTranslateButton(GP::Graphics& g, bool hc) {
+        DrawPillButton(g, transRect,
+                       showTranslation ? L"隐藏歌词译文" : L"显示歌词译文",
+                       transPressed, hoverTrans, hc);
     }
 
     void DrawTitleAndArtist(GP::Graphics& g, bool hc) {
@@ -965,7 +985,7 @@ struct NowPlayingView::Impl {
                 g.FillRectangle(&glow, (GP::REAL)lyricsRect.left + 2.0f, (GP::REAL)y + 4.0f,
                                 (GP::REAL)(lyricsRect.right - lyricsRect.left) - 4.0f,
                                 u.height - 10.0f);
-                GP::SolidBrush accent(GP::Color(255, 120, 170, 255));
+                GP::SolidBrush accent(ToColor(accentColor));
                 g.FillRectangle(&accent, (GP::REAL)lyricsRect.left + 2.0f, (GP::REAL)y + 8.0f,
                                 3.0f, std::max(8.0f, u.height - 22.0f));
             }
@@ -1037,6 +1057,7 @@ struct NowPlayingView::Impl {
 
         if (fullLayout && recR > 0.0f) DrawVinylDisc(g);
         DrawBackButton(g, hc);
+        DrawTranslateButton(g, hc);
         if (fullLayout) DrawTitleAndArtist(g, hc);
         DrawLyrics(g, hc);
     }
@@ -1236,7 +1257,7 @@ struct NowPlayingView::Impl {
                     POINT pt{};
                     GetCursorPos(&pt);
                     ScreenToClient(hwnd, &pt);
-                    if (PtInRect(&backRect, pt) || HitRecord(pt)) {
+                    if (PtInRect(&backRect, pt) || PtInRect(&transRect, pt) || HitRecord(pt)) {
                         SetCursor(LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
                     }
@@ -1256,6 +1277,12 @@ struct NowPlayingView::Impl {
                     hoverBack = hb;
                     staticDirty = true;
                     InvalidateRect(hwnd, &backRect, FALSE);
+                }
+                bool ht = PtInRect(&transRect, pt) != FALSE;
+                if (ht != hoverTrans) {
+                    hoverTrans = ht;
+                    staticDirty = true;
+                    InvalidateRect(hwnd, &transRect, FALSE);
                 }
                 if (draggingLyrics) {
                     int dy = pt.y - dragStart.y;
@@ -1280,6 +1307,11 @@ struct NowPlayingView::Impl {
                     staticDirty = true;
                     InvalidateRect(hwnd, &backRect, FALSE);
                 }
+                if (hoverTrans) {
+                    hoverTrans = false;
+                    staticDirty = true;
+                    InvalidateRect(hwnd, &transRect, FALSE);
+                }
                 return 0;
             case WM_LBUTTONDOWN: {
                 POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
@@ -1289,6 +1321,13 @@ struct NowPlayingView::Impl {
                     SetCapture(hwnd);
                     staticDirty = true;
                     InvalidateRect(hwnd, &backRect, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&transRect, pt)) {
+                    transPressed = true;
+                    SetCapture(hwnd);
+                    staticDirty = true;
+                    InvalidateRect(hwnd, &transRect, FALSE);
                     return 0;
                 }
                 if (HitRecord(pt)) {
@@ -1309,9 +1348,11 @@ struct NowPlayingView::Impl {
             case WM_LBUTTONUP: {
                 POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
                 bool wasBack = backPressed;
+                bool wasTrans = transPressed;
                 bool wasRecord = recordPressed;
                 bool wasDrag = draggingLyrics;
                 backPressed = false;
+                transPressed = false;
                 recordPressed = false;
                 draggingLyrics = false;
                 // ReleaseCapture 会同步触发 WM_CAPTURECHANGED, 先保存按下状态
@@ -1321,6 +1362,13 @@ struct NowPlayingView::Impl {
                     InvalidateRect(hwnd, &backRect, FALSE);
                     bool inside = PtInRect(&backRect, pt) != FALSE;
                     if (inside && listener) listener->OnNowPlayingBack();
+                    return 0;
+                }
+                if (wasTrans) {
+                    staticDirty = true;
+                    InvalidateRect(hwnd, &transRect, FALSE);
+                    bool inside = PtInRect(&transRect, pt) != FALSE;
+                    if (inside && listener) listener->OnNowPlayingToggleTranslation();
                     return 0;
                 }
                 if (wasRecord) {
@@ -1335,6 +1383,7 @@ struct NowPlayingView::Impl {
             }
             case WM_CAPTURECHANGED:
                 backPressed = false;
+                transPressed = false;
                 recordPressed = false;
                 draggingLyrics = false;
                 return 0;
@@ -1522,6 +1571,13 @@ void NowPlayingView::SetCoverArt(HBITMAP art) {
     if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
+void NowPlayingView::SetAccent(COLORREF accent) {
+    if (!m_impl || m_impl->accentColor == accent) return;
+    m_impl->accentColor = accent;
+    m_impl->staticDirty = true;
+    if (m_impl->hwnd) InvalidateRect(m_impl->hwnd, nullptr, FALSE);
+}
+
 void NowPlayingView::SetPlaybackState(bool rotating) {
     if (!m_impl) return;
     if (m_impl->rotating == rotating) return;
@@ -1573,8 +1629,13 @@ void NowPlayingView::SetLyrics(const std::vector<LyricLine>& lines, bool synced,
         m_impl->RecalcLayout();
         m_impl->staticDirty = true;
         if (m_impl->hwnd) {
-            RECT r = m_impl->lyricsRect;
-            InvalidateRect(m_impl->hwnd, m_impl->fullLayout ? &r : nullptr, FALSE);
+            if (m_impl->fullLayout) {
+                RECT r = m_impl->lyricsRect;
+                InvalidateRect(m_impl->hwnd, &r, FALSE);
+                if (showChanged) InvalidateRect(m_impl->hwnd, &m_impl->transRect, FALSE);
+            } else {
+                InvalidateRect(m_impl->hwnd, nullptr, FALSE);
+            }
         }
     } else {
         SetCurrentLyric(synced ? currentIndex : -1);

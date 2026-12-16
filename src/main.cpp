@@ -25,6 +25,7 @@
 
 #include "Resource.h"
 #include "AudioEngine.h"
+#include "MetadataParser.h"
 #include "PlaylistManager.h"
 #include "ListeningHistory.h"
 #include "LyricsController.h"
@@ -43,6 +44,9 @@
 #include "PlaylistView.h"
 #include "NowPlayingView.h"
 #include "PlaylistSidebar.h"
+#include "Theme.h"
+#include "Wallpaper.h"
+#include "DialogUi.h"
 #include "PlaylistActions.h"
 #include "TimeFormat.h"
 #include "Marquee.h"
@@ -61,6 +65,37 @@ namespace {
         HIGHCONTRASTW hc{sizeof(hc)};
         return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
                (hc.dwFlags & HCF_HIGHCONTRASTON);
+    }
+
+    // 进程未声明 DPI 感知, GetSystemMetrics(SM_CXSMICON) 等返回的是 96 DPI 逻辑值,
+    // DWM 会把整个窗口按系统缩放放大, 直接加载 16px 图标再放大到 24px 会发虚。
+    // 读取实际系统缩放比例后按物理像素加载对应尺寸的图标帧, 标题栏/任务栏图标才能清晰。
+    UINT SystemUiScalePercent() {
+        UINT scale = 100;
+        HMODULE shcore = GetModuleHandleW(L"shcore.dll");
+        bool loaded = false;
+        if (!shcore) {
+            shcore = LoadLibraryW(L"shcore.dll");
+            loaded = true;
+        }
+        if (shcore) {
+            using GetScaleFn = UINT (WINAPI*)(int);
+            auto fn = reinterpret_cast<GetScaleFn>(
+                reinterpret_cast<void*>(GetProcAddress(shcore, "GetScaleFactorForDevice")));
+            if (fn) {
+                UINT value = fn(0);  // DEVICE_PRIMARY
+                if (value >= 100 && value <= 500) scale = value;
+            }
+            if (loaded) FreeLibrary(shcore);
+        }
+        return scale;
+    }
+
+    HICON LoadScaledAppIcon(HINSTANCE hInst, int logicalPx) {
+        int px = MulDiv(logicalPx, (int)SystemUiScalePercent(), 100);
+        if (px < 1) px = 1;
+        return (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+                                 px, px, LR_DEFAULTCOLOR);
     }
 
     bool EnsureMainGdiplus() {
@@ -91,6 +126,54 @@ namespace {
         const Gdiplus::REAL w = (Gdiplus::REAL)(rc.right - rc.left);
         const Gdiplus::REAL h = (Gdiplus::REAL)(rc.bottom - rc.top);
         g.FillEllipse(&brush, (Gdiplus::REAL)rc.left, (Gdiplus::REAL)rc.top, w, h);
+    }
+
+    // 抗锯齿圆角矩形 (底栏进度条/音量条轨道)
+    void FillRoundRectAA(HDC dc, float x, float y, float w, float h, COLORREF color) {
+        if (w <= 0.0f || h <= 0.0f) return;
+        const float r = std::min(w, h) * 0.5f;
+        if (!EnsureMainGdiplus()) {
+            int saved = SaveDC(dc);
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(dc, color);
+            RoundRect(dc, (int)std::lround(x), (int)std::lround(y),
+                      (int)std::lround(x + w), (int)std::lround(y + h),
+                      (int)std::lround(r * 2), (int)std::lround(r * 2));
+            RestoreDC(dc, saved);
+            return;
+        }
+        Gdiplus::Graphics g(dc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        Gdiplus::GraphicsPath path;
+        path.AddArc(x, y, r * 2, r * 2, 180, 90);
+        path.AddArc(x + w - r * 2, y, r * 2, r * 2, 270, 90);
+        path.AddArc(x + w - r * 2, y + h - r * 2, r * 2, r * 2, 0, 90);
+        path.AddArc(x, y + h - r * 2, r * 2, r * 2, 90, 90);
+        path.CloseFigure();
+        Gdiplus::SolidBrush brush(Gdiplus::Color(255, GetRValue(color), GetGValue(color), GetBValue(color)));
+        g.FillPath(&brush, &path);
+    }
+
+    // 抗锯齿圆形 (底栏滑块端点)
+    void FillCircleAA(HDC dc, float cx, float cy, float radius, COLORREF color) {
+        if (radius <= 0.0f) return;
+        if (!EnsureMainGdiplus()) {
+            int saved = SaveDC(dc);
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(dc, color);
+            Ellipse(dc, (int)std::lround(cx - radius), (int)std::lround(cy - radius),
+                    (int)std::lround(cx + radius), (int)std::lround(cy + radius));
+            RestoreDC(dc, saved);
+            return;
+        }
+        Gdiplus::Graphics g(dc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        Gdiplus::SolidBrush brush(Gdiplus::Color(255, GetRValue(color), GetGValue(color), GetBValue(color)));
+        g.FillEllipse(&brush, cx - radius, cy - radius, radius * 2, radius * 2);
     }
 
     // 将专辑封面缩放为正方形并抗锯齿裁剪为圆形, 失败时回退到纯色圆底
@@ -168,19 +251,11 @@ public:
         wc.style         = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc   = StaticWndProc;
         wc.hInstance     = hInst;
-        wc.hIcon         = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON),
-                                              IMAGE_ICON,
-                                              GetSystemMetrics(SM_CXICON),
-                                              GetSystemMetrics(SM_CYICON),
-                                              LR_DEFAULTCOLOR);
+        wc.hIcon         = LoadScaledAppIcon(hInst, 32);
         wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
         wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
         wc.lpszClassName = CLASS_NAME;
-        wc.hIconSm       = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON),
-                                              IMAGE_ICON,
-                                              GetSystemMetrics(SM_CXSMICON),
-                                              GetSystemMetrics(SM_CYSMICON),
-                                              LR_DEFAULTCOLOR);
+        wc.hIconSm       = LoadScaledAppIcon(hInst, 16);
 
         if (!RegisterClassExW(&wc)) return false;
 
@@ -230,6 +305,16 @@ private:
     StateStore m_stateStore;
     TrayController m_tray;
 
+    // ---- Theme / wallpaper ----
+    Theme::Prefs m_appliedPrefs;
+    Theme::Prefs m_runtimePrefs;
+    Theme::Palette m_palette;
+    bool m_themeReady = false;
+    bool m_systemDark = false;
+    bool m_hc = false;
+    std::wstring m_previewSourceAbs;
+    Wallpaper::Renderer m_wallpaper;
+
     // ---- Desktop lyrics ----
     LyricsController m_lyricsCtl;
 
@@ -265,6 +350,8 @@ private:
     HWND m_tips{};
     std::wstring m_staticTimeText = L"00:00";
     std::wstring m_endTimeText;
+    std::wstring m_headingText;
+    std::wstring m_countText;
     std::wstring m_modeTipText;
     struct MarqueeLine {
         HWND hwnd{};
@@ -318,41 +405,67 @@ private:
         if (msg==WM_ERASEBKGND) return 1;
         if (msg==WM_PAINT || msg==WM_PRINTCLIENT) {
             PAINTSTRUCT ps{};
-            HDC dc=msg==WM_PAINT ? BeginPaint(hwnd,&ps) : (HDC)wp;
+            HDC winDc=msg==WM_PAINT ? BeginPaint(hwnd,&ps) : (HDC)wp;
+            RECT rc{}, thumb{};
+            GetClientRect(hwnd,&rc);
+            // WM_PAINT 走内存双缓冲, 避免底栏背景与滑块分步绘制时闪屏
+            HDC dc = winDc;
+            HDC memDc = nullptr;
+            HBITMAP memBmp = nullptr;
+            HGDIOBJ oldBmp = nullptr;
+            if (msg==WM_PAINT && rc.right>0 && rc.bottom>0) {
+                memDc = CreateCompatibleDC(winDc);
+                if (memDc) {
+                    memBmp = CreateCompatibleBitmap(winDc, rc.right, rc.bottom);
+                    if (memBmp) oldBmp = SelectObject(memDc, memBmp);
+                    else { DeleteDC(memDc); memDc = nullptr; }
+                }
+                if (memDc) dc = memDc;
+            }
             int old=SaveDC(dc);
             // BeginPaint 会把绘制限制在局部更新区域内, 取消裁剪后整条重绘,
             // 避免原生 TrackBar 拖动时局部失效留下的旧滑块或粗细参差的轨道。
             SelectClipRgn(dc,NULL);
-            RECT rc{}, thumb{};
-            GetClientRect(hwnd,&rc);
             SendMessageW(hwnd,TBM_GETTHUMBRECT,0,(LPARAM)&thumb);
             int x=(thumb.left+thumb.right)/2, y=rc.bottom/2;
             if (rc.right>16) x=std::clamp(x,8,(int)rc.right-8);
             SelectObject(dc,GetStockObject(NULL_PEN));
             SelectObject(dc,GetStockObject(DC_BRUSH));
-            bool darkBar = host && host->DrawBarBackground(dc,hwnd,rc.right,rc.bottom);
-            if (!darkBar) {
-                SetDCBrushColor(dc,RGB(249,250,252));
+            const Theme::Palette& pal = host ? host->m_palette : Theme::Current();
+            bool bgPainted = host && host->DrawBarBackground(dc,hwnd,rc.right,rc.bottom);
+            if (!bgPainted) {
+                SetDCBrushColor(dc,pal.barBg);
                 FillRect(dc,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
             }
+            bool coverBar = host && host->m_nowPlayingActive;
             bool enabled=IsWindowEnabled(hwnd)!=FALSE;
-            COLORREF accent=enabled?(darkBar?RGB(72,138,255):RGB(7,90,255))
-                                    :(darkBar?RGB(100,108,122):RGB(185,195,208));
+            COLORREF accent=enabled ? pal.accent : pal.textDisabled;
+            const float cy = (float)rc.bottom * 0.5f;
             if (rc.right>12) {
-                SetDCBrushColor(dc,darkBar?RGB(112,122,140):RGB(214,220,230));
-                RoundRect(dc,5,y-2,rc.right-4,y+4,4,4);
+                const float trackL = 5.0f;
+                const float trackR = (float)rc.right - 4.0f;
+                const float trackH = 6.0f;
+                const float trackY = cy - trackH * 0.5f;
+                COLORREF trackColor = coverBar ? RGB(112,122,140) : pal.barTrack;
+                FillRoundRectAA(dc, trackL, trackY, trackR - trackL, trackH, trackColor);
                 int pos=(int)SendMessageW(hwnd,TBM_GETPOS,0,0);
                 int minPos=(int)SendMessageW(hwnd,TBM_GETRANGEMIN,0,0);
                 if (pos>minPos && x>5) {
-                    SetDCBrushColor(dc,accent);
-                    RoundRect(dc,5,y-2,x+1,y+4,4,4);
+                    float fillR = std::min(trackR, std::max(trackL + trackH, (float)x + 0.5f));
+                    FillRoundRectAA(dc, trackL, trackY, fillR - trackL, trackH, accent);
                 }
             }
-            SetDCBrushColor(dc,accent);
-            Ellipse(dc,x-7,y-7,x+8,y+8);
-            SetDCBrushColor(dc,RGB(255,255,255));
-            Ellipse(dc,x-5,y-5,x+6,y+6);
+            const float knobX = (float)x;
+            FillCircleAA(dc, knobX, cy, 8.0f, accent);
+            FillCircleAA(dc, knobX, cy, 5.0f,
+                         coverBar ? RGB(255,255,255) : (enabled ? pal.surface : pal.barTrack));
             RestoreDC(dc,old);
+            if (memDc) {
+                BitBlt(winDc, 0, 0, rc.right, rc.bottom, memDc, 0, 0, SRCCOPY);
+                SelectObject(memDc, oldBmp);
+                DeleteObject(memBmp);
+                DeleteDC(memDc);
+            }
             if (msg==WM_PAINT) EndPaint(hwnd,&ps);
             return 0;
         }
@@ -411,8 +524,9 @@ private:
         }
         LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
         // 拖动、松开、捕获丢失、键盘调整后整条失效一次, 确保收尾重绘。
+        // 普通划过/悬停不触发重绘: 鼠标移动本身不改变滑块位置, 反复刷新会产生频闪。
         if (msg==WM_LBUTTONDOWN || msg==WM_LBUTTONUP || msg==WM_LBUTTONDBLCLK ||
-            msg==WM_MOUSEMOVE || msg==WM_CAPTURECHANGED || msg==WM_MOUSELEAVE ||
+            msg==WM_CAPTURECHANGED || msg==WM_MOUSELEAVE ||
             msg==WM_KEYDOWN || msg==WM_ENABLE)
             InvalidateRect(hwnd,nullptr,FALSE);
         return result;
@@ -427,19 +541,19 @@ private:
         GetClientRect(hwnd, &rc);
         int saved = SaveDC(dc);
         // 与“词”按钮一致: 直接复用底栏背景, 不保留原生静态控件背景
-        bool dark = owner && owner->DrawBarBackground(dc, hwnd, rc.right, rc.bottom);
-        if (!dark) {
-            HBRUSH br = CreateSolidBrush(RGB(249, 250, 252));
-            FillRect(dc, &rc, br);
-            DeleteObject(br);
-        }
+        bool painted = owner && owner->DrawBarBackground(dc, hwnd, rc.right, rc.bottom);
+        const Theme::Palette& pal = owner ? owner->m_palette : Theme::Current();
+        if (!painted) FillSolid(dc, rc, pal.barBg);
         std::wstring text;
         if (owner) text = owner->TimeText(hwnd);
         HFONT font = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
         HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, dark ? (IsHighContrastActive() ? GetSysColor(COLOR_WINDOWTEXT) : RGB(234, 240, 250))
-                              : RGB(20, 23, 28));
+        COLORREF color = pal.barText;
+        if (owner && owner->m_nowPlayingActive) {
+            color = pal.highContrast ? GetSysColor(COLOR_WINDOWTEXT) : RGB(234, 240, 250);
+        }
+        SetTextColor(dc, color);
         DrawTextW(dc, text.c_str(), (int)text.size(), &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         if (old) SelectObject(dc, old);
         RestoreDC(dc, saved);
@@ -488,6 +602,83 @@ private:
         return DefSubclassProc(hwnd, msg, wp, lp);
     }
 
+    static void FillSolid(HDC dc, const RECT& rc, COLORREF color) {
+        HBRUSH br = CreateSolidBrush(color);
+        FillRect(dc, &rc, br);
+        DeleteObject(br);
+    }
+
+    static std::wstring& TopLabelText(MainWindow* owner, HWND hwnd) {
+        return hwnd == owner->m_heading ? owner->m_headingText : owner->m_countText;
+    }
+
+    static void PaintTopLabel(MainWindow* owner, HWND hwnd, HDC dc) {
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        int saved = SaveDC(dc);
+        bool painted = false;
+        if (owner && !owner->m_nowPlayingActive && owner->m_wallpaper.Active()) {
+            RECT wr{};
+            if (GetWindowRect(hwnd, &wr)) {
+                POINT pt{wr.left, wr.top};
+                ScreenToClient(owner->m_hwnd, &pt);
+                painted = owner->m_wallpaper.PaintRegion(dc, 0, 0, rc.right, rc.bottom, pt.x, pt.y);
+            }
+        }
+        const Theme::Palette& pal = owner ? owner->m_palette : Theme::Current();
+        if (!painted) FillSolid(dc, rc, owner ? pal.topBg : RGB(255, 255, 255));
+        std::wstring text = owner ? TopLabelText(owner, hwnd) : std::wstring();
+        HFONT font = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
+        HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, (owner && hwnd == owner->m_heading) ? pal.text : pal.textSecondary);
+        DrawTextW(dc, text.c_str(), (int)text.size(), &rc,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if (old) SelectObject(dc, old);
+        RestoreDC(dc, saved);
+    }
+
+    static LRESULT CALLBACK TopLabelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                         UINT_PTR id, DWORD_PTR ref) {
+        MainWindow* owner = reinterpret_cast<MainWindow*>(ref);
+        if (msg == WM_NCDESTROY) {
+            RemoveWindowSubclass(hwnd, &MainWindow::TopLabelProc, id);
+            return DefSubclassProc(hwnd, msg, wp, lp);
+        }
+        if (msg == WM_ERASEBKGND) return 1;
+        if (msg == WM_SETTEXT) {
+            if (owner) {
+                const wchar_t* s = reinterpret_cast<const wchar_t*>(lp);
+                TopLabelText(owner, hwnd) = s ? s : L"";
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return TRUE;
+        }
+        if (msg == WM_GETTEXT) {
+            std::wstring text = owner ? TopLabelText(owner, hwnd) : std::wstring();
+            if (!lp || wp == 0) return 0;
+            size_t n = std::min(text.size(), (size_t)wp - 1);
+            if (n) memcpy(reinterpret_cast<wchar_t*>(lp), text.data(), n * sizeof(wchar_t));
+            reinterpret_cast<wchar_t*>(lp)[n] = L'\0';
+            return (LRESULT)n;
+        }
+        if (msg == WM_GETTEXTLENGTH) {
+            return (LRESULT)(owner ? TopLabelText(owner, hwnd).size() : 0);
+        }
+        if (msg == WM_PAINT) {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            PaintTopLabel(owner, hwnd, dc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        if (msg == WM_PRINTCLIENT) {
+            PaintTopLabel(owner, hwnd, (HDC)wp);
+            return 0;
+        }
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+
     static LRESULT CALLBACK MarqueeProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                         UINT_PTR id, DWORD_PTR ref) {
         auto* line = reinterpret_cast<MarqueeLine*>(ref);
@@ -503,18 +694,21 @@ private:
             GetClientRect(hwnd, &rc);
             int saved = SaveDC(dc);
             IntersectClipRect(dc, rc.left, rc.top, rc.right, rc.bottom);
-            bool darkBar = line && line->owner && line->owner->DrawBarBackground(dc, hwnd, rc.right, rc.bottom);
-            if (!darkBar) {
-                SelectObject(dc, GetStockObject(DC_BRUSH));
-                SetDCBrushColor(dc, RGB(249,250,252));
-                FillRect(dc, &rc, (HBRUSH)GetStockObject(DC_BRUSH));
+            bool bgPainted = line && line->owner && line->owner->DrawBarBackground(dc, hwnd, rc.right, rc.bottom);
+            if (!bgPainted) {
+                FillSolid(dc, rc, line && line->owner ? line->owner->m_palette.barBg : RGB(249,250,252));
             }
             if (line && !line->text.empty()) {
                 SetBkMode(dc, TRANSPARENT);
                 COLORREF textColor = line->color;
-                if (darkBar && line->owner) {
-                    if (IsHighContrastActive()) textColor = GetSysColor(COLOR_WINDOWTEXT);
-                    else textColor = (hwnd == line->owner->m_staticSong) ? RGB(245,248,255) : RGB(196,206,222);
+                if (line->owner) {
+                    if (line->owner->m_nowPlayingActive) {
+                        if (line->owner->m_palette.highContrast) textColor = GetSysColor(COLOR_WINDOWTEXT);
+                        else textColor = (hwnd == line->owner->m_staticSong) ? RGB(245,248,255) : RGB(196,206,222);
+                    } else {
+                        textColor = (hwnd == line->owner->m_staticSong)
+                            ? line->owner->m_palette.barText : line->owner->m_palette.barSubText;
+                    }
                 }
                 SetTextColor(dc, textColor);
                 HFONT font = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
@@ -551,30 +745,41 @@ private:
             if (HandleAccelerator((int)wp)) return 0;
         }
         switch (msg) {
-            case WM_ERASEBKGND: {
-                RECT rc{};
-                GetClientRect(m_hwnd,&rc);
-                HDC dc=(HDC)wp;
-                FillRect(dc,&rc,(HBRUSH)GetStockObject(WHITE_BRUSH));
-                int panel = rc.right<=900?72:84;
-                if (m_nowPlayingActive && m_nowPlaying.Hwnd() && m_barHeight==panel &&
-                    m_nowPlaying.FillBarBackground(dc, 0, rc.bottom-panel, 0, 0, rc.right, panel))
-                    return 1;
-                rc.top=rc.bottom-panel;
-                SelectObject(dc,GetStockObject(DC_BRUSH));
-                SetDCBrushColor(dc,RGB(249,250,252));
-                FillRect(dc,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
+            case WM_ERASEBKGND:
+                PaintMainBackground((HDC)wp);
                 return 1;
+            case WM_PAINT: {
+                PAINTSTRUCT ps{};
+                HDC dc = BeginPaint(m_hwnd, &ps);
+                PaintMainBackground(dc);
+                EndPaint(m_hwnd, &ps);
+                return 0;
             }
+            case WM_SETTINGCHANGE:
+            case WM_THEMECHANGED:
+            case WM_SYSCOLORCHANGE:
+                HandleSystemThemeChange();
+                return 0;
             case WM_CREATE:            OnCreate();                  return 0;
             case WM_APP+245: m_headingPending=false; Heading(); return 0;
             case WM_DRAWITEM: DrawControl(*reinterpret_cast<DRAWITEMSTRUCT*>(lp)); return TRUE;
             case WM_CTLCOLORLISTBOX:
                 if ((HWND)lp==m_sidebar.hwnd) {
-                    SetDCBrushColor((HDC)wp,RGB(238,243,250));
-                    return (LRESULT)GetStockObject(DC_BRUSH);
+                    SetBkMode((HDC)wp, TRANSPARENT);
+                    return (LRESULT)GetStockObject(HOLLOW_BRUSH);
                 }
                 return DefWindowProcW(m_hwnd,msg,wp,lp);
+            case WM_CTLCOLOREDIT: {
+                HWND hCtrl = (HWND)lp;
+                if (hCtrl == m_searchEdit) {
+                    HDC dc = (HDC)wp;
+                    SetTextColor(dc, m_palette.inputText);
+                    SetBkColor(dc, m_palette.inputBg);
+                    SetDCBrushColor(dc, m_palette.inputBg);
+                    return (LRESULT)GetStockObject(DC_BRUSH);
+                }
+                return DefWindowProcW(m_hwnd, msg, wp, lp);
+            }
             case WM_DESTROY:
                 if (m_marqueeTimerOn) KillTimer(m_hwnd, TIMER_ID_MARQUEE);
                 if (m_art) DeleteObject(m_art);
@@ -586,6 +791,14 @@ private:
             case WM_CLOSE:             OnCloseRequest();            return 0;
             case WM_SIZE:              OnSize(LOWORD(lp), HIWORD(lp)); return 0;
             case WM_SHOWWINDOW:
+                if (m_heading && wp != FALSE && !IsIconic(m_hwnd)) {
+                    // 显示窗口后客户区尺寸可能与创建时不同, 重新布局并同步壁纸配置
+                    LayoutControls();
+                    if (m_themeReady) {
+                        ConfigureWallpaper(false);
+                        InvalidateAllThemed();
+                    }
+                }
                 if (m_nowPlaying.Hwnd())
                     m_nowPlaying.OnHostVisibilityChanged(wp != FALSE && !IsIconic(m_hwnd));
                 return 0;
@@ -604,6 +817,7 @@ private:
                 if (wp == TIMER_ID_SEEK) OnTimer();
                 else if (wp == TIMER_ID_DURATION_SCAN) OnTimerDurationScan();
                 else if (wp == TIMER_ID_MARQUEE) OnMarqueeTimer();
+                else if (wp == TIMER_ID_WALLPAPER) { KillTimer(m_hwnd, TIMER_ID_WALLPAPER); OnWallpaperTimer(); }
                 else m_tray.HandleTimer(wp);
                 return 0;
             case WM_HOTKEY:            OnGlobalHotkey((int)wp);     return 0;
@@ -633,89 +847,31 @@ private:
                     if (nm->code==LVN_ITEMCHANGED && (((NMLISTVIEW*)lp)->uChanged & LVIF_STATE) && !m_headingPending) {
                         m_headingPending=true; PostMessageW(m_hwnd,WM_APP+245,0,0);
                     }
-                    if (nm->code==NM_CUSTOMDRAW) {
-                        auto d=(NMLVCUSTOMDRAW*)lp;
-                        if (d->nmcd.dwDrawStage==CDDS_PREPAINT) {
-                            return CDRF_NOTIFYITEMDRAW;
-                        }
-                        if (d->nmcd.dwDrawStage==CDDS_ITEMPREPAINT) {
-                            int row=(int)d->nmcd.dwItemSpec;
-                            bool playing=m_playlistView.IsPlayingRow(row);
-                            if (playing && !IsHighContrastActive()) d->clrText=RGB(7,90,255);
-                            return CDRF_NOTIFYSUBITEMDRAW | CDRF_NEWFONT;
-                        }
-                        if (d->nmcd.dwDrawStage==(CDDS_ITEMPREPAINT|CDDS_SUBITEM)) {
-                            int row=(int)d->nmcd.dwItemSpec;
-                            bool selected=(ListView_GetItemState(m_playlistView.Hwnd(),row,LVIS_SELECTED)&LVIS_SELECTED)!=0;
-                            bool hc=IsHighContrastActive();
-                            if (d->iSubItem==0 && m_playlistView.IsPausedRow(row)) {
-                                RECT rc{};
-                                if (ListView_GetSubItemRect(m_playlistView.Hwnd(),row,0,LVIR_BOUNDS,&rc)) {
-                                    // 子项 0 的 rect 是整行范围, 首列宽度由序号列列宽决定
-                                    rc.right=rc.left+ListView_GetColumnWidth(m_playlistView.Hwnd(),0);
-                                    FillRect(d->nmcd.hdc,&rc,
-                                        GetSysColorBrush(selected?COLOR_HIGHLIGHT:COLOR_WINDOW));
-                                    COLORREF color=selected?GetSysColor(COLOR_HIGHLIGHTTEXT)
-                                        :(hc?GetSysColor(COLOR_WINDOWTEXT):RGB(7,90,255));
-                                    DrawPauseBars(d->nmcd.hdc,rc,color,3,12,4);
-                                }
-                                return CDRF_SKIPDEFAULT;
-                            }
-                            if (d->iSubItem>=1 && d->iSubItem<=3) {
-                                bool playing=m_playlistView.IsPlayingRow(row);
-                                COLORREF bk=selected?GetSysColor(COLOR_HIGHLIGHT):GetSysColor(COLOR_WINDOW);
-                                COLORREF tx=selected?GetSysColor(COLOR_HIGHLIGHTTEXT)
-                                    :(playing&&!hc?RGB(7,90,255):GetSysColor(COLOR_WINDOWTEXT));
-                                if (m_playlistView.DrawMarqueeCell(d->nmcd.hdc,row,d->iSubItem,bk,tx))
-                                    return CDRF_SKIPDEFAULT;
-                            }
-                            return CDRF_DODEFAULT;
-                        }
-                    }
                 }
                 return m_playlistView.HandleNotify(lp);
             }
             case WM_CTLCOLORSTATIC: {
                 HWND hCtrl = (HWND)lp;
-                if (hCtrl==m_heading || hCtrl==m_count) {
-                    SetBkColor((HDC)wp,RGB(255,255,255));
-                    SetTextColor((HDC)wp,hCtrl==m_heading?RGB(20,23,28):RGB(88,98,117));
-                    return (LRESULT)GetStockObject(WHITE_BRUSH);
-                }
-                if (hCtrl == m_staticVolPct && m_nowPlayingActive) {
-                    HDC hdc = (HDC)wp;
-                    SetDCBrushColor(hdc, RGB(44, 49, 64));
-                    SetBkColor(hdc, RGB(44, 49, 64));
-                    SetTextColor(hdc, RGB(240, 244, 252));
-                    return (LRESULT)GetStockObject(DC_BRUSH);
-                }
-                if ((hCtrl == m_staticTime || hCtrl == m_endTime) && m_nowPlayingActive) {
-                    HDC hdc = (HDC)wp;
-                    SetDCBrushColor(hdc, RGB(40, 45, 60));
-                    SetBkColor(hdc, RGB(40, 45, 60));
-                    SetTextColor(hdc, RGB(234, 240, 250));
-                    return (LRESULT)GetStockObject(DC_BRUSH);
-                }
-                if (hCtrl == m_staticVolPct ||
-                    hCtrl == m_endTime || hCtrl == m_staticTime ||
-                    hCtrl == m_staticSong || hCtrl == m_staticArtist) {
-                    HDC hdc = (HDC)wp;
-                    SetDCBrushColor(hdc, RGB(249, 250, 252));
-                    SetBkColor(hdc, RGB(249, 250, 252));
-                    if (hCtrl == m_staticSong) SetTextColor(hdc, RGB(20, 23, 28));
-                    else if (hCtrl == m_staticArtist) SetTextColor(hdc, RGB(88, 98, 117));
+                HDC hdc = (HDC)wp;
+                if (hCtrl == m_staticTime || hCtrl == m_endTime ||
+                    hCtrl == m_staticSong || hCtrl == m_staticArtist || hCtrl == m_staticVolPct) {
+                    if (m_nowPlayingActive) {
+                        COLORREF bg = (hCtrl == m_staticVolPct) ? RGB(44, 49, 64) : RGB(40, 45, 60);
+                        SetDCBrushColor(hdc, bg);
+                        SetBkColor(hdc, bg);
+                        SetTextColor(hdc, m_palette.highContrast ? GetSysColor(COLOR_WINDOWTEXT)
+                                                                  : RGB(234, 240, 250));
+                    } else {
+                        SetDCBrushColor(hdc, m_palette.barBg);
+                        SetBkColor(hdc, m_palette.barBg);
+                        if (hCtrl == m_staticArtist) SetTextColor(hdc, m_palette.barSubText);
+                        else SetTextColor(hdc, m_palette.barText);
+                    }
                     return (LRESULT)GetStockObject(DC_BRUSH);
                 }
                 return DefWindowProcW(m_hwnd, msg, wp, lp);
             }
             case WM_CTLCOLORBTN: {
-                // 「词」按钮灰度差异化: 关闭时灰字, 开启时黑字
-                if ((HWND)lp == m_btnLyrics) {
-                    HDC hdc = (HDC)wp;
-                    SetTextColor(hdc, m_settings.lyricsShow ? RGB(0, 0, 0) : RGB(150, 150, 150));
-                    SetBkMode(hdc, TRANSPARENT);
-                    return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
-                }
                 return DefWindowProcW(m_hwnd, msg, wp, lp);
             }
             default:
@@ -813,6 +969,7 @@ private:
         m_sidebar.Reload(m_source);
         Heading();
         LayoutControls();
+        ApplyRuntimePrefs(m_appliedPrefs, L"", false);
 
         RegisterHotKeys();
         m_tray.Add();
@@ -909,6 +1066,7 @@ private:
         AppendMenuW(m_settingsMenu, MF_SEPARATOR, 0, NULL);
         AppendMenuW(m_settingsMenu, MF_STRING, ID_SETTINGS_ABOUT, L"关于...");
         AppendMenuW(bar, MF_POPUP, (UINT_PTR)m_settingsMenu, L"设置(&S)");
+        AppendMenuW(bar, MF_STRING, ID_SETTINGS_PERSONALIZE, L"个性化(&P)...");
 
         m_mainMenu=bar;
     }
@@ -945,6 +1103,8 @@ private:
         m_heading=label(m_titleFont);
         m_count=label(m_hFont);
         m_endTime=label(m_hFont);
+        SetWindowSubclass(m_heading, &MainWindow::TopLabelProc, 21, (DWORD_PTR)this);
+        SetWindowSubclass(m_count, &MainWindow::TopLabelProc, 22, (DWORD_PTR)this);
         m_gear=NewButton(L"⚙",1031);
         m_find=NewButton(L"⚲",1032);
         m_nav=NewButton(L"☰",1033);
@@ -954,6 +1114,7 @@ private:
         m_searchEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_LEFT,
             0, 0, 0, 0, m_hwnd, (HMENU)IDC_SEARCH_EDIT, m_hInst, NULL);
+        DialogUi::AttachEdit(m_searchEdit);
 
         m_btnMode = CreateWindowExW(0, L"BUTTON", L"顺序播放",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
@@ -1052,8 +1213,8 @@ private:
         };
         tip(m_find,L"搜索音乐 (Ctrl+F)");
         tip(m_nav,L"展开或收起歌单栏");
-        tip(m_gear,L"文件和设置 (Alt+F / Alt+S)");
-        tip(m_cover,L"打开正在播放");
+        tip(m_gear,L"文件、设置与个性化 (Alt+F / Alt+S / Alt+P)");
+        tip(m_cover,L"打开/收起正在播放");
         m_modeTipText=L"顺序播放";
         tip(m_btnMode,m_modeTipText.c_str());
         tip(m_btnPrev,L"上一首");
@@ -1081,9 +1242,7 @@ private:
         auto& data = m_store.Data();
         auto p = data.List(m_source);
         const std::wstring& name=p?p->name:data.libraryName;
-        wchar_t previous[102]{};
-        GetWindowTextW(m_heading,previous,102);
-        if (name!=previous) {
+        if (name != m_headingText) {
             SetWindowTextW(m_heading,name.c_str());
             LayoutControls();
             InvalidateRect(m_heading,nullptr,TRUE);
@@ -1117,7 +1276,10 @@ private:
         int top=compact?62:80, panel=compact?72:84, y=h-panel;
         m_barTop = y; m_barHeight = panel;
         auto place=[](HWND item,int x,int y,int w,int h,bool show=true) {
-            SetWindowPos(item,nullptr,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE|(show?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
+            // 布局期间先不重绘, 所有窗口移动到位后统一整窗刷新,
+            // 避免中途出现尚未绘制内容的白色窗口区域。
+            SetWindowPos(item,nullptr,x,y,w,h,
+                         SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOREDRAW|(show?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
         };
         if (m_nowPlayingActive) {
             place(m_sidebar.hwnd,0,0,0,0,false);
@@ -1152,9 +1314,8 @@ private:
             if (!headingFont) headingFont=m_titleFont;
             HGDIOBJ old=headingFont?SelectObject(dc,headingFont):nullptr;
             SIZE titleSize{};
-            wchar_t title[512]{};
-            int titleLen=GetWindowTextW(m_heading,title,512);
-            if (titleLen>0) GetTextExtentPoint32W(dc,title,titleLen,&titleSize);
+            int titleLen = (int)m_headingText.size();
+            if (titleLen > 0) GetTextExtentPoint32W(dc, m_headingText.c_str(), titleLen, &titleSize);
             if (old) SelectObject(dc,old);
             ReleaseDC(m_hwnd,dc);
             int maxTitleWidth=std::max(0,(w-55-searchWidth-x)/2);
@@ -1165,14 +1326,13 @@ private:
             place(m_find,w-55-searchWidth,(top-40)/2,40,40,!search);
             place(m_searchEdit,w-55-searchWidth,(top-30)/2,searchWidth,30,search);
             m_playlistView.Layout(left+10,top,w-left-20,y-top-5);
-            ShowWindow(m_playlistView.Hwnd(), m_playlistView.Visible().empty() ? SW_HIDE : SW_SHOWNA);
-            place(m_empty,(left+w)/2-78,(top+y)/2,156,38,m_playlistView.Visible().empty());
+            bool listVisible = !m_playlistView.Visible().empty();
+            SetWindowPos(m_playlistView.Hwnd(),nullptr,0,0,0,0,
+                         SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOREDRAW|
+                         (listVisible?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
+            place(m_empty,(left+w)/2-78,(top+y)/2,156,38,!listVisible);
             BringWindowToTop(m_empty);
-            if (narrow && m_openSide) {
-                BringWindowToTop(m_sidebar.hwnd);
-                // 侧栏在隐藏状态下调整过大小，显示时需要整窗擦除重绘，避免只画出顶部条目区域
-                RedrawWindow(m_sidebar.hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN);
-            }
+            if (narrow && m_openSide) BringWindowToTop(m_sidebar.hwnd);
         }
         int mid=y+panel/2, cover=compact?36:48;
         place(m_cover,12,mid-cover/2,cover,cover);
@@ -1199,15 +1359,178 @@ private:
         if (m_nowPlayingActive || m_lastPageActive) InvalidateBottomBar();
         m_lastPageActive = m_nowPlayingActive;
         InvalidateRect(m_hwnd,nullptr,TRUE);
+        if (m_themeReady) {
+            ConfigureWallpaper(true);
+            // 侧栏折叠/展开等布局变化会移动、缩放并显示/隐藏多个子窗口;
+            // 仅失效父窗口会让列表空白区、侧栏等暂时露出白底, 这里同步整窗重绘一次。
+            if (m_playlistView.Hwnd()) m_playlistView.RefreshAppearance();
+            if (m_sidebar.hwnd) m_sidebar.RefreshAppearance();
+            InvalidateBottomBar();
+            RedrawWindow(m_hwnd,nullptr,nullptr,
+                         RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|RDW_UPDATENOW);
+        }
+    }
+
+    bool WallpaperShown() const {
+        if (m_nowPlayingActive || m_palette.highContrast) return false;
+        if (!m_runtimePrefs.wallpaperEnabled || m_runtimePrefs.wallpaperFile.empty()) return false;
+        return m_wallpaper.Active();
+    }
+
+    std::wstring ResolveWallpaperSource(const Theme::Prefs& prefs,
+                                        const std::wstring& overrideAbs) const {
+        if (!prefs.wallpaperEnabled || prefs.wallpaperFile.empty() || m_palette.highContrast)
+            return L"";
+        if (!overrideAbs.empty()) return overrideAbs;
+        return Wallpaper::ResourcePath(prefs.wallpaperFile);
+    }
+
+    void ConfigureWallpaper(bool debounce) {
+        RECT rc{};
+        GetClientRect(m_hwnd, &rc);
+        if (rc.right <= 0 || rc.bottom <= 0) return;
+        int panel = m_barHeight > 0 ? m_barHeight : (rc.right <= 900 ? 72 : 84);
+        Wallpaper::Config cfg;
+        cfg.sourcePath = ResolveWallpaperSource(m_runtimePrefs, m_previewSourceAbs);
+        cfg.visible = m_runtimePrefs.wallpaperVisible;
+        cfg.blur = m_runtimePrefs.wallpaperBlur;
+        cfg.coverBar = m_runtimePrefs.wallpaperBar;
+        cfg.dark = m_palette.dark;
+        cfg.highContrast = m_palette.highContrast;
+        cfg.baseBg = m_palette.windowBg;
+        cfg.barBg = m_palette.barBg;
+        cfg.clientW = rc.right;
+        cfg.clientH = rc.bottom;
+        cfg.barHeight = panel;
+        m_wallpaper.Configure(cfg);
+        KillTimer(m_hwnd, TIMER_ID_WALLPAPER);
+        if (m_nowPlayingActive) {
+            m_wallpaper.ReleaseCaches();
+            return;
+        }
+        if (!m_wallpaper.Active() || !m_wallpaper.NeedsRebuild()) return;
+        if (!debounce) {
+            m_wallpaper.Rebuild();
+        } else {
+            SetTimer(m_hwnd, TIMER_ID_WALLPAPER, 80, nullptr);
+        }
+    }
+
+    void OnWallpaperTimer() {
+        if (m_nowPlayingActive) return;
+        m_wallpaper.Rebuild();
+        InvalidateAllThemed();
+    }
+
+    void InvalidateAllThemed() {
+        if (m_playlistView.Hwnd()) m_playlistView.RefreshAppearance();
+        if (m_sidebar.hwnd) m_sidebar.RefreshAppearance();
+        if (m_themeReady) InvalidateBottomBar();
+        RedrawWindow(m_hwnd, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    }
+
+    void HandleSystemThemeChange() {
+        if (!m_themeReady) return;
+        bool sd = Theme::SystemDarkMode() != 0;
+        bool hc = Theme::HighContrastActive();
+        if (sd == m_systemDark && hc == m_hc) return;
+        m_systemDark = sd;
+        m_hc = hc;
+        ApplyRuntimePrefs(m_runtimePrefs, m_previewSourceAbs, false);
     }
 
     bool DrawBarBackground(HDC dc, HWND child, int w, int h) {
-        if (!m_nowPlayingActive || !child || w<=0 || h<=0 || !m_nowPlaying.Hwnd()) return false;
+        if (!child || w <= 0 || h <= 0) return false;
         RECT wr{};
-        if (!GetWindowRect(child,&wr)) return false;
-        POINT pt{wr.left,wr.top};
-        ScreenToClient(m_hwnd,&pt);
-        return m_nowPlaying.FillBarBackground(dc,0,0,pt.x,pt.y-m_barTop,w,h);
+        if (!GetWindowRect(child, &wr)) return false;
+        POINT pt{wr.left, wr.top};
+        ScreenToClient(m_hwnd, &pt);
+        if (m_nowPlayingActive && m_nowPlaying.Hwnd())
+            return m_nowPlaying.FillBarBackground(dc, 0, 0, pt.x, pt.y - m_barTop, w, h);
+        if (WallpaperShown() && m_runtimePrefs.wallpaperBar && m_wallpaper.PaintRegion(dc, 0, 0, w, h, pt.x, pt.y))
+            return true;
+        RECT rc{0, 0, w, h};
+        FillSolid(dc, rc, m_palette.barBg);
+        return true;
+    }
+
+    bool DrawTopBackground(HDC dc, HWND child, int w, int h) {
+        if (!child || w <= 0 || h <= 0) return false;
+        RECT wr{};
+        if (!GetWindowRect(child, &wr)) return false;
+        POINT pt{wr.left, wr.top};
+        ScreenToClient(m_hwnd, &pt);
+        if (WallpaperShown() && m_wallpaper.PaintRegion(dc, 0, 0, w, h, pt.x, pt.y))
+            return true;
+        RECT rc{0, 0, w, h};
+        FillSolid(dc, rc, m_palette.topBg);
+        return true;
+    }
+
+    void PaintMainBackground(HDC dc) {
+        if (!dc) return;
+        RECT rc{};
+        GetClientRect(m_hwnd, &rc);
+        int w = rc.right, h = rc.bottom;
+        if (w <= 0 || h <= 0) return;
+        RECT all{0, 0, w, h};
+        FillSolid(dc, all, m_palette.windowBg);
+        int panel = m_barHeight > 0 ? m_barHeight : (w <= 900 ? 72 : 84);
+        int barTop = h - panel;
+        if (m_nowPlayingActive) {
+            bool filled = false;
+            if (m_nowPlaying.Hwnd())
+                filled = m_nowPlaying.FillBarBackground(dc, 0, barTop, 0, 0, w, panel);
+            if (!filled) {
+                RECT bar{0, barTop, w, h};
+                FillSolid(dc, bar, m_palette.barBg);
+            }
+            RECT line{0, barTop, w, barTop + 1};
+            FillSolid(dc, line, m_palette.barBorder);
+            return;
+        }
+        bool wp = WallpaperShown();
+        bool painted = false;
+        if (wp) {
+            if (m_runtimePrefs.wallpaperBar)
+                painted = m_wallpaper.PaintRegion(dc, 0, 0, w, h, 0, 0);
+            else
+                painted = m_wallpaper.PaintRegion(dc, 0, 0, w, barTop, 0, 0);
+        }
+        if (!(painted && m_runtimePrefs.wallpaperBar)) {
+            RECT bar{0, barTop, w, h};
+            FillSolid(dc, bar, m_palette.barBg);
+        }
+        if (!(painted && wp)) {
+            int topH = (w <= 900 ? 62 : 80);
+            RECT top{0, 0, w, std::min(topH, barTop)};
+            FillSolid(dc, top, m_palette.topBg);
+        }
+        RECT line{0, barTop, w, barTop + 1};
+        FillSolid(dc, line, m_palette.barBorder);
+    }
+
+    void ApplyRuntimePrefs(const Theme::Prefs& prefs, const std::wstring& sourceOverride,
+                           bool debounceWallpaper) {
+        m_runtimePrefs = prefs;
+        m_previewSourceAbs = sourceOverride;
+        m_systemDark = Theme::SystemDarkMode() != 0;
+        m_hc = Theme::HighContrastActive();
+        Theme::SetCurrentRuntime(prefs, m_systemDark, m_hc);
+        m_palette = Theme::Current();
+        m_themeReady = true;
+        ConfigureWallpaper(debounceWallpaper);
+        bool wp = WallpaperShown();
+        auto painter = [this](HDC dc, int dx, int dy, int w, int h, int cx, int cy) -> bool {
+            if (!WallpaperShown()) return false;
+            return m_wallpaper.PaintRegion(dc, dx, dy, w, h, cx, cy);
+        };
+        if (m_playlistView.Hwnd()) m_playlistView.SetAppearance(m_palette, wp, painter);
+        if (m_sidebar.hwnd) m_sidebar.SetAppearance(m_palette, wp, painter);
+        m_nowPlaying.SetAccent(Theme::Blend(m_palette.accent, RGB(255, 255, 255), 0.35));
+        InvalidateAllThemed();
+        Theme::NotifyDialogs();
     }
 
     void InvalidateBottomBar() {
@@ -1232,31 +1555,59 @@ private:
         SelectObject(dc,GetStockObject(DC_BRUSH));
         SelectObject(dc,GetStockObject(NULL_PEN));
         SetBkMode(dc,TRANSPARENT);
-        bool darkBar = m_nowPlayingActive && DrawBarBackground(dc,b,rc.right-rc.left,rc.bottom-rc.top);
-        if (!darkBar) {
-            SetDCBrushColor(dc,d.itemState&ODS_SELECTED?RGB(215,229,250):RGB(249,250,252));
-            FillRect(dc,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
-        } else if (d.itemState&ODS_SELECTED) {
-            if (EnsureMainGdiplus()) {
-                Gdiplus::Graphics g(dc);
-                Gdiplus::SolidBrush ov(Gdiplus::Color(40,255,255,255));
-                g.FillRectangle(&ov, (Gdiplus::REAL)rc.left, (Gdiplus::REAL)rc.top,
-                                (Gdiplus::REAL)(rc.right - rc.left),
-                                (Gdiplus::REAL)(rc.bottom - rc.top));
+        bool isTop = b==m_nav || b==m_find || b==m_gear;
+        bool disabled = (d.itemState & ODS_DISABLED) != 0;
+        bool selected = (d.itemState & ODS_SELECTED) != 0;
+
+        if (b == m_empty) {
+            RECT r = rc;
+            InflateRect(&r, 2, 2);
+            COLORREF bg = disabled ? m_palette.buttonDisabledBg
+                                   : (selected ? m_palette.accentPressed : m_palette.accent);
+            COLORREF fg = disabled ? m_palette.buttonDisabledText : m_palette.accentText;
+            HBRUSH br = CreateSolidBrush(bg);
+            HPEN pen = CreatePen(PS_SOLID, 1, bg);
+            HGDIOBJ ob = SelectObject(dc, br);
+            HGDIOBJ op = SelectObject(dc, pen);
+            RoundRect(dc, r.left, r.top, r.right, r.bottom, 10, 10);
+            SelectObject(dc, ob);
+            SelectObject(dc, op);
+            DeleteObject(br);
+            DeleteObject(pen);
+            wchar_t buf[100]{};
+            GetWindowTextW(b, buf, 100);
+            SelectObject(dc, m_hFont);
+            SetTextColor(dc, fg);
+            DrawTextW(dc, buf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            RestoreDC(dc, state);
+            return;
+        }
+
+        if (isTop) {
+            DrawTopBackground(dc, b, rc.right - rc.left, rc.bottom - rc.top);
+            if (selected) Theme::AlphaFillRect(dc, rc, m_palette.text, m_palette.dark ? 46 : 32);
+        } else {
+            bool bgPainted = DrawBarBackground(dc, b, rc.right - rc.left, rc.bottom - rc.top);
+            if (!bgPainted) FillSolid(dc, rc, m_palette.barBg);
+            if (selected) {
+                if (m_nowPlayingActive) Theme::AlphaFillRect(dc, rc, RGB(255, 255, 255), 40);
+                else Theme::AlphaFillRect(dc, rc, m_palette.barSelBg, 90);
             }
         }
         wchar_t buf[100]{};
         GetWindowTextW(b,buf,100);
         std::wstring label=buf;
         SelectObject(dc,m_iconFont);
-        bool hcBar = darkBar && IsHighContrastActive();
-        COLORREF fg = d.itemState&ODS_DISABLED ? RGB(149,155,167)
-                                               : (dc == nullptr ? RGB(24,33,48)
-                                                  : (darkBar ? (hcBar?GetSysColor(COLOR_WINDOWTEXT):RGB(236,242,252))
-                                                             : RGB(24,33,48)));
+        COLORREF fg;
+        if (disabled) fg = m_palette.textDisabled;
+        else if (isTop) fg = m_palette.text;
+        else if (m_nowPlayingActive) fg = m_palette.highContrast ? GetSysColor(COLOR_WINDOWTEXT) : RGB(236,242,252);
+        else fg = m_palette.barText;
         SetTextColor(dc,fg);
         if (b==m_find) {
-            HPEN pen=CreatePen(PS_SOLID,2,RGB(35,51,73));
+            COLORREF penCol = disabled ? m_palette.textDisabled : m_palette.text;
+            SelectObject(dc, GetStockObject(NULL_BRUSH));
+            HPEN pen=CreatePen(PS_SOLID,2,penCol);
             SelectObject(dc,pen);
             Ellipse(dc,10,9,26,25);
             MoveToEx(dc,23,23,nullptr);
@@ -1266,10 +1617,10 @@ private:
             label.clear();
         } else if (b==m_btnPlay || b==m_cover) {
             InflateRect(&rc,-2,-2);
-            COLORREF circleColor = b==m_cover ? RGB(222,235,255) : RGB(7,90,255);
+            COLORREF circleColor = b==m_cover ? m_palette.accentSoft : m_palette.accent;
             bool artDrawn = b==m_cover && FillCoverArtAntiAliased(dc,rc,m_art);
             if (!artDrawn) FillCircleAntiAliased(dc,rc,circleColor);
-            SetTextColor(dc,b==m_cover?RGB(7,90,255):RGB(255,255,255));
+            SetTextColor(dc, b==m_cover ? m_palette.accentOnSurface : m_palette.accentText);
             label=b==m_cover? L"♫" : m_audio.IsPlaying()&&!m_audio.IsFading()? L"" : L"▶";
             if (artDrawn) label.clear();
         } else if (b==m_btnMode) label=m_playback.Mode()==PlayMode::Sequential?L"≡":m_playback.Mode()==PlayMode::Shuffle?L"⤨":L"↻¹";
@@ -1277,16 +1628,21 @@ private:
         else if (b==m_btnLocate) label=L"◎";
         else if (b==m_btnPrev) label=L"Ⅰ◀";
         else if (b==m_btnNext) label=L"▶Ⅰ";
-        else if (b==m_btnLyrics && m_settings.lyricsShow)
-            SetTextColor(dc, darkBar?(hcBar?GetSysColor(COLOR_HOTLIGHT):RGB(130,182,255)):RGB(7,90,255));
-        else if (b==m_empty) SelectObject(dc,m_hFont);
+        else if (b==m_btnLyrics && m_settings.lyricsShow) {
+            COLORREF c = m_palette.accentOnSurface;
+            if (m_nowPlayingActive)
+                c = m_palette.highContrast ? GetSysColor(COLOR_HOTLIGHT)
+                                           : Theme::Blend(m_palette.accent, RGB(255, 255, 255), 0.35);
+            SetTextColor(dc, c);
+        }
         DrawTextW(dc,label.c_str(),-1,&rc,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
         if (b==m_btnPlay && m_audio.IsPlaying() && !m_audio.IsFading())
-            DrawPauseBars(dc,rc,RGB(255,255,255),4,14,4);
+            DrawPauseBars(dc,rc,m_palette.accentText,4,14,4);
         bool bottomBarButton = b==m_cover || b==m_btnMode || b==m_btnPrev || b==m_btnPlay ||
                                b==m_btnNext || b==m_btnRestart || b==m_btnLocate ||
-                               b==m_btnLyrics || b==m_btnMute || b==m_more;
-        if ((d.itemState&ODS_FOCUS) && !bottomBarButton && b!=m_gear) DrawFocusRect(dc,&rc);
+                               b==m_btnLyrics || b==m_btnMute || b==m_more ||
+                               b==m_nav || b==m_find || b==m_gear;
+        if ((d.itemState&ODS_FOCUS) && !bottomBarButton) DrawFocusRect(dc,&rc);
         RestoreDC(dc,state);
     }
 
@@ -1336,10 +1692,11 @@ private:
         SendMessageW(m_searchEdit,EM_SETSEL,0,-1);
     }
     void ShowCommands(int group=-1) {
+        if (group == 2) { ShowPersonalization(); return; }
         RECT r{};
         GetWindowRect(m_gear,&r);
         auto menu=group<0?m_mainMenu:GetSubMenu(m_mainMenu,group);
-        TrackPopupMenu(menu,TPM_RIGHTALIGN,r.right,r.bottom,0,m_hwnd,nullptr);
+        if (menu) TrackPopupMenu(menu,TPM_RIGHTALIGN,r.right,r.bottom,0,m_hwnd,nullptr);
     }
     void More() {
         HMENU menu=CreatePopupMenu();
@@ -1362,8 +1719,9 @@ public:
         if (h!=m_hwnd && GetParent(h)!=m_hwnd) return false;
         bool ctrl=GetKeyState(VK_CONTROL)<0;
         auto key=msg.wParam;
-        if (msg.message==WM_SYSKEYDOWN && (key=='F'||key=='S')) {
-            ShowCommands(key=='F'?0:1);
+        if (msg.message==WM_SYSKEYDOWN && (key=='F'||key=='S'||key=='P')) {
+            if (key=='P') ShowPersonalization();
+            else ShowCommands(key=='F'?0:1);
             return true;
         }
         if (ctrl && key=='Z' && h==m_empty) { UndoRemove(); return true; }
@@ -1478,6 +1836,9 @@ private:
                 case ID_SETTINGS_ABOUT:
                     ShowAboutWindow();
                     break;
+                case ID_SETTINGS_PERSONALIZE:
+                    ShowPersonalization();
+                    break;
                 case ID_PLAY_SEQUENTIAL:
                     m_playback.SetMode(PlayMode::Sequential);
                     UpdateModeUI();
@@ -1537,7 +1898,10 @@ private:
                     LayoutControls();
                 }
                 else if (hCtrl==m_more) More();
-                else if (hCtrl==m_cover) EnterNowPlaying();
+                else if (hCtrl==m_cover) {
+                    if (m_nowPlayingActive) ExitNowPlaying();
+                    else EnterNowPlaying();
+                }
                 else if (hCtrl==m_empty) {
                     if (!m_playlistView.FilterQuery().empty()) SetWindowTextW(m_searchEdit,L"");
                     else if (m_source) Browse(0);
@@ -1806,6 +2170,9 @@ private:
     // ---- NowPlayingViewListener ----
     void OnNowPlayingBack() override { ExitNowPlaying(); }
     void OnNowPlayingTogglePlayback() override { TogglePlayback(); }
+    void OnNowPlayingToggleTranslation() override {
+        m_lyricsCtl.OnTranslationChanged(!m_lyricsCtl.ShowTranslation());
+    }
 
     void UpdateNowPlayingLyrics() {
         if (!m_nowPlaying.Hwnd()) return;
@@ -1833,6 +2200,10 @@ private:
         if (m_nowPlaying.Hwnd()) {
             m_nowPlaying.SetVisible(false);
             m_nowPlaying.OnHostVisibilityChanged(IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd));
+        }
+        if (m_themeReady) {
+            ConfigureWallpaper(false);
+            InvalidateAllThemed();
         }
         if (restoreFocus) {
             HWND target = m_returnFocus;
@@ -1868,16 +2239,23 @@ private:
         int visible = FindInView(path);
 
         double len = m_audio.GetLength();
-        std::wstring meta = m_audio.GetFormattedMetadata();
-
-        std::wstring artist, title;
-        size_t dash = meta.find(L" - ");
-        if (dash != std::wstring::npos) {
-            artist = meta.substr(0, dash);
-            title  = meta.substr(dash + 3);
+        MetadataParser::TrackTags fileTags;
+        MetadataParser::ParseFileTags(path, fileTags);
+        std::wstring artist = Utf8OrAnsiToWide(fileTags.artist);
+        std::wstring title = Utf8OrAnsiToWide(fileTags.title);
+        std::wstring album = Utf8OrAnsiToWide(fileTags.album);
+        if (title.empty() && artist.empty()) {
+            std::wstring meta = m_audio.GetFormattedMetadata();
+            size_t dash = meta.find(L" - ");
+            if (dash != std::wstring::npos) {
+                artist = meta.substr(0, dash);
+                title  = meta.substr(dash + 3);
+            } else {
+                title = meta;
+            }
         }
 
-        if (visible >= 0) m_playlist.UpdateMetadata(visible, artist, title, L"", len);
+        if (visible >= 0) m_playlist.UpdateMetadata(visible, artist, title, album, len);
         // 播放已知时长, 写入缓存供下次启动直接恢复
         if (len > 0)
             m_durationCache.Put(path, len);
@@ -2468,6 +2846,69 @@ private:
         ::ShowStatsWindow(m_hInst, m_hwnd, data);
     }
 
+    Theme::Prefs PrefsFromSettings() const {
+        Theme::Prefs p;
+        p.mode = std::clamp(m_settings.themeMode, 0, 2);
+        p.accentPreset = std::clamp(m_settings.accentPreset, 0, 4);
+        p.accentCustom = m_settings.accentCustom;
+        p.wallpaperFile = m_settings.wallpaperFile;
+        p.wallpaperEnabled = m_settings.wallpaperEnabled;
+        p.wallpaperVisible = std::clamp(m_settings.wallpaperVisible, 0, 100);
+        p.wallpaperBlur = std::clamp(m_settings.wallpaperBlur, 0, 100);
+        p.wallpaperBar = m_settings.wallpaperBar;
+        return p;
+    }
+
+    void WritePrefsToSettings(const Theme::Prefs& p) {
+        m_settings.themeMode = p.mode;
+        m_settings.accentPreset = p.accentPreset;
+        m_settings.accentCustom = p.accentCustom;
+        m_settings.wallpaperFile = p.wallpaperFile;
+        m_settings.wallpaperEnabled = p.wallpaperEnabled;
+        m_settings.wallpaperVisible = p.wallpaperVisible;
+        m_settings.wallpaperBlur = p.wallpaperBlur;
+        m_settings.wallpaperBar = p.wallpaperBar;
+    }
+
+    bool CommitPersonalization(const Theme::Prefs& draft, const std::wstring& stagedFile,
+                               const std::wstring& relName, std::wstring& error) {
+        std::wstring dataDir = GetDataDirectory();
+        std::wstring keep;
+        if (!draft.wallpaperFile.empty()) {
+            if (!Wallpaper::IsValidResourceName(draft.wallpaperFile)) {
+                error = L"壁纸资源名无效";
+                return false;
+            }
+            if (draft.wallpaperFile == relName && !stagedFile.empty()) {
+                if (!Wallpaper::CommitImport(stagedFile, dataDir, relName, error))
+                    return false;
+            }
+            keep = draft.wallpaperFile;
+        }
+        Wallpaper::CleanupUnused(dataDir, keep);
+        m_appliedPrefs = draft;
+        if (m_appliedPrefs.wallpaperFile.empty()) m_appliedPrefs.wallpaperEnabled = false;
+        WritePrefsToSettings(m_appliedPrefs);
+        m_settings.Save(DataFile(L"settings"));
+        ApplyRuntimePrefs(m_appliedPrefs, L"", false);
+        return true;
+    }
+
+    void ShowPersonalization() {
+        PersonalizeCallbacks cb;
+        cb.onPreview = [this](const Theme::Prefs& draft, const std::wstring& sourceOverride) {
+            ApplyRuntimePrefs(draft, sourceOverride, true);
+        };
+        cb.onApply = [this](const Theme::Prefs& draft, const std::wstring& stagedFile,
+                            const std::wstring& relName, std::wstring& error) -> bool {
+            return CommitPersonalization(draft, stagedFile, relName, error);
+        };
+        cb.onCancel = [this]() {
+            ApplyRuntimePrefs(m_appliedPrefs, L"", false);
+        };
+        ::ShowPersonalizationDialog(m_hInst, m_hwnd, m_appliedPrefs, cb);
+    }
+
     void StartListening() {
         if (!m_listening) {
             m_listening = true;
@@ -2542,21 +2983,29 @@ private:
 
 
     void VolumeHint() {
+        if (!m_staticVolPct) return;
         RECT r{};
         SendMessageW(m_sliderVol,TBM_GETTHUMBRECT,0,(LPARAM)&r);
         POINT pt{};
         GetCursorPos(&pt);
         ScreenToClient(m_sliderVol,&pt);
         if (!PtInRect(&r,pt) && GetCapture()!=m_sliderVol) {
-            ShowWindow(m_staticVolPct,SW_HIDE);
+            if (IsWindowVisible(m_staticVolPct)) ShowWindow(m_staticVolPct,SW_HIDE);
             return;
         }
         POINT pos{(r.left+r.right)/2-24,-24};
         MapWindowPoints(m_sliderVol,m_hwnd,&pos,1);
         RECT rc{};
         GetClientRect(m_hwnd,&rc);
-        SetWindowPos(m_staticVolPct,HWND_TOP,std::min((int)pos.x,(int)rc.right-50),pos.y,
-                     48,23,SWP_SHOWWINDOW|SWP_NOACTIVATE);
+        int x=std::min((int)pos.x,(int)rc.right-50), y=(int)pos.y;
+        RECT cur{};
+        GetWindowRect(m_staticVolPct,&cur);
+        POINT curPt{cur.left,cur.top};
+        ScreenToClient(m_hwnd,&curPt);
+        bool same = IsWindowVisible(m_staticVolPct) && curPt.x==x && curPt.y==y &&
+                    cur.right-cur.left==48 && cur.bottom-cur.top==23;
+        if (!same)
+            SetWindowPos(m_staticVolPct,HWND_TOP,x,y,48,23,SWP_SHOWWINDOW|SWP_NOACTIVATE);
     }
 
     void UpdateVolLabel() {
@@ -2695,6 +3144,7 @@ private:
     
     void SaveSettings() {
         SaveHotkeyBindings();
+        WritePrefsToSettings(m_appliedPrefs);
         m_settings.playMode = (int)m_playback.Mode();
         m_settings.playSpeed = m_audio.GetSpeed();
         m_settings.Save(DataFile(L"settings"));
@@ -2706,6 +3156,8 @@ private:
         m_audio.SetBalanceEnabled(m_settings.balanceEnabled);
         m_playback.SetMode(static_cast<PlayMode>(m_settings.playMode));
         m_audio.SetSpeed(m_settings.playSpeed);
+        m_appliedPrefs = PrefsFromSettings();
+        m_runtimePrefs = m_appliedPrefs;
     }
 
 
@@ -2855,6 +3307,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
         if (win.FilterKey(msg)) continue;
+        HWND root = msg.hwnd ? GetAncestor(msg.hwnd, GA_ROOT) : nullptr;
+        if (root && GetPropW(root, L"MusicPlayerThemedDialog")) {
+            if (DialogUi::FilterDialogKey(root, msg)) continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

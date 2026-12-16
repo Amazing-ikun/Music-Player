@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #pragma once
 #include <windows.h>
+#include <commctrl.h>
+#include <functional>
 #include <string>
 #include <vector>
+#include "Theme.h"
 
 class PlaylistManager;
 
@@ -38,6 +41,12 @@ public:
     void SetFont(HFONT font);
     void Layout(int x, int y, int w, int h);
     HWND Hwnd() const { return m_lv; }
+
+    // 主题与壁纸外观: 壁纸回调参数为 (dc, dstX, dstY, w, h, mainClientX, mainClientY)
+    using WallpaperPainter = std::function<bool(HDC, int, int, int, int, int, int)>;
+    void SetAppearance(const Theme::Palette& palette, bool wallpaper,
+                       WallpaperPainter painter);
+    void RefreshAppearance();
 
     // 处理 WM_NOTIFY; 返回应由父窗口返回的通知结果 (通常为 0)
     LRESULT HandleNotify(LPARAM lp);
@@ -103,10 +112,42 @@ private:
     bool OverflowCellAt(POINT pt, int& row, int& subItem) const;
     void EnsureMarqueeTimer();
     void StopMarqueeTimer();
+    void PaintBackdrop(HDC dc, const RECT& rect);
+    void DrawThemedItem(NMLVCUSTOMDRAW* d, int row, int subItem);
+    void InvalidateRow(int row);
+    // 列头与自绘竖向滚动条统一跟随主题/壁纸
+    void PaintHeaderBackdrop(HDC dc, const RECT& rect);
+    bool PaintHeaderCustomDraw(NMCUSTOMDRAW* cd, LRESULT& result);
+    void PaintScrollOverlay(HDC dc);
+    void UpdateScrollOverlay(bool syncRepaint = false);
+    bool ScrollThumbRect(RECT& thumb) const;
+    void OnScrollMouseDown(POINT pt);
+    void OnScrollMouseMove(POINT pt);
+    void OnScrollMouseUp(POINT pt);
+    void ScrollToPos(int pos);
+    static LRESULT CALLBACK HeaderProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+    static LRESULT CALLBACK VScrollProc(HWND, UINT, WPARAM, LPARAM);
+    Theme::Palette m_palette;
+    bool m_useWallpaper = false;
+    WallpaperPainter m_wallpaperPainter;
     double m_weight[COLUMN_COUNT] = {0.0, 461.0, 247.0, 292.0, 0.0};
     double m_marqueeSeconds = 0.0;
     ULONGLONG m_marqueeLastTick = 0;
     bool m_marqueeTimerRunning = false;
     int m_marqueeHoverRow = -1;
     int m_marqueeHoverSubItem = -1;
+    // 当前 WM_PAINT 的无效区域; 自定义绘制背景时仅填充该区域, 避免部分重绘时整窗刷白。
+    HRGN m_paintRgn = nullptr;
+    bool m_refreshPosted = false;
+    // 自绘竖向滚动条 (覆盖系统原生滚动条, 同步其滚动信息)
+    HWND m_parent = nullptr;
+    HWND m_vscroll = nullptr;
+    SCROLLINFO m_sbInfo{};
+    RECT m_sbCachedRect{};
+    bool m_sbHasInfo = false;
+    bool m_sbShown = false;
+    bool m_sbDragging = false;
+    int m_sbDragOffset = 0;
+    bool m_sbHover = false;
+    bool m_sbMouseTracked = false;
 };

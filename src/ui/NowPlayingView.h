@@ -16,6 +16,7 @@ public:
     virtual ~NowPlayingViewListener() = default;
     virtual void OnNowPlayingBack() = 0;
     virtual void OnNowPlayingTogglePlayback() = 0;
+    virtual void OnNowPlayingToggleTranslation() = 0;
 };
 
 class NowPlayingView {
@@ -37,6 +38,7 @@ public:
     void SetTrack(const std::wstring& path, const std::wstring& title,
                   const std::wstring& artist, bool hasSong);
     void SetCoverArt(HBITMAP art);
+    void SetAccent(COLORREF accent);
     void SetPlaybackState(bool rotating);
     void SetLyrics(const std::vector<LyricLine>& lines, bool synced,
                    int currentIndex, const std::wstring& emptyText,

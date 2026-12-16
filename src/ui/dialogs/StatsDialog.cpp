@@ -3,6 +3,7 @@
 #define _UNICODE
 #include "Dialogs.h"
 #include "DialogHost.h"
+#include "DialogUi.h"
 #include "ListeningHistory.h"
 #include "PathUtil.h"
 #include "Resource.h"
@@ -43,31 +44,37 @@ constexpr int IDC_EXPORT_TOTAL        = 605;
 
 struct StatsDlgCtx {
     StatsData data;
-    HINSTANCE hInst;
-    HWND hDlg;
-    int rangeDays;
-    bool useCalendarRange;
-    bool useAllRange;
-    SYSTEMTIME calStart, calEnd;
+    HINSTANCE hInst = nullptr;
+    HWND hDlg = nullptr;
+    int rangeDays = 30;
+    bool useCalendarRange = false;
+    bool useAllRange = false;
+    SYSTEMTIME calStart{}, calEnd{};
+    bool dtpGuard = false;
 
-    int baseW, baseH;
-    int yDayList, yWeekList, yPlayList, yTotal, yButtons;
-    int hDay, hWeek, hPlay;
-
-    HWND hRadio7, hRadio30, hRadioAll, hRadioCustom;
-    HWND hDtpStart, hDtpEnd;
-    HWND hDayList, hWeekList, hPlayCountList, hTotalText;
-    HWND hLabelDay, hLabelWeek, hLabelPlay;
-    bool dtpGuard;
+    HFONT font = nullptr, smallFont = nullptr, titleFont = nullptr, sectionFont = nullptr, totalFont = nullptr;
+    HWND hTitle = nullptr, hSubTitle = nullptr;
+    HWND hRadio7 = nullptr, hRadio30 = nullptr, hRadioAll = nullptr, hRadioCustom = nullptr;
+    HWND hDtpStart = nullptr, hDtpEnd = nullptr;
+    HWND hLabelStart = nullptr, hLabelEnd = nullptr;
+    HWND hRefresh = nullptr, hExport = nullptr, hClose = nullptr;
+    HWND hDayList = nullptr, hWeekList = nullptr, hPlayCountList = nullptr;
+    HWND hLabelDay = nullptr, hLabelWeek = nullptr, hLabelPlay = nullptr;
+    HWND hLabelTotal = nullptr, hTotalText = nullptr;
+    std::vector<std::wstring> playCountPaths;
+    std::vector<std::wstring> playCountDisplay;
 };
 
 struct ExportCtx {
-    HWND hDlg;
-    HWND hRadioCsv, hRadioJson;
-    HWND hChkDaily, hChkWeekly, hChkTop, hChkTotal;
-    bool asCsv;
-    bool includeDaily, includeWeekly, includeTopSongs, includeTotal;
-    int result;
+    HWND hDlg = nullptr;
+    HFONT font = nullptr, smallFont = nullptr, titleFont = nullptr, sectionFont = nullptr;
+    HWND hRadioCsv = nullptr, hRadioJson = nullptr;
+    HWND hChkDaily = nullptr, hChkWeekly = nullptr, hChkTop = nullptr, hChkTotal = nullptr;
+    HWND hErr = nullptr;
+    HWND hOk = nullptr, hCancel = nullptr;
+    bool asCsv = true;
+    bool includeDaily = true, includeWeekly = true, includeTopSongs = true, includeTotal = true;
+    int result = 0;
 };
 
 static void FormatListenTime(double seconds, wchar_t* buf, int bufLen) {
@@ -165,51 +172,83 @@ static bool ValidateCustomRange(StatsDlgCtx* c, HWND hDlg) {
     return true;
 }
 
+static std::vector<HWND> RangeRadios(StatsDlgCtx* c) {
+    return { c->hRadioAll, c->hRadio7, c->hRadio30, c->hRadioCustom };
+}
+
 static void LayoutStatsControls(StatsDlgCtx* c, int clientW, int clientH) {
-    int extraH = clientH - c->baseH;
-    int totalBaseH = c->hDay + c->hWeek + c->hPlay;
+    if (!c || !c->hDlg) return;
+    const int margin = 24;
+    // 顶栏位置固定; 分组列表按高度比例分配
+    MoveWindow(c->hTitle, margin, 14, std::max(100, clientW - margin * 2), 30, TRUE);
+    MoveWindow(c->hSubTitle, margin, 46, std::max(100, clientW - margin * 2), 20, TRUE);
 
-    auto scaleH = [&](int baseH) -> int {
-        return baseH + extraH * baseH / totalBaseH;
-    };
+    int filterY = 92;
+    if (c->hRadioAll) MoveWindow(c->hRadioAll, margin, filterY, 74, 28, TRUE);
+    if (c->hRadio7) MoveWindow(c->hRadio7, margin + 80, filterY, 74, 28, TRUE);
+    if (c->hRadio30) MoveWindow(c->hRadio30, margin + 160, filterY, 82, 28, TRUE);
+    if (c->hRadioCustom) MoveWindow(c->hRadioCustom, margin + 248, filterY, 96, 28, TRUE);
 
-    int newDayH  = scaleH(c->hDay);
-    int newWeekH = scaleH(c->hWeek);
-    int newPlayH = scaleH(c->hPlay);
+    int dateY = filterY + 40;
+    if (c->hLabelStart) MoveWindow(c->hLabelStart, margin, dateY + 4, 40, 20, TRUE);
+    if (c->hDtpStart) MoveWindow(c->hDtpStart, margin + 44, dateY, 138, 28, TRUE);
+    if (c->hLabelEnd) MoveWindow(c->hLabelEnd, margin + 198, dateY + 4, 40, 20, TRUE);
+    if (c->hDtpEnd) MoveWindow(c->hDtpEnd, margin + 242, dateY, 138, 28, TRUE);
+    if (c->hRefresh) MoveWindow(c->hRefresh, clientW - margin - 96, dateY - 2, 96, 32, TRUE);
 
-    int shiftDay  = newDayH - c->hDay;
-    int shiftWeek = shiftDay + (newWeekH - c->hWeek);
+    int listTop = 218;
+    int btnH = 34;
+    int btnY = clientH - 20 - btnH;
+    int areaBottom = btnY - 14;
+    int labelH = 24, gap = 10;
+    int listsTotal = std::max(68, areaBottom - listTop - 3 * labelH - 2 * gap);
+    int extra = listsTotal - 68;
+    int hDay = 24 + extra * 130 / 290;
+    int hWeek = 20 + extra * 70 / 290;
+    int hPlay = std::max(24, listsTotal - hDay - hWeek);
 
-    int margin = 15;
-    int listW = (clientW > margin * 2) ? clientW - margin * 2 : 200;
+    int listW = std::max(200, clientW - margin * 2);
+    int y = listTop;
+    if (c->hLabelDay) MoveWindow(c->hLabelDay, margin, y, listW, labelH, TRUE);
+    y += labelH;
+    if (c->hDayList) MoveWindow(c->hDayList, margin, y, listW, hDay, TRUE);
+    y += hDay + gap;
+    if (c->hLabelWeek) MoveWindow(c->hLabelWeek, margin, y, listW, labelH, TRUE);
+    y += labelH;
+    if (c->hWeekList) MoveWindow(c->hWeekList, margin, y, listW, hWeek, TRUE);
+    y += hWeek + gap;
+    if (c->hLabelPlay) MoveWindow(c->hLabelPlay, margin, y, listW, labelH, TRUE);
+    y += labelH;
+    if (c->hPlayCountList) MoveWindow(c->hPlayCountList, margin, y, listW, hPlay, TRUE);
 
-    SetWindowPos(c->hDayList, NULL, margin, c->yDayList, listW, newDayH, SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(c->hLabelDay, NULL, margin, c->yDayList - 20, listW, 20, SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(c->hWeekList, NULL, margin, c->yWeekList + shiftDay, listW, newWeekH, SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(c->hLabelWeek, NULL, margin, c->yWeekList + shiftDay - 20, listW, 20, SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(c->hPlayCountList, NULL, margin, c->yPlayList + shiftWeek, listW, newPlayH, SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(c->hLabelPlay, NULL, margin, c->yPlayList + shiftWeek - 20, listW, 20, SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(c->hTotalText, NULL, margin, c->yTotal + extraH, listW, 22, SWP_NOZORDER | SWP_NOACTIVATE);
+    int closeW = 96, exportW = 124;
+    if (c->hClose) MoveWindow(c->hClose, clientW - margin - closeW, btnY, closeW, btnH, TRUE);
+    if (c->hExport) MoveWindow(c->hExport, clientW - margin - closeW - 12 - exportW, btnY, exportW, btnH, TRUE);
 
-    int btnY = c->yButtons + extraH;
-    SetWindowPos(GetDlgItem(c->hDlg, IDC_STATS_EXPORT), NULL, clientW / 2 - 120, btnY, 120, 28, SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(GetDlgItem(c->hDlg, IDCANCEL), NULL, clientW / 2 + 20, btnY, 90, 28, SWP_NOZORDER | SWP_NOACTIVATE);
+    // 总计行位于标题下方
+    if (c->hLabelTotal) MoveWindow(c->hLabelTotal, margin, 180, 60, 28, TRUE);
+    if (c->hTotalText) MoveWindow(c->hTotalText, margin + 64, 176, std::max(120, clientW - margin * 2 - 64), 34, TRUE);
 
-    if (c->hDtpStart && c->hDtpEnd) {
-        int dtpX = 50, dtpW = 130;
-        int avail = clientW - dtpX - 110;
-        if (avail > dtpW * 2 + 80) {
-            dtpW = (avail - 80) / 2;
-            if (dtpW > 250) dtpW = 250;
-        }
-        int dtp2X = dtpX + dtpW + 55;
-        int dtpY = c->yDayList - 54;
-        SetWindowPos(c->hDtpStart, NULL, dtpX, dtpY, dtpW, 26, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(c->hDtpEnd, NULL, dtp2X, dtpY, dtpW, 26, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(GetDlgItem(c->hDlg, IDC_STATS_LABEL_START), NULL, 15, dtpY + 3, 35, 20, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(GetDlgItem(c->hDlg, IDC_STATS_LABEL_END), NULL, dtp2X - 35, dtpY + 3, 35, 20, SWP_NOZORDER | SWP_NOACTIVATE);
+    // 列表列宽自适应
+    if (c->hDayList && listW > 220) {
+        int c0 = listW * 36 / 100, c1 = listW * 22 / 100;
+        ListView_SetColumnWidth(c->hDayList, 0, c0);
+        ListView_SetColumnWidth(c->hDayList, 1, c1);
+        ListView_SetColumnWidth(c->hDayList, 2, listW - c0 - c1);
     }
-    SetWindowPos(GetDlgItem(c->hDlg, IDC_STATS_REFRESH), NULL, clientW - 100, c->yDayList - 56, 80, 28, SWP_NOZORDER | SWP_NOACTIVATE);
+    if (c->hWeekList && listW > 220) {
+        int c0 = listW * 22 / 100, c1 = listW * 44 / 100;
+        ListView_SetColumnWidth(c->hWeekList, 0, c0);
+        ListView_SetColumnWidth(c->hWeekList, 1, c1);
+        ListView_SetColumnWidth(c->hWeekList, 2, listW - c0 - c1);
+    }
+    if (c->hPlayCountList && listW > 220) {
+        int c0 = std::max(44, listW * 8 / 100);
+        int c2 = std::max(64, listW * 14 / 100);
+        ListView_SetColumnWidth(c->hPlayCountList, 0, c0);
+        ListView_SetColumnWidth(c->hPlayCountList, 1, listW - c0 - c2);
+        ListView_SetColumnWidth(c->hPlayCountList, 2, c2);
+    }
 }
 
 static void RefreshStatsDisplay(StatsDlgCtx* ctx) {
@@ -247,11 +286,15 @@ static void RefreshStatsDisplay(StatsDlgCtx* ctx) {
     }
 
     ListView_DeleteAllItems(ctx->hPlayCountList);
+    ctx->playCountPaths.clear();
+    ctx->playCountDisplay.clear();
     const auto& playCount = *ctx->data.playCount;
     std::vector<std::pair<std::wstring, int>> sorted(playCount.begin(), playCount.end());
     std::sort(sorted.begin(), sorted.end(),
         [](const auto& a, const auto& b) { return a.second > b.second; });
     int limit = (int)sorted.size() < 20 ? (int)sorted.size() : 20;
+    ctx->playCountPaths.reserve(limit);
+    ctx->playCountDisplay.reserve(limit);
     for (int i = 0; i < limit; i++) {
         wchar_t rank[8];
         swprintf(rank, 8, L"%d", i + 1);
@@ -260,7 +303,9 @@ static void RefreshStatsDisplay(StatsDlgCtx* ctx) {
         item.iItem = i;
         item.pszText = rank;
         ListView_InsertItem(ctx->hPlayCountList, &item);
-        ListView_SetItemText(ctx->hPlayCountList, i, 1, (LPWSTR)PathUtil::DisplayName(sorted[i].first).c_str());
+        ctx->playCountPaths.push_back(sorted[i].first);
+        ctx->playCountDisplay.push_back(PathUtil::DisplayName(sorted[i].first));
+        ListView_SetItemText(ctx->hPlayCountList, i, 1, (LPWSTR)ctx->playCountDisplay.back().c_str());
         wchar_t cnt[16];
         swprintf(cnt, 16, L"%d", sorted[i].second);
         ListView_SetItemText(ctx->hPlayCountList, i, 2, cnt);
@@ -328,23 +373,67 @@ static void DoExportStats(StatsDlgCtx* statsCtx, bool asCsv,
     MessageBoxW(statsCtx->hDlg, msg.c_str(), L"导出完成", MB_OK | MB_ICONINFORMATION);
 }
 
+// ============ 导出子窗口 ============
+
 static LRESULT CALLBACK ExportStatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* c = (ExportCtx*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
+    if (msg == WM_ERASEBKGND) {
+        DialogUi::PaintDialogBackground(hDlg, (HDC)wp);
+        return 1;
+    }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hDlg, &ps);
+        DialogUi::PaintDialogBackground(hDlg, dc);
+        const auto& p = Theme::Current();
+        RECT cr{};
+        GetClientRect(hDlg, &cr);
+        HBRUSH br = CreateSolidBrush(p.divider);
+        RECT l1{24, 70, cr.right - 24, 71};
+        FillRect(dc, &l1, br);
+        DeleteObject(br);
+        EndPaint(hDlg, &ps);
+        return 0;
+    }
+    if (msg == Theme::kMsgThemeChanged) {
+        RedrawWindow(hDlg, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+        return 0;
+    }
+    if (msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORBTN) {
+        if (HBRUSH br = DialogUi::HandleCtlColor(msg, wp, lp)) return (LRESULT)br;
+    }
+    if (msg == WM_DRAWITEM) {
+        auto* d = (DRAWITEMSTRUCT*)lp;
+        if (d && d->CtlType == ODT_BUTTON) {
+            DialogUi::DrawButton(*d);
+            return TRUE;
+        }
+    }
+    if (!c) return DefWindowProcW(hDlg, msg, wp, lp);
     if (msg == WM_CLOSE) { DestroyWindow(hDlg); return 0; }
+    if (msg == WM_DESTROY) {
+        DialogUi::DestroyFont(c->font);
+        DialogUi::DestroyFont(c->smallFont);
+        DialogUi::DestroyFont(c->titleFont);
+        DialogUi::DestroyFont(c->sectionFont);
+        return 0;
+    }
     if (msg == WM_COMMAND) {
-        ExportCtx* c = (ExportCtx*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
-        if (!c) return DefWindowProcW(hDlg, msg, wp, lp);
         int id = LOWORD(wp);
         if (id == IDOK) {
-            bool chkDaily = SendMessageW(c->hChkDaily, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            bool chkWeekly = SendMessageW(c->hChkWeekly, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            bool chkTop = SendMessageW(c->hChkTop, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            bool chkTotal = SendMessageW(c->hChkTotal, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            bool chkDaily = DialogUi::IsChecked(c->hChkDaily);
+            bool chkWeekly = DialogUi::IsChecked(c->hChkWeekly);
+            bool chkTop = DialogUi::IsChecked(c->hChkTop);
+            bool chkTotal = DialogUi::IsChecked(c->hChkTotal);
             if (!chkDaily && !chkWeekly && !chkTop && !chkTotal) {
-                MessageBoxW(hDlg, L"请至少勾选一项导出内容。", L"提示", MB_OK | MB_ICONINFORMATION);
+                SetWindowTextW(c->hErr, L"请至少勾选一项导出内容。");
+                DialogUi::SetTextRole(c->hErr, DialogUi::RoleDanger);
+                InvalidateRect(c->hErr, nullptr, TRUE);
                 return 0;
             }
             c->result = 1;
-            c->asCsv = SendMessageW(c->hRadioCsv, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            c->asCsv = DialogUi::IsChecked(c->hRadioCsv);
             c->includeDaily = chkDaily;
             c->includeWeekly = chkWeekly;
             c->includeTopSongs = chkTop;
@@ -353,70 +442,100 @@ static LRESULT CALLBACK ExportStatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARA
             return 0;
         }
         if (id == IDCANCEL) { DestroyWindow(hDlg); return 0; }
+        if (id == IDC_EXPORT_CSV || id == IDC_EXPORT_JSON) {
+            DialogUi::SelectRadio({c->hRadioCsv, c->hRadioJson}, (HWND)lp);
+            return 0;
+        }
+        if (id == IDC_EXPORT_DAILY || id == IDC_EXPORT_WEEKLY ||
+            id == IDC_EXPORT_TOP || id == IDC_EXPORT_TOTAL) {
+            HWND b = (HWND)lp;
+            if (b) DialogUi::ToggleCheck(b);
+            SetWindowTextW(c->hErr, L"");
+            InvalidateRect(c->hErr, nullptr, TRUE);
+            return 0;
+        }
     }
     return DefWindowProcW(hDlg, msg, wp, lp);
 }
 
 static void ShowExportStatsDialog(HINSTANCE hInst, StatsDlgCtx* statsCtx) {
     const wchar_t DLG_CLASS[] = L"ExportStatsDlg";
-    constexpr int dlgW = 380, dlgH = 300;
+    constexpr int clientW = 440, clientH = 392;
 
-    ExportCtx* ctx = new ExportCtx();
+    auto* ctx = new ExportCtx();
+    ctx->font = DialogUi::CreateFontPx(14);
+    ctx->smallFont = DialogUi::CreateFontPx(12);
+    ctx->titleFont = DialogUi::CreateFontPx(18, true);
+    ctx->sectionFont = DialogUi::CreateFontPx(14, true);
+
     DialogWindowSpec spec;
     spec.hInst = hInst;
     spec.owner = statsCtx->hDlg;
     spec.className = DLG_CLASS;
     spec.title = L"导出统计数据";
     spec.proc = ExportStatsDlgProc;
-    spec.width = dlgW;
-    spec.height = dlgH;
+    DWORD styleFlags = WS_CAPTION | WS_SYSMENU;
+    RECT wr{0, 0, clientW, clientH};
+    AdjustWindowRectEx(&wr, styleFlags, FALSE, 0);
+    spec.width = wr.right - wr.left;
+    spec.height = wr.bottom - wr.top;
+    spec.style = styleFlags | WS_VISIBLE;
     spec.context = ctx;
 
     HWND hDlg = CreateDialogWindow(spec);
     if (!hDlg) {
+        DialogUi::DestroyFont(ctx->font);
+        DialogUi::DestroyFont(ctx->smallFont);
+        DialogUi::DestroyFont(ctx->titleFont);
+        DialogUi::DestroyFont(ctx->sectionFont);
         delete ctx;
         UnregisterDialogClass(hInst, DLG_CLASS);
         return;
     }
     ctx->hDlg = hDlg;
 
-    CreateWindowExW(0, L"BUTTON", L"导出格式",
-        WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-        15, 12, dlgW - 30, 52, hDlg, NULL, hInst, NULL);
-    ctx->hRadioCsv = CreateWindowExW(0, L"BUTTON", L"CSV (Excel)",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
-        30, 32, 130, 22, hDlg, (HMENU)IDC_EXPORT_CSV, hInst, NULL);
-    ctx->hRadioJson = CreateWindowExW(0, L"BUTTON", L"JSON",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_TABSTOP,
-        170, 32, 100, 22, hDlg, (HMENU)IDC_EXPORT_JSON, hInst, NULL);
-    SendMessageW(ctx->hRadioCsv, BM_SETCHECK, BST_CHECKED, 0);
+    auto addLabel = [&](const wchar_t* text, HFONT f, int x, int y, int w, int h, int role) {
+        HWND s = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                                 x, y, w, h, hDlg, nullptr, hInst, nullptr);
+        if (f) SendMessageW(s, WM_SETFONT, (WPARAM)f, TRUE);
+        DialogUi::SetTextRole(s, role);
+        return s;
+    };
+    addLabel(L"导出统计数据", ctx->titleFont, 24, 14, 380, 28, DialogUi::RolePrimary);
+    addLabel(L"选择导出格式与内容", ctx->smallFont, 24, 46, 380, 20, DialogUi::RoleSecondary);
+    addLabel(L"导出格式", ctx->sectionFont, 24, 80, 200, 24, DialogUi::RolePrimary);
+    ctx->hRadioCsv = DialogUi::CreateButton(hDlg, hInst, L"CSV (Excel)", IDC_EXPORT_CSV,
+                                            24, 108, 140, 28, DialogUi::KindRadio, ctx->font);
+    ctx->hRadioJson = DialogUi::CreateButton(hDlg, hInst, L"JSON", IDC_EXPORT_JSON,
+                                             184, 108, 120, 28, DialogUi::KindRadio, ctx->font);
+    DialogUi::SetChecked(ctx->hRadioCsv, true);
 
-    CreateWindowExW(0, L"BUTTON", L"导出内容",
-        WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-        15, 72, dlgW - 30, 140, hDlg, NULL, hInst, NULL);
-    ctx->hChkDaily = CreateWindowExW(0, L"BUTTON", L"每日听歌记录 (日期/星期/时长)",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-        30, 92, dlgW - 60, 22, hDlg, (HMENU)IDC_EXPORT_DAILY, hInst, NULL);
-    ctx->hChkWeekly = CreateWindowExW(0, L"BUTTON", L"每周统计 (周次/日期范围/时长)",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-        30, 118, dlgW - 60, 22, hDlg, (HMENU)IDC_EXPORT_WEEKLY, hInst, NULL);
-    ctx->hChkTop = CreateWindowExW(0, L"BUTTON", L"常听歌曲排行 (前 20)",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-        30, 144, dlgW - 60, 22, hDlg, (HMENU)IDC_EXPORT_TOP, hInst, NULL);
-    ctx->hChkTotal = CreateWindowExW(0, L"BUTTON", L"总计",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-        30, 170, dlgW - 60, 22, hDlg, (HMENU)IDC_EXPORT_TOTAL, hInst, NULL);
-    SendMessageW(ctx->hChkDaily, BM_SETCHECK, BST_CHECKED, 0);
-    SendMessageW(ctx->hChkWeekly, BM_SETCHECK, BST_CHECKED, 0);
-    SendMessageW(ctx->hChkTop, BM_SETCHECK, BST_CHECKED, 0);
-    SendMessageW(ctx->hChkTotal, BM_SETCHECK, BST_CHECKED, 0);
+    addLabel(L"导出内容", ctx->sectionFont, 24, 148, 200, 24, DialogUi::RolePrimary);
+    ctx->hChkDaily = DialogUi::CreateButton(hDlg, hInst, L"每日听歌记录 (日期/星期/时长)",
+                                            IDC_EXPORT_DAILY, 24, 176, clientW - 48, 28,
+                                            DialogUi::KindCheck, ctx->font);
+    ctx->hChkWeekly = DialogUi::CreateButton(hDlg, hInst, L"每周统计 (周次/日期范围/时长)",
+                                             IDC_EXPORT_WEEKLY, 24, 208, clientW - 48, 28,
+                                             DialogUi::KindCheck, ctx->font);
+    ctx->hChkTop = DialogUi::CreateButton(hDlg, hInst, L"常听歌曲排行 (前 20)",
+                                          IDC_EXPORT_TOP, 24, 240, clientW - 48, 28,
+                                          DialogUi::KindCheck, ctx->font);
+    ctx->hChkTotal = DialogUi::CreateButton(hDlg, hInst, L"总计",
+                                            IDC_EXPORT_TOTAL, 24, 272, clientW - 48, 28,
+                                            DialogUi::KindCheck, ctx->font);
+    DialogUi::SetChecked(ctx->hChkDaily, true);
+    DialogUi::SetChecked(ctx->hChkWeekly, true);
+    DialogUi::SetChecked(ctx->hChkTop, true);
+    DialogUi::SetChecked(ctx->hChkTotal, true);
 
-    CreateWindowExW(0, L"BUTTON", L"导出",
-        WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-        dlgW / 2 - 115, 224, 90, 30, hDlg, (HMENU)IDOK, hInst, NULL);
-    CreateWindowExW(0, L"BUTTON", L"取消",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        dlgW / 2 + 25, 224, 90, 30, hDlg, (HMENU)IDCANCEL, hInst, NULL);
+    ctx->hErr = addLabel(L"", ctx->smallFont, 24, 306, clientW - 48, 18, DialogUi::RoleDanger);
+
+    ctx->hOk = DialogUi::CreateButton(hDlg, hInst, L"导出", IDOK,
+                                      clientW - 24 - 96 - 12 - 96, 336, 96, 34,
+                                      DialogUi::KindPush, ctx->font, DialogUi::kFlagPrimary);
+    ctx->hCancel = DialogUi::CreateButton(hDlg, hInst, L"取消", IDCANCEL,
+                                          clientW - 24 - 96, 336, 96, 34,
+                                          DialogUi::KindPush, ctx->font);
 
     HWND hOwner = GetWindow(statsCtx->hDlg, GW_OWNER);
     RunModalDialog(hDlg, statsCtx->hDlg, hOwner);
@@ -429,38 +548,96 @@ static void ShowExportStatsDialog(HINSTANCE hInst, StatsDlgCtx* statsCtx) {
     UnregisterDialogClass(hInst, DLG_CLASS);
 }
 
+// ============ 统计主窗口 ============
+
 static LRESULT CALLBACK StatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* c = (StatsDlgCtx*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
     if (msg == WM_GETMINMAXINFO) {
         MINMAXINFO* mmi = (MINMAXINFO*)lp;
-        mmi->ptMinTrackSize.x = 660;
-        mmi->ptMinTrackSize.y = 620;
+        mmi->ptMinTrackSize.x = 680;
+        mmi->ptMinTrackSize.y = 500;
         mmi->ptMaxTrackSize.x = 1400;
         mmi->ptMaxTrackSize.y = 1200;
         return 0;
     }
-    if (msg == WM_SIZE && wp != SIZE_MINIMIZED) {
-        StatsDlgCtx* c = (StatsDlgCtx*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
-        if (c && c->baseH > 0) LayoutStatsControls(c, LOWORD(lp), HIWORD(lp));
+    if (msg == WM_SIZE && wp != SIZE_MINIMIZED && c) {
+        LayoutStatsControls(c, LOWORD(lp), HIWORD(lp));
         return 0;
     }
+    if (msg == WM_ERASEBKGND) {
+        DialogUi::PaintDialogBackground(hDlg, (HDC)wp);
+        return 1;
+    }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hDlg, &ps);
+        DialogUi::PaintDialogBackground(hDlg, dc);
+        const auto& p = Theme::Current();
+        RECT cr{};
+        GetClientRect(hDlg, &cr);
+        HBRUSH br = CreateSolidBrush(p.divider);
+        RECT l1{24, 78, cr.right - 24, 79};
+        RECT l2{24, 168, cr.right - 24, 169};
+        FillRect(dc, &l1, br);
+        FillRect(dc, &l2, br);
+        DeleteObject(br);
+        EndPaint(hDlg, &ps);
+        return 0;
+    }
+    if (msg == Theme::kMsgThemeChanged) {
+        if (c) {
+            DialogUi::ApplyListViewTheme(c->hDayList);
+            DialogUi::ApplyListViewTheme(c->hWeekList);
+            DialogUi::ApplyListViewTheme(c->hPlayCountList);
+        }
+        RedrawWindow(hDlg, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+        return 0;
+    }
+    if (msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORBTN) {
+        if (HBRUSH br = DialogUi::HandleCtlColor(msg, wp, lp)) return (LRESULT)br;
+    }
+    if (msg == WM_DRAWITEM) {
+        auto* d = (DRAWITEMSTRUCT*)lp;
+        if (d && d->CtlType == ODT_BUTTON) {
+            DialogUi::DrawButton(*d);
+            return TRUE;
+        }
+    }
+    if (!c) return DefWindowProcW(hDlg, msg, wp, lp);
     if (msg == WM_CLOSE) { DestroyWindow(hDlg); return 0; }
     if (msg == WM_DESTROY) {
-        StatsDlgCtx* c = (StatsDlgCtx*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
-        if (c) {
-            HWND hOwner = GetWindow(hDlg, GW_OWNER);
-            delete c;
-            SetWindowLongPtrW(hDlg, GWLP_USERDATA, 0);
-            if (hOwner && IsWindow(hOwner)) PostMessage(hOwner, WM_APP_BRING_TO_TOP, 0, 0);
-        } else {
-            SetWindowLongPtrW(hDlg, GWLP_USERDATA, 0);
-        }
+        HWND hOwner = GetWindow(hDlg, GW_OWNER);
+        if (hOwner && IsWindow(hOwner)) PostMessage(hOwner, WM_APP_BRING_TO_TOP, 0, 0);
         return 0;
     }
+    if (msg == WM_NCDESTROY) {
+        auto* ctx = (StatsDlgCtx*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
+        if (ctx) {
+            DialogUi::DestroyFont(ctx->font);
+            DialogUi::DestroyFont(ctx->smallFont);
+            DialogUi::DestroyFont(ctx->titleFont);
+            DialogUi::DestroyFont(ctx->sectionFont);
+            DialogUi::DestroyFont(ctx->totalFont);
+            delete ctx;
+        }
+        SetWindowLongPtrW(hDlg, GWLP_USERDATA, 0);
+        return DefWindowProcW(hDlg, msg, wp, lp);
+    }
     if (msg == WM_NOTIFY) {
-        LPNMHDR nm = (LPNMHDR)lp;
+        LRESULT cdRes = 0;
+        if (DialogUi::HandleListCustomDraw(lp, cdRes)) return cdRes;
+        auto* nm = (NMHDR*)lp;
+        if (nm->code == LVN_GETINFOTIPW && nm->hwndFrom == c->hPlayCountList) {
+            auto* tip = (NMLVGETINFOTIPW*)lp;
+            if (tip->iItem >= 0 && tip->iItem < (int)c->playCountPaths.size() && tip->pszText && tip->cchTextMax > 0) {
+                wcsncpy(tip->pszText, c->playCountPaths[tip->iItem].c_str(), tip->cchTextMax - 1);
+                tip->pszText[tip->cchTextMax - 1] = L'\0';
+            }
+            return 0;
+        }
         if (nm->code == DTN_DATETIMECHANGE && (nm->idFrom == IDC_STATS_DATE_START || nm->idFrom == IDC_STATS_DATE_END)) {
-            StatsDlgCtx* c = (StatsDlgCtx*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
-            if (!c || c->dtpGuard) return 0;
+            if (c->dtpGuard) return 0;
             SYSTEMTIME st;
             if (SendMessageW(nm->hwndFrom, DTM_GETSYSTEMTIME, 0, (LPARAM)&st) != GDT_VALID) return 0;
             if (nm->idFrom == IDC_STATS_DATE_START) c->calStart = st;
@@ -468,30 +645,25 @@ static LRESULT CALLBACK StatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) 
             c->useAllRange = false;
             c->useCalendarRange = true;
             ValidateCustomRange(c, hDlg);
-            SendMessageW(c->hRadioAll, BM_SETCHECK, BST_UNCHECKED, 0);
-            SendMessageW(c->hRadio7, BM_SETCHECK, BST_UNCHECKED, 0);
-            SendMessageW(c->hRadio30, BM_SETCHECK, BST_UNCHECKED, 0);
-            SendMessageW(c->hRadioCustom, BM_SETCHECK, BST_CHECKED, 0);
+            DialogUi::SelectRadio(RangeRadios(c), c->hRadioCustom);
             RefreshStatsDisplay(c);
             return 0;
         }
         return DefWindowProcW(hDlg, msg, wp, lp);
     }
     if (msg == WM_COMMAND) {
-        StatsDlgCtx* c = (StatsDlgCtx*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
-        if (!c) return DefWindowProcW(hDlg, msg, wp, lp);
         int id = LOWORD(wp);
+        int code = HIWORD(wp);
         if (id == IDCANCEL) { DestroyWindow(hDlg); return 0; }
-
-        if (id == IDC_STATS_REFRESH) {
-            if (SendMessageW(c->hRadioAll, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        if (id == IDC_STATS_REFRESH && code == BN_CLICKED) {
+            if (DialogUi::IsChecked(c->hRadioAll)) {
                 c->useAllRange = true;
                 c->useCalendarRange = false;
-            } else if (SendMessageW(c->hRadio7, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+            } else if (DialogUi::IsChecked(c->hRadio7)) {
                 c->useAllRange = false;
                 c->useCalendarRange = false;
                 c->rangeDays = 7;
-            } else if (SendMessageW(c->hRadio30, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+            } else if (DialogUi::IsChecked(c->hRadio30)) {
                 c->useAllRange = false;
                 c->useCalendarRange = false;
                 c->rangeDays = 30;
@@ -508,21 +680,43 @@ static LRESULT CALLBACK StatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) 
             RefreshStatsDisplay(c);
             return 0;
         }
-        if (id == IDC_STATS_RADIO_7) { c->useAllRange = false; c->useCalendarRange = false; c->rangeDays = 7; SyncDtpToRange(c); RefreshStatsDisplay(c); return 0; }
-        if (id == IDC_STATS_RADIO_30) { c->useAllRange = false; c->useCalendarRange = false; c->rangeDays = 30; SyncDtpToRange(c); RefreshStatsDisplay(c); return 0; }
-        if (id == IDC_STATS_RADIO_CUSTOM) { c->useAllRange = false; c->useCalendarRange = true; RefreshStatsDisplay(c); return 0; }
-        if (id == IDC_STATS_RADIO_ALL) { c->useAllRange = true; c->useCalendarRange = false; RefreshStatsDisplay(c); return 0; }
-        if (id == IDC_STATS_EXPORT) { ShowExportStatsDialog(c->hInst, c); return 0; }
-        return 0;
+        if (id == IDC_STATS_RADIO_7) {
+            DialogUi::SelectRadio(RangeRadios(c), c->hRadio7);
+            c->useAllRange = false; c->useCalendarRange = false; c->rangeDays = 7;
+            SyncDtpToRange(c); RefreshStatsDisplay(c); return 0;
+        }
+        if (id == IDC_STATS_RADIO_30) {
+            DialogUi::SelectRadio(RangeRadios(c), c->hRadio30);
+            c->useAllRange = false; c->useCalendarRange = false; c->rangeDays = 30;
+            SyncDtpToRange(c); RefreshStatsDisplay(c); return 0;
+        }
+        if (id == IDC_STATS_RADIO_CUSTOM) {
+            DialogUi::SelectRadio(RangeRadios(c), c->hRadioCustom);
+            c->useAllRange = false;
+            c->useCalendarRange = true;
+            RefreshStatsDisplay(c);
+            return 0;
+        }
+        if (id == IDC_STATS_RADIO_ALL) {
+            DialogUi::SelectRadio(RangeRadios(c), c->hRadioAll);
+            c->useAllRange = true;
+            c->useCalendarRange = false;
+            RefreshStatsDisplay(c);
+            return 0;
+        }
+        if (id == IDC_STATS_EXPORT && code == BN_CLICKED) {
+            ShowExportStatsDialog(c->hInst, c);
+            return 0;
+        }
     }
     return DefWindowProcW(hDlg, msg, wp, lp);
 }
 
 void ShowStatsWindow(HINSTANCE hInst, HWND owner, const StatsData& data) {
     const wchar_t STATS_CLASS[] = L"StatsWindow";
-    constexpr int dlgW = 660, dlgH = 620;
+    constexpr int clientW = 780, clientH = 700;
 
-    StatsDlgCtx* ctx = new StatsDlgCtx();
+    auto* ctx = new StatsDlgCtx();
     ctx->data = data;
     ctx->hInst = hInst;
     ctx->rangeDays = 30;
@@ -531,6 +725,11 @@ void ShowStatsWindow(HINSTANCE hInst, HWND owner, const StatsData& data) {
     ctx->dtpGuard = false;
     memset(&ctx->calStart, 0, sizeof(SYSTEMTIME));
     memset(&ctx->calEnd, 0, sizeof(SYSTEMTIME));
+    ctx->font = DialogUi::CreateFontPx(14);
+    ctx->smallFont = DialogUi::CreateFontPx(12);
+    ctx->titleFont = DialogUi::CreateFontPx(22, true);
+    ctx->sectionFont = DialogUi::CreateFontPx(14, true);
+    ctx->totalFont = DialogUi::CreateFontPx(22, true);
 
     DialogWindowSpec spec;
     spec.hInst = hInst;
@@ -538,71 +737,59 @@ void ShowStatsWindow(HINSTANCE hInst, HWND owner, const StatsData& data) {
     spec.className = STATS_CLASS;
     spec.title = L"听歌时长统计";
     spec.proc = StatsDlgProc;
-    spec.width = dlgW;
-    spec.height = dlgH;
-    spec.style = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_VISIBLE;
+    DWORD styleFlags = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX;
+    RECT wr{0, 0, clientW, clientH};
+    AdjustWindowRectEx(&wr, styleFlags, FALSE, 0);
+    spec.width = wr.right - wr.left;
+    spec.height = wr.bottom - wr.top;
+    spec.style = styleFlags | WS_VISIBLE;
     spec.context = ctx;
 
     HWND hDlg = CreateDialogWindow(spec);
-    if (!hDlg) { delete ctx; return; }
+    if (!hDlg) {
+        DialogUi::DestroyFont(ctx->font);
+        DialogUi::DestroyFont(ctx->smallFont);
+        DialogUi::DestroyFont(ctx->titleFont);
+        DialogUi::DestroyFont(ctx->sectionFont);
+        DialogUi::DestroyFont(ctx->totalFont);
+        delete ctx;
+        return;
+    }
     ctx->hDlg = hDlg;
 
-    HFONT hGuiFont = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, NULL);
-    HFONT hBoldFont = CreateFontW(-13, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, NULL);
+    auto addLabel = [&](const wchar_t* text, HFONT f, int role, int id = 0) {
+        HWND s = CreateWindowExW(0, L"STATIC", text,
+                                 WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
+                                 0, 0, 100, 24, hDlg, (HMENU)(INT_PTR)id, hInst, nullptr);
+        if (f) SendMessageW(s, WM_SETFONT, (WPARAM)f, TRUE);
+        DialogUi::SetTextRole(s, role);
+        return s;
+    };
+    ctx->hTitle = addLabel(L"听歌统计", ctx->titleFont, DialogUi::RolePrimary);
+    ctx->hSubTitle = addLabel(L"查看听歌时长统计与常听歌曲，支持导出 CSV / JSON", ctx->smallFont, DialogUi::RoleSecondary);
 
-    int yPos = 15;
-    int rY = yPos + 18;
+    ctx->hRadioAll = DialogUi::CreateButton(hDlg, hInst, L"所有", IDC_STATS_RADIO_ALL,
+                                            0, 0, 74, 28, DialogUi::KindRadio, ctx->font, 0, false);
+    ctx->hRadio7 = DialogUi::CreateButton(hDlg, hInst, L"7天", IDC_STATS_RADIO_7,
+                                          0, 0, 74, 28, DialogUi::KindRadio, ctx->font, 0, false);
+    ctx->hRadio30 = DialogUi::CreateButton(hDlg, hInst, L"30天", IDC_STATS_RADIO_30,
+                                           0, 0, 82, 28, DialogUi::KindRadio, ctx->font, 0, false);
+    ctx->hRadioCustom = DialogUi::CreateButton(hDlg, hInst, L"自定义", IDC_STATS_RADIO_CUSTOM,
+                                               0, 0, 96, 28, DialogUi::KindRadio, ctx->font, 0, false);
+    DialogUi::SetChecked(ctx->hRadio30, true);
 
-    CreateWindowExW(0, L"BUTTON", L"统计范围",
-        WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-        10, yPos, dlgW - 20, 50, hDlg, NULL, hInst, NULL);
-
-    ctx->hRadioAll = CreateWindowExW(0, L"BUTTON", L"所有",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP,
-        25, rY, 55, 22, hDlg, (HMENU)IDC_STATS_RADIO_ALL, hInst, NULL);
-    SendMessageW(ctx->hRadioAll, WM_SETFONT, (WPARAM)hGuiFont, TRUE);
-
-    ctx->hRadio7 = CreateWindowExW(0, L"BUTTON", L"7天",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        85, rY, 55, 22, hDlg, (HMENU)IDC_STATS_RADIO_7, hInst, NULL);
-    SendMessageW(ctx->hRadio7, WM_SETFONT, (WPARAM)hGuiFont, TRUE);
-
-    ctx->hRadio30 = CreateWindowExW(0, L"BUTTON", L"30天",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        145, rY, 60, 22, hDlg, (HMENU)IDC_STATS_RADIO_30, hInst, NULL);
-    SendMessageW(ctx->hRadio30, WM_SETFONT, (WPARAM)hGuiFont, TRUE);
-    SendMessageW(ctx->hRadio30, BM_SETCHECK, BST_CHECKED, 0);
-
-    ctx->hRadioCustom = CreateWindowExW(0, L"BUTTON", L"自定义",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        210, rY, 65, 22, hDlg, (HMENU)IDC_STATS_RADIO_CUSTOM, hInst, NULL);
-    SendMessageW(ctx->hRadioCustom, WM_SETFONT, (WPARAM)hGuiFont, TRUE);
-
-    yPos += 62;
-    int dtpY = yPos;
-
-    CreateWindowExW(0, L"STATIC", L"起始:",
-        WS_CHILD | WS_VISIBLE, 15, dtpY + 3, 35, 20, hDlg, (HMENU)IDC_STATS_LABEL_START, hInst, NULL);
-    ctx->hDtpStart = CreateWindowExW(0, DATETIMEPICK_CLASSW, NULL,
-        WS_CHILD | WS_VISIBLE | DTS_SHORTDATEFORMAT,
-        50, dtpY, 130, 26, hDlg, (HMENU)IDC_STATS_DATE_START, hInst, NULL);
-    SendMessageW(ctx->hDtpStart, WM_SETFONT, (WPARAM)hGuiFont, TRUE);
-
-    CreateWindowExW(0, L"STATIC", L"终止:",
-        WS_CHILD | WS_VISIBLE, 200, dtpY + 3, 35, 20, hDlg, (HMENU)IDC_STATS_LABEL_END, hInst, NULL);
-    ctx->hDtpEnd = CreateWindowExW(0, DATETIMEPICK_CLASSW, NULL,
-        WS_CHILD | WS_VISIBLE | DTS_SHORTDATEFORMAT,
-        235, dtpY, 130, 26, hDlg, (HMENU)IDC_STATS_DATE_END, hInst, NULL);
-    SendMessageW(ctx->hDtpEnd, WM_SETFONT, (WPARAM)hGuiFont, TRUE);
-
-    CreateWindowExW(0, L"BUTTON", L"刷新",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        dlgW - 100, dtpY - 2, 80, 28, hDlg, (HMENU)IDC_STATS_REFRESH, hInst, NULL);
-    SendMessageW(GetDlgItem(hDlg, IDC_STATS_REFRESH), WM_SETFONT, (WPARAM)hGuiFont, TRUE);
+    ctx->hLabelStart = addLabel(L"起始", ctx->font, DialogUi::RoleSecondary, IDC_STATS_LABEL_START);
+    ctx->hDtpStart = CreateWindowExW(0, DATETIMEPICK_CLASSW, nullptr,
+                                     WS_CHILD | WS_VISIBLE | DTS_SHORTDATEFORMAT,
+                                     0, 0, 138, 28, hDlg, (HMENU)(INT_PTR)IDC_STATS_DATE_START, hInst, nullptr);
+    SendMessageW(ctx->hDtpStart, WM_SETFONT, (WPARAM)ctx->font, TRUE);
+    ctx->hLabelEnd = addLabel(L"终止", ctx->font, DialogUi::RoleSecondary, IDC_STATS_LABEL_END);
+    ctx->hDtpEnd = CreateWindowExW(0, DATETIMEPICK_CLASSW, nullptr,
+                                   WS_CHILD | WS_VISIBLE | DTS_SHORTDATEFORMAT,
+                                   0, 0, 138, 28, hDlg, (HMENU)(INT_PTR)IDC_STATS_DATE_END, hInst, nullptr);
+    SendMessageW(ctx->hDtpEnd, WM_SETFONT, (WPARAM)ctx->font, TRUE);
+    ctx->hRefresh = DialogUi::CreateButton(hDlg, hInst, L"刷新", IDC_STATS_REFRESH,
+                                           0, 0, 96, 32, DialogUi::KindPush, ctx->font);
 
     SYSTEMTIME todayDtp;
     GetLocalTime(&todayDtp);
@@ -611,103 +798,59 @@ void ShowStatsWindow(HINSTANCE hInst, HWND owner, const StatsData& data) {
     ctx->calStart = todayDtp;
     ctx->calEnd = todayDtp;
 
-    yPos = dtpY + 34;
+    ctx->hLabelTotal = addLabel(L"总计", ctx->sectionFont, DialogUi::RolePrimary);
+    ctx->hTotalText = addLabel(L"", ctx->totalFont, DialogUi::RoleAccent, IDC_STATS_TOTAL);
+    {
+        HBRUSH br = nullptr; (void)br;
+    }
 
-    ctx->hLabelDay = CreateWindowExW(0, L"STATIC", L"每日详情",
-        WS_CHILD | WS_VISIBLE, 15, yPos, 100, 20, hDlg, NULL, hInst, NULL);
+    auto makeList = [&](const wchar_t* emptyText, const wchar_t* const* cols, const int* widths, int colCount,
+                        HWND& out) {
+        HWND lv = CreateWindowExW(0, WC_LISTVIEWW, nullptr,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_NOSORTHEADER | LVS_SHOWSELALWAYS,
+            0, 0, 100, 100, hDlg, nullptr, hInst, nullptr);
+        ListView_SetExtendedListViewStyle(lv,
+            LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT | LVS_EX_INFOTIP);
+        SendMessageW(lv, WM_SETFONT, (WPARAM)ctx->font, TRUE);
+        LVCOLUMNW lc{};
+        lc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+        for (int i = 0; i < colCount; ++i) {
+            lc.fmt = LVCFMT_LEFT;
+            lc.cx = widths[i];
+            lc.pszText = (LPWSTR)cols[i];
+            ListView_InsertColumn(lv, i, &lc);
+        }
+        SetWindowTextW(lv, emptyText);
+        DialogUi::AttachListView(lv);
+        DialogUi::ApplyListViewTheme(lv);
+        out = lv;
+    };
 
-    yPos += 20;
-    ctx->hDayList = CreateWindowExW(0, WC_LISTVIEWW, NULL,
-        WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_NOSORTHEADER,
-        15, yPos, dlgW - 30, 130, hDlg, NULL, hInst, NULL);
-    ListView_SetExtendedListViewStyle(ctx->hDayList, LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT);
+    ctx->hLabelDay = addLabel(L"每日详情", ctx->sectionFont, DialogUi::RolePrimary);
+    const wchar_t* dayCols[] = {L"日期", L"星期", L"听歌时长"};
+    const int dayWidths[] = {140, 80, 150};
+    makeList(L"暂无听歌记录", dayCols, dayWidths, 3, ctx->hDayList);
 
-    LVCOLUMNW lc = {};
-    lc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
-    lc.fmt  = LVCFMT_LEFT;
-    lc.cx = 120; lc.pszText = (LPWSTR)L"日期"; ListView_InsertColumn(ctx->hDayList, 0, &lc);
-    lc.cx = 70;  lc.pszText = (LPWSTR)L"星期"; ListView_InsertColumn(ctx->hDayList, 1, &lc);
-    lc.cx = 150; lc.pszText = (LPWSTR)L"听歌时长"; ListView_InsertColumn(ctx->hDayList, 2, &lc);
+    ctx->hLabelWeek = addLabel(L"每周统计", ctx->sectionFont, DialogUi::RolePrimary);
+    const wchar_t* weekCols[] = {L"周", L"日期范围", L"累计时长"};
+    const int weekWidths[] = {110, 200, 160};
+    makeList(L"暂无每周统计", weekCols, weekWidths, 3, ctx->hWeekList);
 
-    yPos += 138;
+    ctx->hLabelPlay = addLabel(L"常听排行", ctx->sectionFont, DialogUi::RolePrimary);
+    const wchar_t* playCols[] = {L"#", L"歌曲", L"次数"};
+    const int playWidths[] = {50, 300, 90};
+    makeList(L"暂无播放排行", playCols, playWidths, 3, ctx->hPlayCountList);
 
-    ctx->hLabelWeek = CreateWindowExW(0, L"STATIC", L"每周统计",
-        WS_CHILD | WS_VISIBLE, 15, yPos, 100, 20, hDlg, NULL, hInst, NULL);
-
-    yPos += 20;
-    ctx->hWeekList = CreateWindowExW(0, WC_LISTVIEWW, NULL,
-        WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_NOSORTHEADER,
-        15, yPos, dlgW - 30, 70, hDlg, NULL, hInst, NULL);
-    ListView_SetExtendedListViewStyle(ctx->hWeekList, LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT);
-
-    lc.cx = 100; lc.pszText = (LPWSTR)L"周"; ListView_InsertColumn(ctx->hWeekList, 0, &lc);
-    lc.cx = 140; lc.pszText = (LPWSTR)L"日期范围"; ListView_InsertColumn(ctx->hWeekList, 1, &lc);
-    lc.cx = 150; lc.pszText = (LPWSTR)L"累计时长"; ListView_InsertColumn(ctx->hWeekList, 2, &lc);
-
-    yPos += 78;
-
-    ctx->hLabelPlay = CreateWindowExW(0, L"STATIC", L"我常听的",
-        WS_CHILD | WS_VISIBLE, 15, yPos, 180, 20, hDlg, NULL, hInst, NULL);
-
-    yPos += 20;
-    ctx->hPlayCountList = CreateWindowExW(0, WC_LISTVIEWW, NULL,
-        WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_NOSORTHEADER,
-        15, yPos, dlgW - 30, 90, hDlg, NULL, hInst, NULL);
-    ListView_SetExtendedListViewStyle(ctx->hPlayCountList, LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT);
-
-    lc.cx = 40;  lc.pszText = (LPWSTR)L"#";   ListView_InsertColumn(ctx->hPlayCountList, 0, &lc);
-    lc.cx = 250; lc.pszText = (LPWSTR)L"歌曲"; ListView_InsertColumn(ctx->hPlayCountList, 1, &lc);
-    lc.cx = 80;  lc.pszText = (LPWSTR)L"次数"; ListView_InsertColumn(ctx->hPlayCountList, 2, &lc);
-
-    yPos += 98;
-
-    ctx->hTotalText = CreateWindowExW(0, L"STATIC", L"",
-        WS_CHILD | WS_VISIBLE | SS_CENTER,
-        15, yPos, dlgW - 30, 22, hDlg, (HMENU)IDC_STATS_TOTAL, hInst, NULL);
-    SendMessageW(ctx->hTotalText, WM_SETFONT, (WPARAM)hBoldFont, TRUE);
-
-    yPos += 28;
-    CreateWindowExW(0, L"BUTTON", L"导出数据...",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        dlgW / 2 - 120, yPos, 120, 28, hDlg, (HMENU)IDC_STATS_EXPORT, hInst, NULL);
-    CreateWindowExW(0, L"BUTTON", L"关闭",
-        WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-        dlgW / 2 + 20, yPos, 90, 28, hDlg, (HMENU)IDCANCEL, hInst, NULL);
+    ctx->hExport = DialogUi::CreateButton(hDlg, hInst, L"导出数据...", IDC_STATS_EXPORT,
+                                          0, 0, 124, 34, DialogUi::KindPush, ctx->font,
+                                          DialogUi::kFlagPrimary);
+    ctx->hClose = DialogUi::CreateButton(hDlg, hInst, L"关闭", IDCANCEL,
+                                         0, 0, 96, 34, DialogUi::KindPush, ctx->font);
 
     RefreshStatsDisplay(ctx);
 
-    {
-        RECT cr;
-        GetClientRect(hDlg, &cr);
-        ctx->baseW = cr.right;
-        ctx->baseH = cr.bottom;
-        int yp = 15;
-        yp += 62;
-        yp += 34;
-        yp += 20;
-        ctx->yDayList = yp;
-        ctx->hDay = 130;
-        yp += 138;
-        yp += 20;
-        ctx->yWeekList = yp;
-        ctx->hWeek = 70;
-        yp += 78;
-        yp += 20;
-        ctx->yPlayList = yp;
-        ctx->hPlay = 90;
-        yp += 98;
-        ctx->yTotal = yp;
-        yp += 28;
-        ctx->yButtons = yp;
-    }
-
-    {
-        RECT cr;
-        GetClientRect(hDlg, &cr);
-        LayoutStatsControls(ctx, cr.right, cr.bottom);
-    }
-
-    DeleteObject(hBoldFont);
-    DeleteObject(hGuiFont);
+    RECT cr{};
+    GetClientRect(hDlg, &cr);
+    LayoutStatsControls(ctx, cr.right, cr.bottom);
+    ShowWindow(hDlg, SW_SHOWNA);
 }
-

@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -70,6 +71,8 @@ void ParseVorbis(const char* comments, TrackTags& tags) {
                 tags.artist = val;
             } else if (_stricmp(key.c_str(), "TITLE") == 0 && tags.title.empty()) {
                 tags.title = val;
+            } else if (_stricmp(key.c_str(), "ALBUM") == 0 && tags.album.empty()) {
+                tags.album = val;
             }
         }
         comments += strlen(comments) + 1;
@@ -98,12 +101,13 @@ bool ParseId3v2(const char* tag, TrackTags& tags) {
         const char* data = p + 10;
         if (fsz == 0 || data + fsz > end) break;
 
-        if (strcmp(id, "TIT2") == 0 || strcmp(id, "TPE1") == 0) {
+        if (strcmp(id, "TIT2") == 0 || strcmp(id, "TPE1") == 0 || strcmp(id, "TALB") == 0) {
             std::wstring text = DecodeId3Text(data, fsz);
             if (!text.empty()) {
                 std::string utf8 = WideToUtf8(text);
                 if (strcmp(id, "TIT2") == 0) tags.title = utf8;
-                else                         tags.artist = utf8;
+                else if (strcmp(id, "TPE1") == 0) tags.artist = utf8;
+                else tags.album = utf8;
             }
         }
         p = data + fsz;
@@ -116,11 +120,179 @@ bool ParseId3v1(const char* tag, TrackTags& tags) {
 
     std::string artist = TrimId3Field(tag + 33, 30);
     std::string title = TrimId3Field(tag + 3, 30);
-    if (artist.empty() && title.empty()) return false;
+    std::string album = TrimId3Field(tag + 63, 30);
+    if (artist.empty() && title.empty() && album.empty()) return false;
 
     if (tags.artist.empty()) tags.artist = artist;
     if (tags.title.empty()) tags.title = title;
+    if (tags.album.empty()) tags.album = album;
     return true;
+}
+
+namespace {
+
+bool ReadAt(HANDLE h, unsigned long long offset, void* buf, DWORD len) {
+    LARGE_INTEGER li{};
+    li.QuadPart = (LONGLONG)offset;
+    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) return false;
+    DWORD total = 0;
+    while (total < len) {
+        DWORD got = 0;
+        if (!ReadFile(h, (BYTE*)buf + total, len - total, &got, nullptr) || got == 0)
+            return false;
+        total += got;
+    }
+    return true;
+}
+
+unsigned long long FileSizeOf(HANDLE h) {
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz)) return 0;
+    return (unsigned long long)sz.QuadPart;
+}
+
+std::string TrimBytes(std::string s) {
+    while (!s.empty() && (s.back() == '\0' || s.back() == ' ' || s.back() == '\r' || s.back() == '\n'))
+        s.pop_back();
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t')) ++b;
+    return s.substr(b);
+}
+
+void ParseVorbisBlock(const BYTE* block, DWORD size, TrackTags& tags) {
+    if (!block || size < 8) return;
+    DWORD pos = 0;
+    auto rd32 = [&](DWORD& out) -> bool {
+        if (pos + 4 > size) return false;
+        out = (DWORD)block[pos] | ((DWORD)block[pos + 1] << 8) |
+              ((DWORD)block[pos + 2] << 16) | ((DWORD)block[pos + 3] << 24);
+        pos += 4;
+        return true;
+    };
+    DWORD vendorLen = 0;
+    if (!rd32(vendorLen) || vendorLen > size - pos) return;
+    pos += vendorLen;
+    DWORD count = 0;
+    if (!rd32(count)) return;
+    for (DWORD i = 0; i < count; ++i) {
+        DWORD len = 0;
+        if (!rd32(len) || len > size - pos) return;
+        std::string entry((const char*)block + pos, len);
+        pos += len;
+        size_t eq = entry.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = entry.substr(0, eq);
+        std::string val = entry.substr(eq + 1);
+        if (_stricmp(key.c_str(), "ARTIST") == 0 && tags.artist.empty()) tags.artist = val;
+        else if (_stricmp(key.c_str(), "TITLE") == 0 && tags.title.empty()) tags.title = val;
+        else if (_stricmp(key.c_str(), "ALBUM") == 0 && tags.album.empty()) tags.album = val;
+    }
+}
+
+bool ParseFlacFile(HANDLE h, unsigned long long fileSize, TrackTags& tags) {
+    unsigned long long off = 4;
+    bool any = false;
+    while (off + 4 <= fileSize) {
+        BYTE hdr[4]{};
+        if (!ReadAt(h, off, hdr, 4)) break;
+        off += 4;
+        bool last = (hdr[0] & 0x80) != 0;
+        int type = hdr[0] & 0x7F;
+        DWORD len = ((DWORD)hdr[1] << 16) | ((DWORD)hdr[2] << 8) | hdr[3];
+        if (off + len > fileSize) break;
+        if (type == 4) {  // VORBIS_COMMENT
+            if (len <= 4u * 1024 * 1024) {
+                std::vector<BYTE> block(len);
+                if (ReadAt(h, off, block.data(), len)) {
+                    ParseVorbisBlock(block.data(), len, tags);
+                    any = true;
+                }
+            }
+        }
+        off += len;
+        if (last) break;
+    }
+    return any;
+}
+
+bool ParseWavFile(HANDLE h, unsigned long long fileSize, TrackTags& tags) {
+    unsigned long long off = 12;
+    bool any = false;
+    while (off + 8 <= fileSize) {
+        BYTE ch[8]{};
+        if (!ReadAt(h, off, ch, 8)) break;
+        DWORD len = (DWORD)ch[4] | ((DWORD)ch[5] << 8) | ((DWORD)ch[6] << 16) | ((DWORD)ch[7] << 24);
+        unsigned long long dataOff = off + 8;
+        if (dataOff + len > fileSize) len = (DWORD)(fileSize - dataOff);
+        if (memcmp(ch, "id3 ", 4) == 0 || memcmp(ch, "ID3 ", 4) == 0) {
+            if (len > 10 && len <= 16u * 1024 * 1024) {
+                std::vector<char> block(len);
+                if (ReadAt(h, dataOff, block.data(), len) && memcmp(block.data(), "ID3", 3) == 0) {
+                    if (ParseId3v2(block.data(), tags)) any = true;
+                }
+            }
+        } else if (memcmp(ch, "LIST", 4) == 0 && len >= 4 && len <= 4u * 1024 * 1024) {
+            std::vector<BYTE> block(len);
+            if (ReadAt(h, dataOff, block.data(), len) && memcmp(block.data(), "INFO", 4) == 0) {
+                DWORD pos = 4;
+                while (pos + 8 <= len) {
+                    const BYTE* sub = block.data() + pos;
+                    DWORD slen = (DWORD)sub[4] | ((DWORD)sub[5] << 8) |
+                                 ((DWORD)sub[6] << 16) | ((DWORD)sub[7] << 24);
+                    pos += 8;
+                    if (slen > len - pos) break;
+                    std::string val = TrimBytes(std::string((const char*)block.data() + pos, slen));
+                    if (!val.empty()) {
+                        if (memcmp(sub, "INAM", 4) == 0 && tags.title.empty()) { tags.title = val; any = true; }
+                        else if (memcmp(sub, "IART", 4) == 0 && tags.artist.empty()) { tags.artist = val; any = true; }
+                        else if (memcmp(sub, "IPRD", 4) == 0 && tags.album.empty()) { tags.album = val; any = true; }
+                    }
+                    pos += slen + (slen & 1);
+                }
+            }
+        }
+        off = dataOff + len + (len & 1);
+    }
+    return any;
+}
+
+}  // namespace
+
+bool ParseFileTags(const std::wstring& path, TrackTags& tags) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    unsigned long long fileSize = FileSizeOf(h);
+    BYTE head[12]{};
+    bool any = false;
+    if (fileSize >= 12 && ReadAt(h, 0, head, 12)) {
+        if (memcmp(head, "fLaC", 4) == 0) {
+            any = ParseFlacFile(h, fileSize, tags);
+        } else if (memcmp(head, "ID3", 3) == 0) {
+            BYTE hdr[10]{};
+            if (ReadAt(h, 0, hdr, 10)) {
+                DWORD size = ((DWORD)(hdr[6] & 0x7F) << 21) | ((DWORD)(hdr[7] & 0x7F) << 14) |
+                             ((DWORD)(hdr[8] & 0x7F) << 7) | (DWORD)(hdr[9] & 0x7F);
+                if (size > 0 && size <= 16u * 1024 * 1024) {
+                    std::vector<char> block(10 + (size_t)size);
+                    if (ReadAt(h, 0, block.data(), (DWORD)block.size())) {
+                        any = ParseId3v2(block.data(), tags);
+                    }
+                }
+            }
+        } else if (memcmp(head, "RIFF", 4) == 0 && memcmp(head + 8, "WAVE", 4) == 0) {
+            any = ParseWavFile(h, fileSize, tags);
+        }
+    }
+    // ID3v1 兜底: 仅补空字段 (MP3 末尾 128 字节)
+    if (fileSize >= 128 && (tags.title.empty() || tags.artist.empty() || tags.album.empty())) {
+        BYTE tail[128]{};
+        if (ReadAt(h, fileSize - 128, tail, 128) && memcmp(tail, "TAG", 3) == 0) {
+            if (ParseId3v1((const char*)tail, tags)) any = true;
+        }
+    }
+    CloseHandle(h);
+    return any;
 }
 
 }  // namespace MetadataParser

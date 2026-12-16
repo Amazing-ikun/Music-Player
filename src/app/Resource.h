@@ -56,6 +56,7 @@ constexpr int ID_SETTINGS_RESCAN_DURATIONS = 2032;
 constexpr int ID_SETTINGS_LYRICS          = 2033;
 constexpr int ID_FILE_MATCH_LYRICS        = 2034;
 constexpr int ID_SETTINGS_LYRICS_OPTIONS  = 2035;
+constexpr int ID_SETTINGS_PERSONALIZE     = 2036;
 
 // Custom Window Messages
 constexpr UINT WM_USER_SONG_END    = WM_USER + 100;
@@ -69,6 +70,7 @@ constexpr UINT_PTR TIMER_ID_DURATION_SCAN = 3002;
 constexpr UINT_PTR TIMER_ID_TRAY_READD = 3003;
 constexpr UINT_PTR TIMER_ID_TRAY_WATCHDOG = 3004;
 constexpr UINT_PTR TIMER_ID_MARQUEE = 3005;
+constexpr UINT_PTR TIMER_ID_WALLPAPER = 3006;
 
 // Resource ID (must be #define — RC compiler doesn't understand constexpr)
 #define IDI_APP_ICON 101

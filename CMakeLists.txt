@@ -92,6 +92,8 @@ set(SOURCES
     src/ui/Theme.cpp
     src/ui/Wallpaper.h
     src/ui/Wallpaper.cpp
+    src/ui/WallpaperCrop.h
+    src/ui/WallpaperCrop.cpp
     src/playlist/DurationCache.h
     src/playlist/DurationCache.cpp
     src/playlist/DurationScanService.h
@@ -136,6 +138,8 @@ set(SOURCES
     src/ui/dialogs/StatsDialog.cpp
     src/ui/dialogs/HotkeyDialog.cpp
     src/ui/dialogs/PersonalizationDialog.cpp
+    src/ui/dialogs/WallpaperAdjustDialog.h
+    src/ui/dialogs/WallpaperAdjustDialog.cpp
 )
 
 # 单一版本源: Version.h.in → <build>/Version.h, 供 app.rc 与 AppInfo.cpp 共用
@@ -244,6 +248,7 @@ if (MUSICPLAYER_BUILD_TESTS)
         src/ui/TrayIcon.cpp
         src/ui/TrayController.cpp
         src/ui/Theme.cpp
+        src/ui/WallpaperCrop.cpp
     )
     target_include_directories(MusicPlayerTests PRIVATE
         ${MUSICPLAYER_INCLUDE_DIRS}

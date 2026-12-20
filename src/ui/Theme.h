@@ -22,13 +22,19 @@ struct Prefs {
     int wallpaperVisible = 40;        // 0..100
     int wallpaperBlur = 0;            // 0..100
     bool wallpaperBar = false;        // 同时覆盖底部播放栏
+    int wallpaperZoomPermille = 1000; // 1000..5000 (100%..500%)
+    int wallpaperCenterXPpm = 500000; // 0..1000000
+    int wallpaperCenterYPpm = 500000; // 0..1000000
 
     bool operator==(const Prefs& o) const {
         return mode == o.mode && accentPreset == o.accentPreset &&
                accentCustom == o.accentCustom && wallpaperFile == o.wallpaperFile &&
                wallpaperEnabled == o.wallpaperEnabled &&
                wallpaperVisible == o.wallpaperVisible && wallpaperBlur == o.wallpaperBlur &&
-               wallpaperBar == o.wallpaperBar;
+               wallpaperBar == o.wallpaperBar &&
+               wallpaperZoomPermille == o.wallpaperZoomPermille &&
+               wallpaperCenterXPpm == o.wallpaperCenterXPpm &&
+               wallpaperCenterYPpm == o.wallpaperCenterYPpm;
     }
     bool operator!=(const Prefs& o) const { return !(*this == o); }
 };

@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <memory>
 #include <string>
+#include <vector>
 #include "Theme.h"
 
 // ============================================
@@ -24,6 +25,9 @@ struct Config {
     int clientW = 0;
     int clientH = 0;
     int barHeight = 0;
+    int zoomPermille = 1000;      // 相对最小铺满比例, 1000..5000
+    int centerXPpm = 500000;      // 相对整图中心, 0..1000000
+    int centerYPpm = 500000;
 };
 
 class Renderer {
@@ -55,6 +59,15 @@ private:
     bool m_failed = false;
     void UpdateDerived();
 };
+
+// 编辑器预览用: 按 EXIF 方向纠正后的完整图片缩略图 (BGRA, 最长边不超过 maxSide)
+struct Thumbnail {
+    int width = 0, height = 0;          // 缩略图尺寸
+    int imageWidth = 0, imageHeight = 0; // 完整原图(纠正方向后)尺寸
+    std::vector<BYTE> bgra;
+};
+bool LoadOrientedThumbnail(const std::wstring& path, int maxSide, Thumbnail& out,
+                           std::wstring& error);
 
 // 校验图片能否解码 (JPEG / PNG / BMP)
 bool ValidateImage(const std::wstring& path, std::wstring& error);

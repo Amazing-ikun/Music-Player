@@ -46,6 +46,7 @@
 #include "PlaylistSidebar.h"
 #include "Theme.h"
 #include "Wallpaper.h"
+#include "WallpaperCrop.h"
 #include "DialogUi.h"
 #include "PlaylistActions.h"
 #include "TimeFormat.h"
@@ -1402,6 +1403,15 @@ private:
         cfg.clientW = rc.right;
         cfg.clientH = rc.bottom;
         cfg.barHeight = panel;
+        cfg.zoomPermille = std::clamp(m_runtimePrefs.wallpaperZoomPermille,
+                                      WallpaperCrop::kZoomMinPermille,
+                                      WallpaperCrop::kZoomMaxPermille);
+        cfg.centerXPpm = std::clamp(m_runtimePrefs.wallpaperCenterXPpm,
+                                    WallpaperCrop::kCenterMinPpm,
+                                    WallpaperCrop::kCenterMaxPpm);
+        cfg.centerYPpm = std::clamp(m_runtimePrefs.wallpaperCenterYPpm,
+                                    WallpaperCrop::kCenterMinPpm,
+                                    WallpaperCrop::kCenterMaxPpm);
         m_wallpaper.Configure(cfg);
         KillTimer(m_hwnd, TIMER_ID_WALLPAPER);
         if (m_nowPlayingActive) {
@@ -2856,6 +2866,15 @@ private:
         p.wallpaperVisible = std::clamp(m_settings.wallpaperVisible, 0, 100);
         p.wallpaperBlur = std::clamp(m_settings.wallpaperBlur, 0, 100);
         p.wallpaperBar = m_settings.wallpaperBar;
+        p.wallpaperZoomPermille = std::clamp(m_settings.wallpaperZoomPermille,
+                                             WallpaperCrop::kZoomMinPermille,
+                                             WallpaperCrop::kZoomMaxPermille);
+        p.wallpaperCenterXPpm = std::clamp(m_settings.wallpaperCenterXPpm,
+                                           WallpaperCrop::kCenterMinPpm,
+                                           WallpaperCrop::kCenterMaxPpm);
+        p.wallpaperCenterYPpm = std::clamp(m_settings.wallpaperCenterYPpm,
+                                           WallpaperCrop::kCenterMinPpm,
+                                           WallpaperCrop::kCenterMaxPpm);
         return p;
     }
 
@@ -2868,29 +2887,83 @@ private:
         m_settings.wallpaperVisible = p.wallpaperVisible;
         m_settings.wallpaperBlur = p.wallpaperBlur;
         m_settings.wallpaperBar = p.wallpaperBar;
+        m_settings.wallpaperZoomPermille = p.wallpaperZoomPermille;
+        m_settings.wallpaperCenterXPpm = p.wallpaperCenterXPpm;
+        m_settings.wallpaperCenterYPpm = p.wallpaperCenterYPpm;
     }
 
-    bool CommitPersonalization(const Theme::Prefs& draft, const std::wstring& stagedFile,
-                               const std::wstring& relName, std::wstring& error) {
+    static bool CanReadExistingFile(const std::wstring& path) {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        CloseHandle(h);
+        return true;
+    }
+
+    bool CommitPersonalization(const Theme::Prefs& draftIn, PersonalizeApplyRequest& req) {
+        Theme::Prefs draft = draftIn;
+        draft.wallpaperVisible = std::clamp(draft.wallpaperVisible, 0, 100);
+        draft.wallpaperBlur = std::clamp(draft.wallpaperBlur, 0, 100);
+        draft.wallpaperZoomPermille = std::clamp(draft.wallpaperZoomPermille,
+                                                 WallpaperCrop::kZoomMinPermille,
+                                                 WallpaperCrop::kZoomMaxPermille);
+        draft.wallpaperCenterXPpm = std::clamp(draft.wallpaperCenterXPpm,
+                                               WallpaperCrop::kCenterMinPpm,
+                                               WallpaperCrop::kCenterMaxPpm);
+        draft.wallpaperCenterYPpm = std::clamp(draft.wallpaperCenterYPpm,
+                                               WallpaperCrop::kCenterMinPpm,
+                                               WallpaperCrop::kCenterMaxPpm);
+        if (draft.wallpaperFile.empty()) draft.wallpaperEnabled = false;
         std::wstring dataDir = GetDataDirectory();
-        std::wstring keep;
-        if (!draft.wallpaperFile.empty()) {
-            if (!Wallpaper::IsValidResourceName(draft.wallpaperFile)) {
-                error = L"壁纸资源名无效";
+        std::wstring keep = draft.wallpaperFile;
+        if (!keep.empty() && !Wallpaper::IsValidResourceName(keep)) {
+            req.error = L"壁纸资源名无效";
+            return false;
+        }
+        bool committedNew = false;
+        if (!keep.empty() && !req.relName.empty() && keep == req.relName && !req.stagedFile.empty()) {
+            if (!Wallpaper::CommitImport(req.stagedFile, dataDir, req.relName, req.error))
+                return false;
+            committedNew = true;
+        }
+        if (!keep.empty()) {
+            std::wstring finalPath = Wallpaper::ResourcePath(keep);
+            if (!CanReadExistingFile(finalPath)) {
+                req.error = L"无法读取壁纸，请重新选择图片";
+                if (committedNew) {
+                    req.stagedFile = finalPath;
+                    req.stagedCommitted = true;
+                }
                 return false;
             }
-            if (draft.wallpaperFile == relName && !stagedFile.empty()) {
-                if (!Wallpaper::CommitImport(stagedFile, dataDir, relName, error))
-                    return false;
-            }
-            keep = draft.wallpaperFile;
         }
-        Wallpaper::CleanupUnused(dataDir, keep);
+        // 保留旧设置与旧资源, 先保存新设置; 失败时不清理任何旧文件
+        Settings candidate = m_settings;
+        candidate.themeMode = draft.mode;
+        candidate.accentPreset = draft.accentPreset;
+        candidate.accentCustom = draft.accentCustom;
+        candidate.wallpaperFile = draft.wallpaperFile;
+        candidate.wallpaperEnabled = draft.wallpaperEnabled;
+        candidate.wallpaperVisible = draft.wallpaperVisible;
+        candidate.wallpaperBlur = draft.wallpaperBlur;
+        candidate.wallpaperBar = draft.wallpaperBar;
+        candidate.wallpaperZoomPermille = draft.wallpaperZoomPermille;
+        candidate.wallpaperCenterXPpm = draft.wallpaperCenterXPpm;
+        candidate.wallpaperCenterYPpm = draft.wallpaperCenterYPpm;
+        if (!candidate.Save(DataFile(L"settings"))) {
+            req.error = L"无法保存设置，请检查数据目录权限";
+            if (committedNew) {
+                req.stagedFile = Wallpaper::ResourcePath(keep);
+                req.stagedCommitted = true;
+                ApplyRuntimePrefs(draft, req.stagedFile, true);
+            }
+            return false;
+        }
+        m_settings = candidate;
         m_appliedPrefs = draft;
         if (m_appliedPrefs.wallpaperFile.empty()) m_appliedPrefs.wallpaperEnabled = false;
-        WritePrefsToSettings(m_appliedPrefs);
-        m_settings.Save(DataFile(L"settings"));
         ApplyRuntimePrefs(m_appliedPrefs, L"", false);
+        Wallpaper::CleanupUnused(dataDir, keep);
         return true;
     }
 
@@ -2899,12 +2972,20 @@ private:
         cb.onPreview = [this](const Theme::Prefs& draft, const std::wstring& sourceOverride) {
             ApplyRuntimePrefs(draft, sourceOverride, true);
         };
-        cb.onApply = [this](const Theme::Prefs& draft, const std::wstring& stagedFile,
-                            const std::wstring& relName, std::wstring& error) -> bool {
-            return CommitPersonalization(draft, stagedFile, relName, error);
+        cb.onApply = [this](const Theme::Prefs& draft, PersonalizeApplyRequest& req) -> bool {
+            return CommitPersonalization(draft, req);
         };
         cb.onCancel = [this]() {
             ApplyRuntimePrefs(m_appliedPrefs, L"", false);
+            Wallpaper::CleanupUnused(GetDataDirectory(), m_appliedPrefs.wallpaperFile);
+        };
+        cb.getTarget = [this](int& cw, int& ch, int& bh) -> bool {
+            RECT rc{};
+            if (!GetClientRect(m_hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return false;
+            cw = rc.right;
+            ch = rc.bottom;
+            bh = m_barHeight > 0 ? m_barHeight : (rc.right <= 900 ? 72 : 84);
+            return true;
         };
         ::ShowPersonalizationDialog(m_hInst, m_hwnd, m_appliedPrefs, cb);
     }

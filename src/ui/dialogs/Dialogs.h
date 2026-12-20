@@ -45,14 +45,22 @@ void ShowStatsWindow(HINSTANCE hInst, HWND owner, const StatsData& data);
 bool ShowHotkeyDialog(HINSTANCE hInst, HWND owner, HotkeyBinding* bindings, int count);
 
 // 个性化设置窗口 (模态): draft 为窗口内部草稿; 预览/应用/取消由宿主回调处理。
+struct PersonalizeApplyRequest {
+    std::wstring stagedFile;       // 输入: 待提交暂存路径; 失败时可能更新为可读资源路径
+    std::wstring relName;
+    bool stagedCommitted = false;  // 输出: stagedFile 已提交为正式资源(非临时暂存)
+    std::wstring error;            // 输出: 具体失败原因
+};
+
 struct PersonalizeCallbacks {
     // 草稿变化时实时预览 (sourceOverride 非空表示预览暂存的新壁纸路径)
     std::function<void(const Theme::Prefs& draft, const std::wstring& sourceOverride)> onPreview;
-    // 应用当前草稿; stagedFile/relName 非空表示需把暂存图片提交为壁纸资源
-    std::function<bool(const Theme::Prefs& draft, const std::wstring& stagedFile,
-                       const std::wstring& relName, std::wstring& error)> onApply;
+    // 应用当前草稿
+    std::function<bool(const Theme::Prefs& draft, PersonalizeApplyRequest& req)> onApply;
     // 取消/关闭窗口时恢复到上次已应用状态
     std::function<void()> onCancel;
+    // 获取主窗口实际壁纸目标区域 (客户区宽高、实际播放栏高度)
+    std::function<bool(int& clientW, int& clientH, int& barHeight)> getTarget;
 };
 void ShowPersonalizationDialog(HINSTANCE hInst, HWND owner, const Theme::Prefs& applied,
                                const PersonalizeCallbacks& callbacks);

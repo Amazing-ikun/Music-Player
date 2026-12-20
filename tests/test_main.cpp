@@ -23,6 +23,7 @@
 #include "DurationCache.h"
 #include "Marquee.h"
 #include "Theme.h"
+#include "WallpaperCrop.h"
 
 #include <algorithm>
 #include <cmath>
@@ -540,7 +541,10 @@ void TestThemeSettings() {
     s.wallpaperVisible = 77;
     s.wallpaperBlur = 33;
     s.wallpaperBar = true;
-    s.Save(file);
+    s.wallpaperZoomPermille = 2500;
+    s.wallpaperCenterXPpm = 750000;
+    s.wallpaperCenterYPpm = 123456;
+    CHECK(s.Save(file));
     Settings loaded;
     loaded.Load(file);
     CHECK(loaded.themeMode == 2);
@@ -551,6 +555,67 @@ void TestThemeSettings() {
     CHECK(loaded.wallpaperVisible == 77);
     CHECK(loaded.wallpaperBlur == 33);
     CHECK(loaded.wallpaperBar);
+    CHECK(loaded.wallpaperZoomPermille == 2500);
+    CHECK(loaded.wallpaperCenterXPpm == 750000);
+    CHECK(loaded.wallpaperCenterYPpm == 123456);
+
+    // v2.5.0 旧配置没有取景字段: 默认居中铺满, 其他字段保持
+    CHECK(WriteTextUtf8(file,
+        L"theme_mode=1\naccent_preset=2\nwallpaper_enabled=1\n"
+        L"wallpaper_file=wallpaper_0123456789ab.png\nwallpaper_visible=66\n"));
+    Settings legacyWallpaper;
+    legacyWallpaper.Load(file);
+    CHECK(legacyWallpaper.themeMode == 1);
+    CHECK(legacyWallpaper.accentPreset == 2);
+    CHECK(legacyWallpaper.wallpaperVisible == 66);
+    CHECK(legacyWallpaper.wallpaperZoomPermille == 1000);
+    CHECK(legacyWallpaper.wallpaperCenterXPpm == 500000);
+    CHECK(legacyWallpaper.wallpaperCenterYPpm == 500000);
+
+    // 取景字段缺项/非法/溢出/尾随字符/越界: 整组回退默认, 其他设置保留
+    const wchar_t* badCropCases[] = {
+        L"wallpaper_zoom_permille=1500\nwallpaper_center_x_ppm=600000\n",
+        L"wallpaper_zoom_permille=1500abc\nwallpaper_center_x_ppm=600000\nwallpaper_center_y_ppm=400000\n",
+        L"wallpaper_zoom_permille=999999999999999\nwallpaper_center_x_ppm=600000\nwallpaper_center_y_ppm=400000\n",
+        L"wallpaper_zoom_permille=5001\nwallpaper_center_x_ppm=600000\nwallpaper_center_y_ppm=400000\n",
+        L"wallpaper_zoom_permille=1500\nwallpaper_center_x_ppm=-1\nwallpaper_center_y_ppm=400000\n",
+        L"wallpaper_zoom_permille=1500\nwallpaper_center_x_ppm=600000\nwallpaper_center_y_ppm=1000001\n",
+        L"wallpaper_zoom_permille=1500\nwallpaper_center_x_ppm=600000\nwallpaper_center_y_ppm=400000x\n",
+    };
+    for (const wchar_t* cropText : badCropCases) {
+        CHECK(WriteTextUtf8(file, std::wstring(L"theme_mode=1\naccent_preset=2\n") + cropText));
+        Settings badCrop;
+        badCrop.Load(file);
+        CHECK(badCrop.themeMode == 1);
+        CHECK(badCrop.accentPreset == 2);
+        CHECK(badCrop.wallpaperZoomPermille == 1000);
+        CHECK(badCrop.wallpaperCenterXPpm == 500000);
+        CHECK(badCrop.wallpaperCenterYPpm == 500000);
+    }
+
+    // 超过旧固定 4096 字节缓冲的配置文件也能完整读取
+    {
+        std::wstring big;
+        for (int i = 0; i < 700; ++i) big += L"hk_key" + std::to_wstring(i) + L"=1\n";
+        big += L"wallpaper_zoom_permille=1750\nwallpaper_center_x_ppm=250000\n"
+               L"wallpaper_center_y_ppm=750000\nwallpaper_visible=55\n";
+        CHECK(WriteTextUtf8(file, big));
+        Settings bigLoaded;
+        bigLoaded.Load(file);
+        CHECK(bigLoaded.wallpaperZoomPermille == 1750);
+        CHECK(bigLoaded.wallpaperCenterXPpm == 250000);
+        CHECK(bigLoaded.wallpaperCenterYPpm == 750000);
+        CHECK(bigLoaded.wallpaperVisible == 55);
+    }
+
+    // 不可写路径返回失败
+    Settings saveFail;
+    CHECK(!saveFail.Save(dir + L"\\no_such_subdir\\settings.mpdf"));
+    // 目标只读时原子替换失败且不报告成功
+    CHECK(saveFail.Save(file));
+    SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_READONLY);
+    CHECK(!saveFail.Save(file));
+    SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_NORMAL);
 
     CHECK(WriteTextUtf8(file,
         L"theme_mode=9\naccent_preset=8\nwallpaper_visible=999\nwallpaper_blur=-4\n"
@@ -1060,6 +1125,111 @@ void TestMarquee() {
     CHECK(Marquee::OffsetAt(restart + scrollLoop + Marquee::kDwellMs - 1, text, view) == endX);
 }
 
+bool Near(double a, double b, double eps = 1e-6) {
+    return std::fabs(a - b) <= eps;
+}
+
+void TestWallpaperCrop() {
+    using namespace WallpaperCrop;
+    const double W = 4000, H = 3000, A = 1600, B = 900;
+    State def;
+    Rect r = ComputeCrop(A, B, W, H, def);
+    CHECK(Near(r.x, 0) && Near(r.y, 375) && Near(r.width, 4000) && Near(r.height, 2250));
+
+    State z2; z2.zoom = 2.0;
+    r = ComputeCrop(A, B, W, H, z2);
+    CHECK(Near(r.x, 1000) && Near(r.y, 937.5) && Near(r.width, 2000) && Near(r.height, 1125));
+
+    r = ComputeCrop(1600, 1000, W, H, def);
+    CHECK(Near(r.x, 0) && Near(r.y, 250) && Near(r.width, 4000) && Near(r.height, 2500));
+
+    // 拖到最右下角 (源矩形最大偏移), 再从边缘反向拖动应立即生效
+    State drag = z2;
+    r = PanPreview(drag, A, B, W, H, -100000, -100000, 1600, 900);
+    CHECK(Near(r.x, 2000) && Near(r.y, 1875) && Near(r.width, 2000) && Near(r.height, 1125));
+    Rect r2 = PanPreview(drag, A, B, W, H, 1, 0, 1600, 900);
+    CHECK(r2.x < r.x && Near(r2.y, r.y));
+    // 向右溢出的拖动保持在左边界; 反向拖动立即离开边缘
+    State left = z2;
+    Rect rl = PanPreview(left, A, B, W, H, 100000, 0, 1600, 900);
+    CHECK(Near(rl.x, 0));
+    Rect rl2 = PanPreview(left, A, B, W, H, -1, 0, 1600, 900);
+    CHECK(rl2.x > rl.x);
+
+    // 滚轮/滑块缩放锚点不动
+    State anchor; anchor.zoom = 2.0;
+    Rect before = ComputeCrop(A, B, W, H, anchor);
+    double u = 0.25, v = 0.75;
+    double ax = before.x + u * before.width;
+    double ay = before.y + v * before.height;
+    Rect after = ZoomPreview(anchor, A, B, W, H, 3.0, u, v);
+    CHECK(Near(after.x + u * after.width, ax, 1e-4));
+    CHECK(Near(after.y + v * after.height, ay, 1e-4));
+    CHECK(Near(anchor.zoom, 3.0));
+    // 中心缩放锚点
+    State center; center.zoom = 1.4;
+    Rect cb = ComputeCrop(A, B, W, H, center);
+    double ccx = cb.x + cb.width * 0.5, ccy = cb.y + cb.height * 0.5;
+    Rect ca = ZoomPreview(center, A, B, W, H, 2.6, 0.5, 0.5);
+    CHECK(Near(ca.x + ca.width * 0.5, ccx, 1e-4));
+    CHECK(Near(ca.y + ca.height * 0.5, ccy, 1e-4));
+
+    // 缩放上下限
+    State lo; lo.zoom = 0.2;
+    Rect rlo = ComputeCrop(A, B, W, H, lo);
+    CHECK(Near(rlo.height, 2250));
+    State hi; hi.zoom = 99.0;
+    Rect rhi = ComputeCrop(A, B, W, H, hi);
+    CHECK(Near(rhi.width, 800) && Near(rhi.height, 450));
+
+    // 无效/零尺寸与极端图片
+    Rect bad = ComputeCrop(0, B, W, H, def);
+    CHECK(bad.width == 0 && bad.height == 0);
+    bad = ComputeCrop(A, B, 0, H, def);
+    CHECK(bad.width == 0 && bad.height == 0);
+    Rect one = ComputeCrop(A, B, 1, 1, def);
+    CHECK(one.width > 0 && one.height > 0 && std::isfinite(one.x) && std::isfinite(one.y));
+    Rect wide = ComputeCrop(A, B, 100000, 1, def);
+    CHECK(wide.width > 0 && wide.height == 1 && wide.x >= 0 && wide.x + wide.width <= 100000 + 1e-6);
+    Rect tall = ComputeCrop(A, B, 1, 100000, def);
+    CHECK(tall.height > 0 && tall.width == 1 && tall.y >= 0 && tall.y + tall.height <= 100000 + 1e-6);
+    // 竖图/方图/小图
+    Rect portrait = ComputeCrop(A, B, 1000, 8000, def);
+    CHECK(Near(portrait.width, 1000) && Near(portrait.height, 562.5) && Near(portrait.y, 3718.75));
+    Rect square = ComputeCrop(A, B, 1000, 1000, def);
+    CHECK(Near(square.width, 1000) && Near(square.height, 562.5));
+    Rect small = ComputeCrop(A, B, 20, 10, def);
+    CHECK(small.width <= 20 && small.height <= 10 && small.width > 0 && small.height > 0);
+
+    // 窗口宽->窄->宽 / 底栏开->关->开: 仅临时限位, 状态不被改写
+    State keep; keep.cx = 0.72; keep.cy = 0.33; keep.zoom = 2.4;
+    State keepCopy = keep;
+    Rect rw1 = ComputeCrop(1600, 900, W, H, keep);
+    Rect rn = ComputeCrop(800, 900, W, H, keep);
+    Rect rw2 = ComputeCrop(1600, 900, W, H, keep);
+    CHECK(Near(rw1.x, rw2.x) && Near(rw1.y, rw2.y) &&
+          Near(rw1.width, rw2.width) && Near(rw1.height, rw2.height));
+    CHECK(rn.width > 0 && rn.height > 0);
+    Rect bar1 = ComputeCrop(1600, 900, W, H, keep);
+    Rect bar2 = ComputeCrop(1600, 1100, W, H, keep);
+    Rect bar3 = ComputeCrop(1600, 900, W, H, keep);
+    CHECK(Near(bar1.x, bar3.x) && Near(bar1.y, bar3.y));
+    CHECK(bar2.width > 0 && bar2.height > 0);
+    CHECK(Near(keep.cx, keepCopy.cx) && Near(keep.cy, keepCopy.cy) && Near(keep.zoom, keepCopy.zoom));
+
+    // 配置整数往返幂等, 无累积漂移
+    int zp = 0, xp = 0, yp = 0;
+    State s0; s0.cx = 0.6234567; s0.cy = 0.4123456; s0.zoom = 2.34567;
+    ToConfigInts(s0, zp, xp, yp);
+    State s1; FromConfigInts(zp, xp, yp, s1);
+    int zp2 = 0, xp2 = 0, yp2 = 0;
+    ToConfigInts(s1, zp2, xp2, yp2);
+    CHECK(zp == zp2 && xp == xp2 && yp == yp2);
+    CHECK(zp == 2346 && xp == 623457 && yp == 412346);
+    State norm = NormalizeState(State{ -1.0, 2.0, 0.0 });
+    CHECK(Near(norm.cx, 0.0) && Near(norm.cy, 1.0) && Near(norm.zoom, 1.0));
+}
+
 }  // namespace
 
 int main() {
@@ -1073,6 +1243,7 @@ int main() {
     TestMetadataParser();
     TestThemePalette();
     TestThemeSettings();
+    TestWallpaperCrop();
     TestTrayTip();
     TestTimeFormat();
     TestLoudnessCache();

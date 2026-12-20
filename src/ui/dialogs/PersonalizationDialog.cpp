@@ -5,6 +5,8 @@
 #include "PathUtil.h"
 #include "Settings.h"
 #include "Wallpaper.h"
+#include "WallpaperCrop.h"
+#include "WallpaperAdjustDialog.h"
 #include "TextFile.h"
 
 #include <commdlg.h>
@@ -29,6 +31,7 @@ constexpr int IDC_WP_ENABLE           = 722;
 constexpr int IDC_WP_VISIBLE          = 723;
 constexpr int IDC_WP_BLUR             = 724;
 constexpr int IDC_WP_BAR              = 725;
+constexpr int IDC_WP_ADJUST           = 726;
 constexpr int IDC_RESTORE_DEFAULTS    = 730;
 constexpr int IDC_APPLY               = 731;
 
@@ -379,6 +382,7 @@ struct PersonalizeCtx {
     std::wstring stagedPath;
     std::wstring stagedRelName;
     std::wstring stagedDisplayName;
+    bool stagedCommitted = false;
     const PersonalizeCallbacks* callbacks = nullptr;
     bool updating = false;
 
@@ -387,7 +391,8 @@ struct PersonalizeCtx {
     HWND hCustomBtn = nullptr;
     HWND hCustomValue = nullptr;
     HWND hWpStatus = nullptr;
-    HWND hWpChoose = nullptr, hWpRemove = nullptr, hWpEnable = nullptr;
+    HWND hWpChoose = nullptr, hWpRemove = nullptr, hWpEnable = nullptr, hWpAdjust = nullptr;
+    HWND hWpHint = nullptr;
     HWND hLblVisible = nullptr, hLblBlur = nullptr;
     HWND hVisible = nullptr, hBlur = nullptr;
     HWND hValVisible = nullptr, hValBlur = nullptr;
@@ -437,6 +442,12 @@ void UpdateControls(PersonalizeCtx* c) {
     }
     if (c->hWpChoose) EnableWindow(c->hWpChoose, TRUE);
     if (c->hWpRemove) EnableWindow(c->hWpRemove, hasImage);
+    if (c->hWpAdjust) EnableWindow(c->hWpAdjust, hasImage);
+    if (c->hWpHint) {
+        bool showHint = hasImage && Theme::IsHighContrast();
+        if (showHint) SetWindowTextW(c->hWpHint, L"当前高对比度模式下不显示壁纸");
+        ShowWindow(c->hWpHint, showHint ? SW_SHOWNA : SW_HIDE);
+    }
     if (c->hWpEnable) {
         DialogUi::SetChecked(c->hWpEnable, c->draft.wallpaperEnabled);
         EnableWindow(c->hWpEnable, hasImage);
@@ -481,25 +492,32 @@ void NotifyPreview(PersonalizeCtx* c) {
 
 bool ApplyDraft(PersonalizeCtx* c) {
     if (!c || !c->callbacks || !c->callbacks->onApply) return true;
-    std::wstring error;
-    std::wstring staged = c->stagedPath;
-    std::wstring rel = c->stagedRelName;
-    if (c->draft.wallpaperFile.empty()) { staged.clear(); rel.clear(); }
-    else if (!c->stagedPath.empty() && c->draft.wallpaperFile == c->stagedRelName) {
-        // use staged
+    PersonalizeApplyRequest req;
+    req.relName = c->stagedRelName;
+    if (c->draft.wallpaperFile.empty()) {
+        req.relName.clear();
+    } else if (!c->stagedPath.empty() && c->draft.wallpaperFile == c->stagedRelName) {
+        req.stagedFile = c->stagedPath;
     } else {
-        staged.clear();
-        rel = c->draft.wallpaperFile;
+        req.relName.clear();
     }
-    if (!c->callbacks->onApply(c->draft, staged, rel, error)) {
-        MessageBoxW(c->hDlg, error.empty() ? L"无法应用壁纸设置。" : error.c_str(),
+    if (!c->callbacks->onApply(c->draft, req)) {
+        if (!req.stagedFile.empty() && req.stagedFile != c->stagedPath) {
+            c->stagedPath = req.stagedFile;
+            c->stagedCommitted = req.stagedCommitted;
+        } else if (req.stagedCommitted) {
+            c->stagedCommitted = true;
+        }
+        MessageBoxW(c->hDlg, req.error.empty() ? L"无法应用壁纸设置。" : req.error.c_str(),
                     L"应用失败", MB_OK | MB_ICONWARNING);
+        UpdateControls(c);
         return false;
     }
     c->applied = c->draft;
     c->stagedPath.clear();
     c->stagedRelName.clear();
     c->stagedDisplayName.clear();
+    c->stagedCommitted = false;
     UpdateControls(c);
     return true;
 }
@@ -507,10 +525,11 @@ bool ApplyDraft(PersonalizeCtx* c) {
 void CancelAndClose(PersonalizeCtx* c, HWND hDlg) {
     if (c->callbacks && c->callbacks->onCancel) c->callbacks->onCancel();
     if (!c->stagedPath.empty()) {
-        Wallpaper::RemoveStaged(c->stagedPath);
+        if (!c->stagedCommitted) Wallpaper::RemoveStaged(c->stagedPath);
         c->stagedPath.clear();
         c->stagedRelName.clear();
         c->stagedDisplayName.clear();
+        c->stagedCommitted = false;
     }
     DestroyWindow(hDlg);
 }
@@ -533,13 +552,21 @@ void ChooseWallpaper(PersonalizeCtx* c) {
                     L"导入壁纸失败", MB_OK | MB_ICONWARNING);
         return;
     }
-    if (!c->stagedPath.empty()) Wallpaper::RemoveStaged(c->stagedPath);
+    if (!c->stagedPath.empty() && !c->stagedCommitted && c->stagedPath != stagedPath)
+        Wallpaper::RemoveStaged(c->stagedPath);
+    bool sameResource = (c->draft.wallpaperFile == relName);
     c->stagedPath = stagedPath;
     c->stagedRelName = relName;
     c->stagedDisplayName = PathUtil::DisplayName(source);
+    c->stagedCommitted = false;
     bool firstImage = c->applied.wallpaperFile.empty();
     c->draft.wallpaperFile = relName;
     c->draft.wallpaperEnabled = true;
+    if (!sameResource) {
+        c->draft.wallpaperZoomPermille = WallpaperCrop::kDefaultZoomPermille;
+        c->draft.wallpaperCenterXPpm = WallpaperCrop::kDefaultCenterPpm;
+        c->draft.wallpaperCenterYPpm = WallpaperCrop::kDefaultCenterPpm;
+    }
     if (firstImage) {
         c->draft.wallpaperVisible = 40;
         c->draft.wallpaperBlur = 0;
@@ -551,28 +578,59 @@ void ChooseWallpaper(PersonalizeCtx* c) {
 
 void RemoveWallpaper(PersonalizeCtx* c) {
     if (!c->stagedPath.empty()) {
-        Wallpaper::RemoveStaged(c->stagedPath);
+        if (!c->stagedCommitted) Wallpaper::RemoveStaged(c->stagedPath);
         c->stagedPath.clear();
         c->stagedRelName.clear();
         c->stagedDisplayName.clear();
+        c->stagedCommitted = false;
     }
     c->draft.wallpaperFile.clear();
     c->draft.wallpaperEnabled = false;
+    c->draft.wallpaperZoomPermille = WallpaperCrop::kDefaultZoomPermille;
+    c->draft.wallpaperCenterXPpm = WallpaperCrop::kDefaultCenterPpm;
+    c->draft.wallpaperCenterYPpm = WallpaperCrop::kDefaultCenterPpm;
     UpdateControls(c);
     NotifyPreview(c);
 }
 
 void RestoreDefaults(PersonalizeCtx* c) {
     if (!c->stagedPath.empty()) {
-        Wallpaper::RemoveStaged(c->stagedPath);
+        if (!c->stagedCommitted) Wallpaper::RemoveStaged(c->stagedPath);
         c->stagedPath.clear();
         c->stagedRelName.clear();
         c->stagedDisplayName.clear();
+        c->stagedCommitted = false;
     }
     Theme::Prefs def;
     c->draft = def;
     UpdateControls(c);
     NotifyPreview(c);
+}
+
+void AdjustWallpaper(PersonalizeCtx* c) {
+    if (!c || c->draft.wallpaperFile.empty()) return;
+    std::wstring source;
+    if (!c->stagedPath.empty() && c->draft.wallpaperFile == c->stagedRelName)
+        source = c->stagedPath;
+    else
+        source = Wallpaper::ResourcePath(c->draft.wallpaperFile);
+    if (source.empty() || GetFileAttributesW(source.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        MessageBoxW(c->hDlg, L"无法读取壁纸，请重新选择图片", L"调整壁纸",
+                    MB_OK | MB_ICONWARNING);
+        return;
+    }
+    WallpaperCrop::State state;
+    WallpaperCrop::FromConfigInts(c->draft.wallpaperZoomPermille,
+                                  c->draft.wallpaperCenterXPpm,
+                                  c->draft.wallpaperCenterYPpm, state);
+    std::function<bool(int&, int&, int&)> getTarget;
+    if (c->callbacks) getTarget = c->callbacks->getTarget;
+    if (ShowWallpaperAdjustDialog(c->hInst, c->hDlg, source, c->draft, getTarget, state)) {
+        WallpaperCrop::ToConfigInts(state, c->draft.wallpaperZoomPermille,
+                                    c->draft.wallpaperCenterXPpm,
+                                    c->draft.wallpaperCenterYPpm);
+        NotifyPreview(c);
+    }
 }
 
 LRESULT CALLBACK PersonalizeDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
@@ -645,8 +703,9 @@ LRESULT CALLBACK PersonalizeDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_CLOSE) { CancelAndClose(c, hDlg); return 0; }
     if (msg == WM_DESTROY) {
         if (!c->stagedPath.empty()) {
-            Wallpaper::RemoveStaged(c->stagedPath);
+            if (!c->stagedCommitted) Wallpaper::RemoveStaged(c->stagedPath);
             c->stagedPath.clear();
+            c->stagedCommitted = false;
         }
         return 0;
     }
@@ -692,6 +751,7 @@ LRESULT CALLBACK PersonalizeDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (id == IDC_WP_CHOOSE) { ChooseWallpaper(c); return 0; }
         if (id == IDC_WP_REMOVE) { RemoveWallpaper(c); return 0; }
+        if (id == IDC_WP_ADJUST) { AdjustWallpaper(c); return 0; }
         if (id == IDC_WP_ENABLE) {
             c->draft.wallpaperEnabled = !c->draft.wallpaperEnabled;
             UpdateControls(c);
@@ -792,6 +852,9 @@ void ShowPersonalizationDialog(HINSTANCE hInst, HWND owner, const Theme::Prefs& 
                                           504, 330, 92, 32, DialogUi::KindPush, c->font);
     c->hWpEnable = DialogUi::CreateButton(hDlg, hInst, L"启用壁纸", IDC_WP_ENABLE,
                                           24, 372, 120, 28, DialogUi::KindCheck, c->font);
+    c->hWpHint = label(L"", c->smallFont, 156, 374, 324, 24, DialogUi::RoleSecondary);
+    c->hWpAdjust = DialogUi::CreateButton(hDlg, hInst, L"调整壁纸…", IDC_WP_ADJUST,
+                                          488, 370, 108, 30, DialogUi::KindPush, c->font);
 
     label(L"壁纸效果", c->sectionFont, 24, 410, 200, 24, DialogUi::RolePrimary);
     c->hLblVisible = label(L"壁纸可见度", c->font, 24, 442, 100, 26, DialogUi::RolePrimary);

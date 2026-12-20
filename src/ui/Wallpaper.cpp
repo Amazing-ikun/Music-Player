@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #include "Wallpaper.h"
+#include "WallpaperCrop.h"
 #include "TextFile.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <vector>
 #include <gdiplus.h>
 #include <wincodec.h>
@@ -49,8 +51,38 @@ bool ReadWholeFile(const std::wstring& path, std::vector<BYTE>& data) {
     return ok && total == data.size();
 }
 
+bool FilesEqual(const std::wstring& pathA, const std::wstring& pathB) {
+    HANDLE a = CreateFileW(pathA.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (a == INVALID_HANDLE_VALUE) return false;
+    HANDLE b = CreateFileW(pathB.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (b == INVALID_HANDLE_VALUE) { CloseHandle(a); return false; }
+    LARGE_INTEGER sa{}, sb{};
+    bool equal = GetFileSizeEx(a, &sa) && GetFileSizeEx(b, &sb) && sa.QuadPart == sb.QuadPart;
+    std::vector<BYTE> ba(64 * 1024), bb(64 * 1024);
+    while (equal && sa.QuadPart > 0) {
+        DWORD want = (DWORD)std::min<long long>(sa.QuadPart, (long long)ba.size());
+        DWORD ra = 0, rb = 0;
+        if (!ReadFile(a, ba.data(), want, &ra, nullptr) || !ReadFile(b, bb.data(), want, &rb, nullptr) ||
+            ra != want || rb != want || memcmp(ba.data(), bb.data(), want) != 0) {
+            equal = false;
+            break;
+        }
+        sa.QuadPart -= want;
+    }
+    CloseHandle(b);
+    CloseHandle(a);
+    return equal;
+}
+
 bool WriteWholeFile(const std::wstring& path, const std::vector<BYTE>& data) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+    // 先写入独立临时文件, 完整写入后再替换目标, 避免写入失败破坏已有暂存草稿
+    wchar_t suffix[64];
+    swprintf(suffix, 64, L".tmp%lu%llu", (unsigned long)GetCurrentProcessId(),
+             (unsigned long long)GetTickCount64());
+    std::wstring tmp = path + suffix;
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD total = 0;
@@ -64,10 +96,18 @@ bool WriteWholeFile(const std::wstring& path, const std::vector<BYTE>& data) {
         }
         total += wrote;
     }
-    FlushFileBuffers(h);
+    if (ok) ok = FlushFileBuffers(h) != FALSE;
     CloseHandle(h);
-    if (!ok) DeleteFileW(path.c_str());
-    return ok;
+    if (!ok) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
 }
 
 unsigned long long Fnv1a64(const std::vector<BYTE>& data) {
@@ -132,8 +172,73 @@ int ReadWicOrientation(IWICBitmapFrameDecode* frame) {
     return 0;
 }
 
-// 使用 WIC 按目标尺寸解码并居中裁切, 避免为大图常驻/瞬时解码整幅像素
+bool IsSwapOrientation(int orientation) { return orientation >= 5 && orientation <= 8; }
+
+// 将纠正方向后的整数源矩形映射回未旋转的原始图片坐标
+bool MapOrientedRectToRaw(int orientation, int rawW, int rawH,
+                          int ox0, int oy0, int ox1, int oy1, WICRect& raw) {
+    int rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
+    switch (orientation) {
+        case 2: rx0 = rawW - ox1; rx1 = rawW - ox0; ry0 = oy0; ry1 = oy1; break;
+        case 3: rx0 = rawW - ox1; rx1 = rawW - ox0; ry0 = rawH - oy1; ry1 = rawH - oy0; break;
+        case 4: rx0 = ox0; rx1 = ox1; ry0 = rawH - oy1; ry1 = rawH - oy0; break;
+        case 5: rx0 = oy0; rx1 = oy1; ry0 = ox0; ry1 = ox1; break;
+        case 6: rx0 = oy0; rx1 = oy1; ry0 = rawH - ox1; ry1 = rawH - ox0; break;
+        case 7: rx0 = rawW - oy1; rx1 = rawW - oy0; ry0 = rawH - ox1; ry1 = rawH - ox0; break;
+        case 8: rx0 = rawW - oy1; rx1 = rawW - oy0; ry0 = ox0; ry1 = ox1; break;
+        default: rx0 = ox0; rx1 = ox1; ry0 = oy0; ry1 = oy1; break;
+    }
+    rx0 = std::clamp(rx0, 0, rawW - 1);
+    ry0 = std::clamp(ry0, 0, rawH - 1);
+    rx1 = std::clamp(rx1, rx0 + 1, rawW);
+    ry1 = std::clamp(ry1, ry0 + 1, rawH);
+    raw.X = rx0;
+    raw.Y = ry0;
+    raw.Width = rx1 - rx0;
+    raw.Height = ry1 - ry0;
+    return true;
+}
+
+// 对小尺寸已缩放像素应用 EXIF 方向 (5..8 时 rawW/rawH 与输出宽高互换)
+void TransformOrientedPixels(const BYTE* src, int rawW, int rawH, int orientation,
+                             BYTE* dst, int outW, int outH) {
+    for (int y = 0; y < outH; ++y) {
+        BYTE* drow = dst + (size_t)y * outW * 4;
+        for (int x = 0; x < outW; ++x) {
+            int sx = x, sy = y;
+            switch (orientation) {
+                case 2: sx = rawW - 1 - x; sy = y; break;
+                case 3: sx = rawW - 1 - x; sy = rawH - 1 - y; break;
+                case 4: sx = x; sy = rawH - 1 - y; break;
+                case 5: sx = y; sy = x; break;
+                case 6: sx = y; sy = rawH - 1 - x; break;
+                case 7: sx = rawW - 1 - y; sy = rawH - 1 - x; break;
+                case 8: sx = rawW - 1 - y; sy = x; break;
+                default: break;
+            }
+            const BYTE* sp = src + ((size_t)sy * rawW + sx) * 4;
+            BYTE* dp = drow + (size_t)x * 4;
+            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
+        }
+    }
+}
+
+int ReadImageOrientation(const std::wstring& path, IWICBitmapFrameDecode* frame) {
+    int orientation = ReadWicOrientation(frame);
+    if (orientation <= 0) {
+        GP::Bitmap probe(path.c_str(), FALSE);
+        if (probe.GetLastStatus() == GP::Ok) orientation = ReadOrientation(probe);
+    }
+    if (orientation < 1 || orientation > 8) orientation = 1;
+    return orientation;
+}
+
+// 使用 WIC 按目标尺寸解码并裁切, 避免为大图常驻/瞬时解码整幅像素
+// 注意: 直接对大图使用 FlipRotator+Scaler 链在某些 JPEG 上极慢, 因此先在不旋转的
+// 原图上裁切缩放, 再对小尺寸像素应用 EXIF 方向。
 bool LoadScaledViaWic(const std::wstring& path, int targetW, int targetH,
+                      double logicalW, double logicalH,
+                      const WallpaperCrop::State& cropState,
                       std::vector<BYTE>& out) {
     if (targetW <= 0 || targetH <= 0) return false;
     ComPtr<IWICImagingFactory> factory;
@@ -150,57 +255,31 @@ bool LoadScaledViaWic(const std::wstring& path, int targetW, int targetH,
     UINT sw = 0, sh = 0;
     if (FAILED(frame->GetSize(&sw, &sh)) || sw == 0 || sh == 0) return false;
 
-    int orientation = ReadWicOrientation(frame.get());
-    if (orientation <= 0) {
-        GP::Bitmap probe(path.c_str(), FALSE);
-        if (probe.GetLastStatus() == GP::Ok) orientation = ReadOrientation(probe);
-    }
-    if (orientation < 1 || orientation > 8) orientation = 1;
+    int orientation = ReadImageOrientation(path, frame.get());
+    bool swap = IsSwapOrientation(orientation);
+    int cw = swap ? (int)sh : (int)sw;
+    int ch = swap ? (int)sw : (int)sh;
 
-    WICBitmapTransformOptions opts = WICBitmapTransformRotate0;
-    switch (orientation) {
-        case 2: opts = WICBitmapTransformFlipHorizontal; break;
-        case 3: opts = WICBitmapTransformRotate180; break;
-        case 4: opts = WICBitmapTransformFlipVertical; break;
-        case 5: opts = (WICBitmapTransformOptions)(WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal); break;
-        case 6: opts = WICBitmapTransformRotate90; break;
-        case 7: opts = (WICBitmapTransformOptions)(WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal); break;
-        case 8: opts = WICBitmapTransformRotate270; break;
-        default: opts = WICBitmapTransformRotate0; break;
-    }
-    IWICBitmapSource* source = frame.get();
-    ComPtr<IWICBitmapFlipRotator> rotator;
-    if (opts != WICBitmapTransformRotate0) {
-        if (FAILED(factory->CreateBitmapFlipRotator(&rotator.p)) || !rotator.ok()) return false;
-        if (FAILED(rotator->Initialize(frame.get(), opts))) return false;
-        source = rotator.get();
-    }
-    UINT cw = 0, ch = 0;
-    if (FAILED(source->GetSize(&cw, &ch)) || cw == 0 || ch == 0) return false;
-    bool swap = orientation >= 5 && orientation <= 8;
-    if (!swap) { cw = sw; ch = sh; }
+    // 按持久化的中心/缩放从完整(方向纠正后)原图取景
+    WallpaperCrop::Rect area = WallpaperCrop::ComputeCrop(
+        logicalW, logicalH, (double)cw, (double)ch, cropState);
+    if (!(area.width > 0.0) || !(area.height > 0.0)) return false;
+    int ox0 = std::clamp((int)std::floor(area.x), 0, cw - 1);
+    int oy0 = std::clamp((int)std::floor(area.y), 0, ch - 1);
+    int ox1 = std::clamp((int)std::ceil(area.x + area.width), ox0 + 1, cw);
+    int oy1 = std::clamp((int)std::ceil(area.y + area.height), oy0 + 1, ch);
+    WICRect raw{};
+    MapOrientedRectToRaw(orientation, (int)sw, (int)sh, ox0, oy0, ox1, oy1, raw);
 
-    // 居中裁切到目标宽高比
-    double dstAspect = (double)targetW / targetH;
-    double srcAspect = (double)cw / ch;
-    WICRect crop{};
-    crop.X = 0; crop.Y = 0; crop.Width = (INT)cw; crop.Height = (INT)ch;
-    if (srcAspect > dstAspect) {
-        int nw = std::max(1, (int)std::lround(ch * dstAspect));
-        crop.Width = std::min((INT)cw, nw);
-        crop.X = ((INT)cw - crop.Width) / 2;
-    } else if (srcAspect < dstAspect) {
-        int nh = std::max(1, (int)std::lround(cw / dstAspect));
-        crop.Height = std::min((INT)ch, nh);
-        crop.Y = ((INT)ch - crop.Height) / 2;
-    }
     ComPtr<IWICBitmapClipper> clipper;
     if (FAILED(factory->CreateBitmapClipper(&clipper.p)) || !clipper.ok()) return false;
-    if (FAILED(clipper->Initialize(source, &crop))) return false;
+    if (FAILED(clipper->Initialize(frame.get(), &raw))) return false;
 
+    int tmpW = swap ? targetH : targetW;
+    int tmpH = swap ? targetW : targetH;
     ComPtr<IWICBitmapScaler> scaler;
     if (FAILED(factory->CreateBitmapScaler(&scaler.p)) || !scaler.ok()) return false;
-    if (FAILED(scaler->Initialize(clipper.get(), (UINT)targetW, (UINT)targetH,
+    if (FAILED(scaler->Initialize(clipper.get(), (UINT)tmpW, (UINT)tmpH,
                                   WICBitmapInterpolationModeFant)))
         return false;
     ComPtr<IWICFormatConverter> converter;
@@ -209,11 +288,17 @@ bool LoadScaledViaWic(const std::wstring& path, int targetW, int targetH,
                                      WICBitmapDitherTypeNone, nullptr, 0.0,
                                      WICBitmapPaletteTypeCustom)))
         return false;
-    out.assign((size_t)targetW * targetH * 4, 0);
-    if (FAILED(converter->CopyPixels(nullptr, (UINT)targetW * 4,
-                                     (UINT)out.size(), out.data())))
+    std::vector<BYTE> tmp((size_t)tmpW * tmpH * 4, 0);
+    if (FAILED(converter->CopyPixels(nullptr, (UINT)tmpW * 4, (UINT)tmp.size(), tmp.data())))
         return false;
-    for (size_t i = 3; i < out.size(); i += 4) out[i] = 255;
+    out.assign((size_t)targetW * targetH * 4, 0);
+    if (orientation == 1) {
+        out.swap(tmp);
+        for (size_t i = 3; i < out.size(); i += 4) out[i] = 255;
+    } else {
+        TransformOrientedPixels(tmp.data(), tmpW, tmpH, orientation,
+                                out.data(), targetW, targetH);
+    }
     return true;
 }
 
@@ -259,6 +344,122 @@ std::unique_ptr<GP::Bitmap> OrientBitmap(GP::Bitmap& src, int orientation) {
     out->UnlockBits(&dd);
     src.UnlockBits(&sd);
     return out;
+}
+
+bool LoadOrientedThumbnailImpl(const std::wstring& path, int maxSide, Thumbnail& out,
+                               std::wstring& error) {
+    out = Thumbnail{};
+    maxSide = std::clamp(maxSide, 64, 4096);
+    if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        SetError(error, L"无法读取壁纸，请重新选择图片");
+        return false;
+    }
+    Theme::EnsureGdiplus();
+
+    // 优先 WIC: 不旋转原图直接缩放到缩略图所需原始布局, 再对小图应用 EXIF 方向
+    {
+        ComPtr<IWICImagingFactory> factory;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(&factory.p))) && factory.ok()) {
+            ComPtr<IWICBitmapDecoder> decoder;
+            if (SUCCEEDED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                             WICDecodeMetadataCacheOnDemand, &decoder.p)) &&
+                decoder.ok()) {
+                ComPtr<IWICBitmapFrameDecode> frame;
+                if (SUCCEEDED(decoder->GetFrame(0, &frame.p)) && frame.ok()) {
+                    UINT sw = 0, sh = 0;
+                    if (SUCCEEDED(frame->GetSize(&sw, &sh)) && sw > 0 && sh > 0) {
+                        int orientation = ReadImageOrientation(path, frame.get());
+                        bool swap = IsSwapOrientation(orientation);
+                        int cw = swap ? (int)sh : (int)sw;
+                        int ch = swap ? (int)sw : (int)sh;
+                        int tw = cw, th = ch;
+                        int mx = std::max(cw, ch);
+                        if (mx > maxSide) {
+                            double s = (double)maxSide / mx;
+                            tw = std::max(1, (int)std::lround(cw * s));
+                            th = std::max(1, (int)std::lround(ch * s));
+                        }
+                        int tmpW = swap ? th : tw;
+                        int tmpH = swap ? tw : th;
+                        ComPtr<IWICBitmapScaler> scaler;
+                        ComPtr<IWICFormatConverter> converter;
+                        if (SUCCEEDED(factory->CreateBitmapScaler(&scaler.p)) && scaler.ok() &&
+                            SUCCEEDED(scaler->Initialize(frame.get(), (UINT)tmpW, (UINT)tmpH,
+                                                         WICBitmapInterpolationModeFant)) &&
+                            SUCCEEDED(factory->CreateFormatConverter(&converter.p)) && converter.ok() &&
+                            SUCCEEDED(converter->Initialize(scaler.get(), GUID_WICPixelFormat32bppBGR,
+                                                            WICBitmapDitherTypeNone, nullptr, 0.0,
+                                                            WICBitmapPaletteTypeCustom))) {
+                            std::vector<BYTE> tmp((size_t)tmpW * tmpH * 4, 0);
+                            if (SUCCEEDED(converter->CopyPixels(nullptr, (UINT)tmpW * 4,
+                                                                (UINT)tmp.size(), tmp.data()))) {
+                                if (orientation == 1) {
+                                    out.bgra.swap(tmp);
+                                    for (size_t i = 3; i < out.bgra.size(); i += 4) out.bgra[i] = 255;
+                                } else {
+                                    out.bgra.assign((size_t)tw * th * 4, 0);
+                                    TransformOrientedPixels(tmp.data(), tmpW, tmpH, orientation,
+                                                            out.bgra.data(), tw, th);
+                                }
+                                out.width = tw; out.height = th;
+                                out.imageWidth = cw; out.imageHeight = ch;
+                                error.clear();
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // GDI+ 后备路径
+    {
+        GP::Bitmap loaded(path.c_str(), FALSE);
+        if (loaded.GetLastStatus() == GP::Ok && loaded.GetWidth() > 0 && loaded.GetHeight() > 0) {
+            int orientation = ReadOrientation(loaded);
+            std::unique_ptr<GP::Bitmap> oriented = OrientBitmap(loaded, orientation);
+            GP::Bitmap* src = oriented ? oriented.get() : &loaded;
+            int sw = src->GetWidth(), sh = src->GetHeight();
+            if (sw > 0 && sh > 0) {
+                int tw = sw, th = sh;
+                int mx = std::max(sw, sh);
+                if (mx > maxSide) {
+                    double s = (double)maxSide / mx;
+                    tw = std::max(1, (int)std::lround(sw * s));
+                    th = std::max(1, (int)std::lround(sh * s));
+                }
+                GP::Bitmap dest(tw, th, PixelFormat32bppPARGB);
+                if (dest.GetLastStatus() == GP::Ok) {
+                    {
+                        GP::Graphics g(&dest);
+                        g.SetCompositingMode(GP::CompositingModeSourceCopy);
+                        g.SetInterpolationMode(GP::InterpolationModeHighQualityBicubic);
+                        g.SetPixelOffsetMode(GP::PixelOffsetModeHighQuality);
+                        g.DrawImage(src, GP::Rect(0, 0, tw, th), 0, 0, sw, sh, GP::UnitPixel);
+                    }
+                    GP::Rect dr(0, 0, tw, th);
+                    GP::BitmapData bd{};
+                    if (dest.LockBits(&dr, GP::ImageLockModeRead, PixelFormat32bppPARGB, &bd) == GP::Ok) {
+                        out.bgra.assign((size_t)tw * th * 4, 0);
+                        for (int y = 0; y < th; ++y) {
+                            const BYTE* row = (const BYTE*)bd.Scan0 + (size_t)y * bd.Stride;
+                            memcpy(out.bgra.data() + (size_t)y * tw * 4, row, (size_t)tw * 4);
+                        }
+                        dest.UnlockBits(&bd);
+                        for (size_t i = 3; i < out.bgra.size(); i += 4) out.bgra[i] = 255;
+                        out.width = tw; out.height = th;
+                        out.imageWidth = sw; out.imageHeight = sh;
+                        error.clear();
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    SetError(error, L"无法读取壁纸，请重新选择图片");
+    return false;
 }
 
 void BoxBlurLine(const BYTE* src, BYTE* dst, int count, int stride, int radius) {
@@ -310,6 +511,11 @@ void BoxBlurBgr(std::vector<BYTE>& px, int w, int h, int radius, int passes) {
 }
 
 }  // namespace
+
+bool LoadOrientedThumbnail(const std::wstring& path, int maxSide, Thumbnail& out,
+                           std::wstring& error) {
+    return LoadOrientedThumbnailImpl(path, maxSide, out, error);
+}
 
 struct Renderer::Impl {
     std::vector<BYTE> basePixels;     // 缩放后的原图 (BGRX)
@@ -374,7 +580,9 @@ void Renderer::Configure(const Config& cfg) {
         return;
     }
     bool baseChanged = old.sourcePath != cfg.sourcePath || oldCW != m_cacheW || oldCH != m_cacheH ||
-                       oldW != m_logicalW || oldH != m_logicalH;
+                       oldW != m_logicalW || oldH != m_logicalH ||
+                       old.zoomPermille != cfg.zoomPermille ||
+                       old.centerXPpm != cfg.centerXPpm || old.centerYPpm != cfg.centerYPpm;
     if (baseChanged) {
         m_baseDirty = m_blurDirty = m_finalDirty = true;
         m_built = false;
@@ -419,7 +627,12 @@ void Renderer::Rebuild() {
         m_built = false;
         m_impl->basePixels.clear();
         m_impl->effectPixels.clear();
-        if (!LoadScaledViaWic(m_cfg.sourcePath, m_cacheW, m_cacheH, m_impl->basePixels)) {
+        WallpaperCrop::State cropState;
+        WallpaperCrop::FromConfigInts(m_cfg.zoomPermille, m_cfg.centerXPpm,
+                                      m_cfg.centerYPpm, cropState);
+        if (!LoadScaledViaWic(m_cfg.sourcePath, m_cacheW, m_cacheH,
+                              (double)m_logicalW, (double)m_logicalH, cropState,
+                              m_impl->basePixels)) {
         GP::Bitmap loaded(m_cfg.sourcePath.c_str(), FALSE);
         if (loaded.GetLastStatus() != GP::Ok || loaded.GetWidth() <= 0 || loaded.GetHeight() <= 0) {
             m_failed = true;
@@ -442,17 +655,18 @@ void Renderer::Rebuild() {
             g.SetPixelOffsetMode(GP::PixelOffsetModeHighQuality);
             GP::SolidBrush clear(GP::Color(255, 0, 0, 0));
             g.FillRectangle(&clear, 0, 0, m_cacheW, m_cacheH);
-            // 等比居中裁切填满目标区域
-            double dstAspect = (double)m_cacheW / m_cacheH;
-            double srcAspect = (double)sw / sh;
-            float cropX = 0, cropY = 0, cropW = (float)sw, cropH = (float)sh;
-            if (srcAspect > dstAspect) {
-                cropW = (float)(sh * dstAspect);
-                cropX = (float)((sw - cropW) * 0.5);
-            } else if (srcAspect < dstAspect) {
-                cropH = (float)(sw / dstAspect);
-                cropY = (float)((sh - cropH) * 0.5);
-            }
+            // 按中心/缩放从完整原图取景
+            WallpaperCrop::Rect area = WallpaperCrop::ComputeCrop(
+                (double)m_logicalW, (double)m_logicalH, (double)sw, (double)sh, cropState);
+            if (!(area.width > 0.0) || !(area.height > 0.0)) { m_failed = true; return; }
+            float maxCropX = (float)std::max(0, sw - 1);
+            float maxCropY = (float)std::max(0, sh - 1);
+            float cropX = (float)std::clamp(area.x, 0.0, (double)maxCropX);
+            float cropY = (float)std::clamp(area.y, 0.0, (double)maxCropY);
+            float maxW = std::max(1.0f, (float)sw - cropX);
+            float maxH = std::max(1.0f, (float)sh - cropY);
+            float cropW = (float)std::clamp(area.width, 1.0, (double)maxW);
+            float cropH = (float)std::clamp(area.height, 1.0, (double)maxH);
             g.DrawImage(srcBmp, GP::Rect(0, 0, m_cacheW, m_cacheH),
                         cropX, cropY, cropW, cropH, GP::UnitPixel);
         }
@@ -655,6 +869,22 @@ bool CommitImport(const std::wstring& stagedPath, const std::wstring& dataDir,
         SetError(error, L"壁纸暂存文件不存在");
         return false;
     }
+    if (_wcsicmp(stagedPath.c_str(), finalPath.c_str()) == 0) {
+        if (GetFileAttributesW(finalPath.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+        SetError(error, L"壁纸暂存文件不存在");
+        return false;
+    }
+    if (GetFileAttributesW(stagedPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (GetFileAttributesW(finalPath.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+        SetError(error, L"壁纸暂存文件不存在");
+        return false;
+    }
+    // 重复选择同一张图片时正式资源已存在且内容一致, 无需覆盖正在使用的文件
+    if (GetFileAttributesW(finalPath.c_str()) != INVALID_FILE_ATTRIBUTES &&
+        FilesEqual(stagedPath, finalPath)) {
+        DeleteFileW(stagedPath.c_str());
+        return true;
+    }
     if (!MoveFileExW(stagedPath.c_str(), finalPath.c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         SetError(error, L"无法提交壁纸文件，请检查数据目录权限");
@@ -664,26 +894,73 @@ bool CommitImport(const std::wstring& stagedPath, const std::wstring& dataDir,
 }
 
 void RemoveStaged(const std::wstring& stagedPath) {
-    if (!stagedPath.empty()) DeleteFileW(stagedPath.c_str());
+    if (stagedPath.empty()) return;
+    // 只清理暂存文件, 避免误删已提交的正式壁纸资源
+    if (stagedPath.size() < 6) return;
+    std::wstring tail = stagedPath.substr(stagedPath.size() - 6);
+    for (auto& c : tail) c = towlower(c);
+    if (tail != L".stage") return;
+    DeleteFileW(stagedPath.c_str());
 }
 
+namespace {
+
+bool IsManagedWallpaperFile(const std::wstring& name) {
+    std::wstring low = name;
+    for (auto& c : low) c = towlower(c);
+    const wchar_t* prefix = L"wallpaper_";
+    const size_t plen = 10;
+    if (low.size() <= plen + 12 || low.compare(0, plen, prefix) != 0) return false;
+    for (size_t i = plen; i < plen + 12; ++i) {
+        wchar_t c = low[i];
+        if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
+    }
+    std::wstring rest = low.substr(plen + 12);
+    const wchar_t* exts[] = { L".jpg", L".jpeg", L".png", L".bmp" };
+    size_t extLen = 0;
+    for (const wchar_t* ext : exts) {
+        size_t len = wcslen(ext);
+        if (rest.compare(0, len, ext) == 0) { extLen = len; break; }
+    }
+    if (extLen == 0) return false;
+    std::wstring tail = rest.substr(extLen);
+    if (tail.empty() || tail == L".stage") return true;
+    if (tail.rfind(L".stage.tmp", 0) == 0) {
+        std::wstring digits = tail.substr(10);
+        if (!digits.empty()) {
+            bool allDigits = true;
+            for (wchar_t c : digits) if (c < L'0' || c > L'9') { allDigits = false; break; }
+            if (allDigits) return true;
+        }
+    }
+    if (tail.rfind(L".tmp", 0) == 0) {
+        std::wstring digits = tail.substr(4);
+        if (!digits.empty()) {
+            bool allDigits = true;
+            for (wchar_t c : digits) if (c < L'0' || c > L'9') { allDigits = false; break; }
+            if (allDigits) return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 void CleanupUnused(const std::wstring& dataDir, const std::wstring& keepRelName) {
+    if (dataDir.empty()) return;
     std::wstring pattern = dataDir + L"\\wallpaper_*";
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
+    std::wstring keepLow = keepRelName;
+    for (auto& c : keepLow) c = towlower(c);
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         std::wstring name = fd.cFileName;
-        if (!keepRelName.empty() && name == keepRelName) continue;
         std::wstring low = name;
         for (auto& c : low) c = towlower(c);
-        bool isStage = low.size() > 6 && low.compare(low.size() - 6, 6, L".stage") == 0;
-        bool isImg = low.rfind(L".jpg") != std::wstring::npos ||
-                     low.rfind(L".jpeg") != std::wstring::npos ||
-                     low.rfind(L".png") != std::wstring::npos ||
-                     low.rfind(L".bmp") != std::wstring::npos;
-        if (isStage || isImg)
+        if (!keepLow.empty() && low == keepLow) continue;
+        if (IsManagedWallpaperFile(name))
             DeleteFileW((dataDir + L"\\" + name).c_str());
     } while (FindNextFileW(h, &fd));
     FindClose(h);

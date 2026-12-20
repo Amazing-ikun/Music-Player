@@ -43,7 +43,10 @@ struct Settings {
     int  wallpaperVisible = 40;                       // 0..100
     int  wallpaperBlur = 0;                           // 0..100
     bool wallpaperBar = false;                        // 同时覆盖底部播放栏
+    int  wallpaperZoomPermille = 1000;                // 1000..5000 (100%..500%)
+    int  wallpaperCenterXPpm = 500000;                // 0..1000000
+    int  wallpaperCenterYPpm = 500000;                // 0..1000000
 
     void Load(const std::wstring& path);
-    void Save(const std::wstring& path) const;
+    bool Save(const std::wstring& path) const;
 };

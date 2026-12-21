@@ -30,17 +30,38 @@ Third-party components that ARE redistributed
    Runtime Library Exception, which permits linking these runtime libraries
    with independent modules. No source code from these libraries is modified.
 
+3. miniaudio v0.11.26 (statically compiled into MusicPlayer.exe)
+   Copyright (c) 2022 David Reid (mackron)
+   Source: https://github.com/mackron/miniaudio (commit 877ea4a7c2601c7b0f2a44e83dfac42e6470fea6)
 
-External dependency that is NOT redistributed
-=============================================
+   Dual-licensed under Public Domain (Unlicense) or MIT No Attribution
+   (MIT-0); MusicPlayer uses it under the MIT-0 option. It provides WAV,
+   FLAC and MP3 decoding (dr_wav / dr_flac / dr_mp3) and WASAPI audio
+   output. License text: licenses/miniaudio-LICENSE.txt.
 
-BASS audio library (bass, BASS_FX, BASSFLAC)
-   Copyright (c) 1999-2025 Un4seen Developments Ltd.  All rights reserved.
+4. Signalsmith Stretch 1.4.0 (headers compiled into MusicPlayer.exe)
+   Copyright (c) 2022 Geraint Luff / Signalsmith Audio Ltd.
+   Source: https://github.com/Signalsmith-Audio/signalsmith-stretch
+   (commit a670068d9aeb64913331d5cc29337b19a457a7df)
 
-   The project builds against and requires BASS, but BASS is NOT included in
-   this repository nor in the released binaries. It must be obtained
-   separately from Un4seen Developments (https://www.un4seen.com/): free of
-   charge for non-commercial use, and requiring a license purchased from
-   Un4seen Developments for commercial use. This project is a personal,
-   non-commercial hobby project. See README.md for how to supply BASS, and
-   BASS-LICENSE.txt for its license terms.
+   Licensed under the MIT License; used for pitch-preserving time
+   stretching (0.1x - 10x playback speed). License text:
+   licenses/signalsmith-stretch-LICENSE.txt.
+
+5. Signalsmith Linear 0.6.6 (FFT/STFT headers compiled into MusicPlayer.exe)
+   Copyright (c) 2025 Signalsmith Audio
+   Source: https://github.com/Signalsmith-Audio/linear
+   (commit 7bb1c8f36794d6980080ce817c91f8da8fe56a66)
+
+   Licensed under the MIT License; dependency of Signalsmith Stretch.
+   License text: licenses/signalsmith-linear-LICENSE.txt.
+
+
+Historical note
+===============
+
+MusicPlayer versions up to and including v2.5.1 used the proprietary BASS
+audio library (BASS / BASS_FX / BASSFLAC from Un4seen Developments Ltd.),
+which was never redistributed with this project. Starting with v2.6.0 the
+program no longer uses, loads, bundles or requires BASS or any external audio
+DLL; BASS-LICENSE.txt is kept only as historical attribution.

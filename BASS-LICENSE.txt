@@ -1,10 +1,14 @@
-BASS 2.4 - Licence
-Copyright (c) 1999-2025 Un4seen Developments Ltd. All rights reserved.
+BASS 2.4 - Licence (HISTORICAL)
+
+NOTE: MusicPlayer v2.6.0 and later no longer use, load or redistribute BASS.
+This file is retained only to record the licensing terms that applied to
+historical versions (up to v2.5.1), in which users supplied BASS separately.
+BASS is proprietary software and is not covered by this project's licenses.
+It is not included in current release packages or installed by the installer.
 
 Reproduced verbatim from the BASS.TXT file shipped in the official BASS
-package (bass24/bass.txt). This file is included so that recipients of this
-project can read the terms that govern the BASS library. BASS itself is
-proprietary software and is not covered by this project's licenses.
+package (bass24/bass.txt). This file is included so that recipients of
+historical project versions can read the terms that governed BASS.
 
 
 Licence

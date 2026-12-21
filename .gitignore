@@ -18,7 +18,7 @@ dist/
 installer-out/
 
 # Runtime data (状态文件统一放在 Data\ 下, 后缀 .mpdf)
-Data/
+/Data/
 # 旧版遗留的散落状态文件 (迁移到 Data\ 之前)
 .playlist.txt
 .lastfolder.txt
@@ -40,8 +40,7 @@ Data/
 # 开发相关的档案 (不提交)
 development-archive/
 
-# BASS SDK — 第三方专有软件, 不在本仓库中分发, 需自行从 un4seen.com 下载
-# 见 README.md; bass/ 是 CMake 期望的放置位置
+# 历史 BASS 本地目录 (v2.6.0 起构建与运行均不再使用; 保留忽略避免误提交)
 bass/
 bass24/
 bass_fx24/

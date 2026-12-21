@@ -26,14 +26,30 @@ THIRD-PARTY COMPONENTS ARE NOT COVERED BY THE LICENSES ABOVE
 
 This is a personal, non-commercial hobby project.
 
-The project builds against and requires the BASS audio library. BASS is
-proprietary software of Un4seen Developments Ltd. and is NOT licensed under
-Apache-2.0 or BSD-3-Clause. No BASS files are included in this repository or in
-the released binaries; BASS must be obtained separately from Un4seen
-Developments (https://www.un4seen.com/). BASS is free of charge for
-non-commercial use, and any commercial use requires a license purchased from
-Un4seen Developments. See README.md for how to supply BASS, and
-BASS-LICENSE.txt for the BASS license terms.
+The current audio implementation statically compiles third-party components
+that are NOT licensed under Apache-2.0 or BSD-3-Clause:
+
+  - miniaudio v0.11.26, dual-licensed under Public Domain (Unlicense) or
+    MIT No Attribution (MIT-0); used under MIT-0.
+    Copyright (c) 2022 David Reid (mackron).
+    https://github.com/mackron/miniaudio
+
+  - Signalsmith Stretch 1.4.0 and Signalsmith Linear 0.6.6, licensed under
+    the MIT License.
+    Copyright (c) 2022 Geraint Luff / Signalsmith Audio Ltd. (Stretch)
+    Copyright (c) 2025 Signalsmith Audio (Linear)
+    https://github.com/Signalsmith-Audio/signalsmith-stretch
+    https://github.com/Signalsmith-Audio/linear
+
+Their source and license texts are kept under third_party/ and their license
+texts are also installed in the licenses/ directory of release packages.
+See NOTICE for attribution.
+
+Historical note: versions up to and including v2.5.1 used the proprietary
+BASS audio library (Un4seen Developments Ltd.), which was supplied separately
+by users and never redistributed with this project. Starting with v2.6.0 the
+project does not use, load, bundle or require BASS; BASS-LICENSE.txt is kept
+only as historical attribution.
 
 The released Windows binaries include libwinpthread-1.dll from the mingw-w64
 project under its own MIT-style license. See NOTICE.

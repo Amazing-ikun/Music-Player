@@ -1,21 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #pragma once
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <windows.h>
 #include "LoudnessCache.h"
-// 注意: 这里刻意不包含 bass.h / bass_fx.h。
-// BASS 改为运行时加载后, AudioEngine.cpp 用 BASSDEF 技巧把函数声明变成函数指针,
-// 那些指针属于"定义", 因此 bass.h 只能被 AudioEngine.cpp 这一个编译单元包含。
-// 句柄类型 HSTREAM / HSYNC 本质就是 DWORD, 故下面直接用 DWORD 代替。
 
 // ============================================
-// AudioEngine - BASS 音频引擎封装
+// AudioEngine - 本地音频引擎 (miniaudio 解码/输出 + Signalsmith 变速)
 // ============================================
-// 职责: BASS初始化/清理、音频流加载/播放控制、
-//       音量控制、进度控制、播放模式、元数据读取
+// 职责: 音频设备管理、MP3/FLAC/WAV 流式解码、变速不变调、音量平衡、进度与淡出。
+// 第三方实现类型全部隐藏在 AudioEngine.cpp 内。
 // ============================================
 
-// 错误码
 enum class AudioError {
     Success = 0,
     FileNotFound,       // 文件不存在或无法访问
@@ -31,15 +28,16 @@ class AudioEngine {
 public:
     AudioEngine();
     ~AudioEngine();
+    AudioEngine(const AudioEngine&) = delete;
+    AudioEngine& operator=(const AudioEngine&) = delete;
 
     // 初始化/清理
     bool Initialize(HWND hwnd);
     void Cleanup();
 
-    // 通知：BASS已自动释放播放结束的流
+    // 歌曲结束通知 (主线程处理后调用)
     void NotifyEndOfSong();
-
-    // 淡出完成：由主窗口在 WM_APP_FADE_DONE 中调用（主线程）
+    // 淡出完成 (主窗口在 WM_APP_FADE_DONE 中调用)
     void OnFadeComplete();
 
     // 文件加载/卸载
@@ -50,38 +48,32 @@ public:
     void Play();
     void Pause();
     void Stop();
-    bool IsPlaying() const { return m_playing; }
-    bool IsPaused() const { return m_paused; }
-    bool MatchesStream(DWORD handle) const { return handle && m_stream == handle; }
-    bool IsLoaded() const { return m_stream != 0; }
+    bool IsPlaying() const;
+    bool IsPaused() const;
+    bool IsLoaded() const;
 
-    // 淡入淡出 (变速不变调，通过音量滑动实现)
+    // 事件校验: WPARAM=会话序号, LPARAM=操作代次 (均为非零 32 位整数)
+    bool MatchesStream(WPARAM session, LPARAM generation) const;
+
+    // 淡入淡出
     void PauseFade(DWORD fadeMs = 500);
     void PlayFade();
-    bool IsFading() const { return m_fading; }
-    void SetFadeNotify(HWND hwnd, UINT msg) { m_fadeHwnd = hwnd; m_fadeMsg = msg; }
+    bool IsFading() const;
+    void SetFadeNotify(HWND hwnd, UINT msg);
 
-    // 以 BASS 的真实状态校正播放/暂停标志 (设备丢失、系统休眠等导致标志与现实脱节时对账);
-    // 返回 true 表示标志发生了变化
-    bool SyncStateFromBass();
-    // 休眠唤醒后恢复输出: 收尾可能被休眠打断的淡出, 并在设备被系统停掉时尝试重新起播;
-    // 返回 true 表示当前确在播放
+    // 后端无关的播放状态对账 (设备丢失/休眠后恢复)
+    bool SyncState();
     bool ResumeAfterSuspend();
-    // 结束进行中的暂停淡出 (取消同步器, 立即暂停并还原音量)。
-    // 淡出的滑动同步回调可能因休眠/设备丢失而永远不触发, 需主动收尾, 否则状态会卡在"正在播放";
-    // 返回是否确有进行中的淡出被收尾
     bool FinishPendingPause();
-    // 暂停淡出是否已超过预期耗时仍未完成 (用于兜底收尾)
     bool IsFadeStuck() const;
 
     // 音量 (0-100)
     void SetVolume(int volume);
-    int GetVolume() const { return m_volume; }
+    int GetVolume() const;
 
-    // 音量平衡: 按歌曲响度归一化, 使不同歌曲听感音量相近
+    // 音量平衡
     void SetBalanceEnabled(bool enabled);
-    bool IsBalanceEnabled() const { return m_balanceEnabled; }
-    // 重新测量并应用当前歌曲的平衡增益 (测量结果会写入 Data\loudness.mpdf 缓存)
+    bool IsBalanceEnabled() const;
     void ApplyBalance();
 
     // 进度 (秒)
@@ -89,57 +81,35 @@ public:
     double GetLength() const;
     void SetPosition(double seconds);
 
-    // 独立解码流探测文件时长(秒), 不发声, 不影响正在播放的流; 失败返回 0
+    // 独立解码探测时长, 不发声, 不影响当前播放; 失败返回 0
     static double ProbeDuration(const std::wstring& filePath);
 
-    // 倍速播放 (0.1 ~ 10.0)
+    // 倍速 (0.1 ~ 10.0, 非有限数值忽略)
     void SetSpeed(double speed);
-    double GetSpeed() const { return m_speed; }
+    double GetSpeed() const;
 
-    // 元数据（延迟加载，播放时才读取）
+    // 元数据 (播放/加载时读取)
     std::wstring GetFormattedMetadata() const;
 
-    // 设置通知窗口（歌曲结束时发送消息）
-    void SetNotifyWindow(HWND hwnd, UINT msg) {
-        m_notifyHwnd = hwnd;
-        m_notifyMsg = msg;
-    }
+    // 通知窗口
+    void SetNotifyWindow(HWND hwnd, UINT msg);
 
     // 错误码接口
-    AudioError GetError() const { return m_error; }
+    AudioError GetError() const;
     std::wstring GetErrorMessage() const;
 
+#ifdef MUSICPLAYER_TEST_HOOKS
+    // 离线测试入口: 不打开音频设备, 由 RenderOfflineForTesting 手动驱动消费端
+    bool InitializeOfflineForTesting();
+    uint32_t RenderOfflineForTesting(float* interleavedStereo, uint32_t frames);
+    uint64_t UnderrunFramesForTesting() const;
+    // 模拟输出设备意外停掉 (用于验证 SyncState / ResumeAfterSuspend 的恢复逻辑)
+    void SimulateDeviceLossForTesting();
+    // 最终输出安全处理（NaN/Inf→0，有限值裁剪到 ±1），供离线回归测试
+    static float FinalizeOutputForTesting(float sample);
+#endif
+
 private:
-    // BASS 同步回调：歌曲播放结束
-    static void CALLBACK EndSyncProc(DWORD handle, DWORD channel, DWORD data, void* user);
-    // BASS 同步回调：淡出滑动完成
-    static void CALLBACK FadeSyncProc(DWORD handle, DWORD channel, DWORD data, void* user);
-
-    // 将BASS错误码映射为内部错误码
-    static AudioError MapBassError(int bassCode);
-
-    DWORD   m_stream;       // BASS 音频流句柄 (HSTREAM)
-    DWORD   m_endSync;      // 结束同步器句柄 (HSYNC)
-    int     m_volume;       // 音量 0-100
-
-    // ---- 音量平衡 ----
-    bool        m_balanceEnabled;   // 是否启用音量平衡
-    float       m_songGain;         // 当前歌曲的平衡增益 (线性 0~1, 乘在单曲音量上)
-    std::wstring m_currentPath;     // 当前已加载歌曲路径
-
-    LoudnessCache m_loudnessCache;  // 路径 → 响度缓存
-
-    double MeasureLoudnessLUFS(const std::wstring& filePath);
-    double GetLoudnessLUFS(const std::wstring& filePath);
-    bool    m_playing;      // 是否正在播放
-    bool    m_paused;       // 是否已暂停
-    double m_speed;         // 当前倍速 (1.0 = 正常)
-    HWND    m_notifyHwnd;   // 通知窗口
-    HWND    m_fadeHwnd;     // 淡出通知窗口
-    UINT    m_fadeMsg;      // 淡出完成消息
-    bool    m_fading;       // 是否正在淡出
-    DWORD   m_fadeSync;     // 淡出同步器句柄 (HSYNC)
-    ULONGLONG m_fadeDeadline; // 暂停淡出预期完成的时刻 (GetTickCount64), 0 = 无进行中的淡出
-    UINT    m_notifyMsg;    // 通知消息
-    AudioError m_error;     // 最后一次操作的错误码
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
 };

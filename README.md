@@ -3,62 +3,45 @@
 一个 Windows 本地音乐播放器（Win32 API + C++20）。支持 MP3 / FLAC / WAV，文件夹与个人歌单、
 搜索、独立播放队列、播放模式（顺序 / 单曲 / 随机）、倍速、音量平衡、桌面歌词悬浮窗、听歌时长统计等功能。
 
-> **注意：本项目不包含 BASS 音频库，需自行下载放置。**
->
-> - **从源码构建前**：按第一节把 BASS 的头文件、导入库与 DLL 放进 `bass\`，否则 CMake 会直接报错。
-> - **用安装包装好之后**：还需自行把 `bass.dll`、`bass_fx.dll`、`bassflac.dll` 复制到
->   安装目录（默认 `%LOCALAPPDATA%\Programs\MusicPlayer`），否则程序无法播放。
->
-> 下载地址：<https://www.un4seen.com/bass.html>（BASS / BASS_FX / BASSFLAC，非商业使用免费）。
+音频解码、输出与变速所需组件均已随源码提供并静态编译进 `MusicPlayer.exe`：
+**无需 BASS，无需任何额外音频 DLL，也无需联网下载**，安装或解压即可离线播放。
 
 ---
 
-## 一、依赖：BASS 音频库（必须自行下载）
+## 一、音频与第三方组件
 
-本项目**不包含** BASS 音频库。BASS 是 Un4seen Developments Ltd. 的**专有软件**，
-不是开源库，本仓库不转存它的头文件、导入库或 DLL —— 你需要自己去下载。
+| 组件 | 版本 | 用途 | 许可 | 源码位置 |
+|---|---|---|---|---|
+| [miniaudio](https://github.com/mackron/miniaudio) | 0.11.26 | WAV / FLAC / MP3 解码，WASAPI 默认输出设备 | MIT-0 / Public Domain | [`third_party/miniaudio`](third_party/miniaudio) |
+| [Signalsmith Stretch](https://github.com/Signalsmith-Audio/signalsmith-stretch) | 1.4.0 | 0.1～10 倍速不变调 | MIT | [`third_party/signalsmith-stretch`](third_party/signalsmith-stretch) |
+| [Signalsmith Linear](https://github.com/Signalsmith-Audio/linear) | 0.6.6 | FFT / STFT（Stretch 依赖） | MIT | [`third_party/signalsmith-linear`](third_party/signalsmith-linear) |
 
-- 官方下载地址：<https://www.un4seen.com/bass.html>
-- 需要的组件：**BASS**（主库）、**BASS_FX**（变速不变调）、**BASSFLAC**（FLAC 解码插件）
-- 授权：**非商业用途免费**；商业用途需向 Un4seen 购买授权。本项目是个人非商业项目。
-  条款原文见 [`BASS-LICENSE.txt`](BASS-LICENSE.txt)。
-
-### 放置位置
-
-下载并把文件按下面的结构放到项目根目录的 `bass\` 里（这是 CMake 默认查找的位置）：
-
-```
-bass/
-├── include/
-│   ├── bass.h
-│   └── bass_fx.h
-└── lib/x64/
-    ├── bass.dll
-    ├── bass_fx.dll
-    └── bassflac.dll
-```
-
-- `include\` 放头文件，`lib\x64\` 放 64 位 DLL。播放器在运行时加载 DLL，无需导入库。
-- BASS 的压缩包里 `C\` 目录对应 `include\`，`X64\`（或 `C\X64\`）对应 `lib\x64\`。
-- 放在别处也可以，配置时加 `-DBASS_DIR=<你的目录>` 指定即可。
-- 32 位构建则用 `lib\x86\`（并相应调整 `BASS_DIR`）。
-
-> 运行程序时，`bass.dll`、`bass_fx.dll`、`bassflac.dll` 需要和 `MusicPlayer.exe` 在同一目录。
+- 常速播放走直接解码 → 重采样路径，不启动变速算法；播放设备固定 48 kHz、
+  双声道 float32，后台工作线程流式解码并写入约 250 ms 的有界 PCM 环形缓冲。
+- 版本号、上游提交、文件校验值与编译说明见 [`third_party/README.md`](third_party/README.md)。
+- 历史版本（≤ v2.5.1）曾使用专有 BASS 库（需用户自行放置 DLL）；v2.6.0 起已完全移除，
+  不再探测、下载或回退到 BASS。仓库根目录的 `BASS-LICENSE.txt` 仅作历史归属记录，
+  不会随新安装包发布。本地遗留的 `bass/`、`bass24/` 等目录可保留，构建与运行均不使用它们。
 
 ---
 
 ## 二、构建
 
-需要 CMake（≥ 3.16）与支持 C++20 的编译器（MinGW-w64 或 MSVC）。
+需要 CMake（≥ 3.16）与支持 C++20 的 C/C++ 编译器（MinGW-w64 或 MSVC）。无需额外 SDK。
 
 ```bash
-cmake -S . -B build -G Ninja
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-产物在 `build\MusicPlayer.exe`。BASS 的三个 DLL 会被自动复制到输出目录。
+产物在 `build\MusicPlayer.exe`。第三方音频代码（`third_party/miniaudio/miniaudio.c`）
+作为静态库编译一次并链接进主程序。
 
-如未放置 BASS 文件，配置阶段会直接报错并提示需要的路径。
+运行单元测试（含离线音频渲染测试，不依赖真实声卡）：
+
+```bash
+ctest --test-dir build --output-on-failure
+```
 
 ---
 
@@ -72,6 +55,9 @@ cmake --build build
    cmake --install cmake-build-release --prefix dist
    ```
 
+   暂存目录包含 exe、MinGW 运行库、README 及 `licenses\`（项目许可以及
+   miniaudio / Signalsmith 许可文本）。
+
 2. 用 Inno Setup 编译安装脚本（需自行安装 [Inno Setup](https://jrsoftware.org/isinfo.php)，
    路径按你的实际安装位置调整）：
 
@@ -81,8 +67,7 @@ cmake --build build
 
    安装包输出到 `installer-out\`。版本号由脚本自动从 exe 的 VERSIONINFO 读取，无需手改。
 
-安装包**不附带** BASS 的 DLL（原因见上文）。装完后请自行把 `bass.dll`、`bass_fx.dll`、
-`bassflac.dll` 复制到安装目录，否则程序无法播放（启动时会给出提示与下载地址）。
+安装包**不需要**额外音频 DLL，也不再提示下载或复制 BASS 组件。
 
 ---
 
@@ -118,6 +103,8 @@ SPDX 标识：`Apache-2.0 AND BSD-3-Clause`。
 - [`LICENSE-BSD-3-Clause.txt`](LICENSE-BSD-3-Clause.txt)
 - [`NOTICE`](NOTICE) —— 归属声明
 
-**第三方组件不在上述许可范围内。** 本仓库不包含 BASS 文件；BASS 由 Un4seen Developments Ltd.
-授权，须自行取得，条款见 [`BASS-LICENSE.txt`](BASS-LICENSE.txt)。此外，发布的 Windows 构建
-会附带 `libwinpthread-1.dll`（mingw-w64 项目，MIT 式许可），详见 `NOTICE`。
+**第三方组件不在上述许可范围内。** 当前版本静态编译了 miniaudio（MIT-0 / Public Domain）、
+Signalsmith Stretch 与 Signalsmith Linear（MIT），其版权与许可全文见
+[`NOTICE`](NOTICE)、[`third_party/`](third_party) 及安装包内 `licenses\`；发布的 Windows 构建
+另附带 `libwinpthread-1.dll`（mingw-w64 项目，MIT 式许可）。
+历史版本涉及的 BASS 归属仅见 [`BASS-LICENSE.txt`](BASS-LICENSE.txt) 的历史说明，当前版本不使用 BASS。

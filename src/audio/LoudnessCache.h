@@ -16,7 +16,7 @@ struct LoudnessEntry {
 // 响度缓存 (Data\loudness.mpdf)
 // ============================================
 // 文件格式: lufs<TAB>size<TAB>timeHigh<TAB>timeLow<TAB>path(UTF-8)
-// 只负责缓存读写与命中判断, 不依赖 BASS。
+// 只负责缓存读写与命中判断, 不依赖音频后端。
 class LoudnessCache {
 public:
     LoudnessCache() = default;                       // 首次使用时解析 Data\loudness

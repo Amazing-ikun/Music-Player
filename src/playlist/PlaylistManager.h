@@ -9,7 +9,7 @@ struct SongInfo {
     std::wstring title;     // 显示标题 (来自内嵌标签, 回退到文件名)
     std::wstring artist;    // 歌手
     std::wstring album;     // 专辑
-    double       duration;  // 时长(秒), 0 = 未知 (播放时通过BASS获取)
+    double       duration;  // 时长(秒), 0 = 未知 (播放时通过音频引擎获取)
     bool missing = false;
 };
 
@@ -33,7 +33,7 @@ public:
     const SongInfo& GetSong(int index) const;
     std::vector<SongInfo>& GetSongs() { return m_songs; }
 
-    // 播放后从BASS更新元数据和时长
+    // 播放后从音频引擎/标签更新元数据和时长
     void UpdateMetadata(int index, const std::wstring& artist,
                         const std::wstring& title,
                         const std::wstring& album,

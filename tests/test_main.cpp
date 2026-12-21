@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 // 轻量单元测试入口: 不依赖第三方框架, 失败时返回非 0。
-// 覆盖不依赖 HWND / BASS 的纯逻辑, 供架构迁移期间做行为回归。
+// 覆盖不依赖 HWND 的纯逻辑与离线音频渲染, 供架构迁移期间做行为回归。
 #include "UserPlaylistStore.h"
 #include "PlaylistActions.h"
 #include "Settings.h"
@@ -14,6 +14,7 @@
 #include "TextFile.h"
 #include "PlaybackController.h"
 #include "AudioEngine.h"
+#include "AudioResampler.h"
 #include "MetadataParser.h"
 #include "LoudnessCache.h"
 #include "TimeFormat.h"
@@ -29,6 +30,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -1230,6 +1232,716 @@ void TestWallpaperCrop() {
     CHECK(Near(norm.cx, 0.0) && Near(norm.cy, 1.0) && Near(norm.zoom, 1.0));
 }
 
+// ============================================
+// 音频引擎离线测试 (不依赖真实声卡)
+// ============================================
+
+#ifndef MUSICPLAYER_TEST_DATA_DIR
+#define MUSICPLAYER_TEST_DATA_DIR "tests/data"
+#endif
+
+std::wstring AudioFixturePath(const wchar_t* name) {
+    return std::wstring(L"" MUSICPLAYER_TEST_DATA_DIR L"/") + name;
+}
+
+bool WriteTestWav(const std::wstring& path, double seconds,
+                  uint32_t sampleRate = 44100, int channels = 2,
+                  double freq = 440.0, double amp = 0.5) {
+    const uint32_t frames = (uint32_t)std::llround(seconds * sampleRate);
+    const uint32_t dataBytes = frames * (uint32_t)channels * 2;
+    const uint32_t riffSize = 36 + dataBytes;
+    std::vector<unsigned char> bytes;
+    bytes.reserve(44 + dataBytes);
+    auto put16 = [&](uint16_t v) {
+        bytes.push_back((unsigned char)(v & 0xFF));
+        bytes.push_back((unsigned char)((v >> 8) & 0xFF));
+    };
+    auto put32 = [&](uint32_t v) {
+        bytes.push_back((unsigned char)(v & 0xFF));
+        bytes.push_back((unsigned char)((v >> 8) & 0xFF));
+        bytes.push_back((unsigned char)((v >> 16) & 0xFF));
+        bytes.push_back((unsigned char)((v >> 24) & 0xFF));
+    };
+    bytes.insert(bytes.end(), { 'R','I','F','F' });
+    put32(riffSize);
+    bytes.insert(bytes.end(), { 'W','A','V','E','f','m','t',' ' });
+    put32(16);
+    put16(1);                       // PCM
+    put16((uint16_t)channels);
+    put32(sampleRate);
+    put32(sampleRate * (uint32_t)channels * 2);
+    put16((uint16_t)(channels * 2));
+    put16(16);
+    bytes.insert(bytes.end(), { 'd','a','t','a' });
+    put32(dataBytes);
+    const double twoPi = 6.28318530717958647692;
+    for (uint32_t i = 0; i < frames; ++i) {
+        double s = amp * std::sin(twoPi * freq * (double)i / (double)sampleRate);
+        int v = (int)std::lround(s * 32767.0);
+        if (v > 32767) v = 32767;
+        if (v < -32768) v = -32768;
+        for (int c = 0; c < channels; ++c) put16((uint16_t)(int16_t)v);
+    }
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, bytes.data(), (DWORD)bytes.size(), &written, nullptr);
+    CloseHandle(h);
+    return ok && written == bytes.size();
+}
+
+struct AudioTestCapture {
+    HWND hwnd = nullptr;
+    UINT endMsg = WM_USER + 0x321;
+    UINT fadeMsg = WM_APP + 0x123;
+    int endCount = 0;
+    int fadeCount = 0;
+    bool lastEndValid = false;
+    bool lastFadeValid = false;
+    WPARAM lastEndW = 0;
+    LPARAM lastEndL = 0;
+    WPARAM lastFadeW = 0;
+    LPARAM lastFadeL = 0;
+    double lastEndPos = 0.0;
+    double lastFadePos = 0.0;
+    AudioEngine* engine = nullptr;
+    bool autoEnd = true;
+    bool autoFade = true;
+
+    static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+        auto* c = (AudioTestCapture*)GetWindowLongPtrW(h, GWLP_USERDATA);
+        if (c && m == c->endMsg) {
+            c->lastEndW = w;
+            c->lastEndL = l;
+            c->lastEndValid = c->engine && c->engine->MatchesStream(w, l);
+            c->lastEndPos = c->engine ? c->engine->GetPosition() : 0.0;
+            ++c->endCount;
+            if (c->autoEnd && c->lastEndValid) c->engine->NotifyEndOfSong();
+            return 0;
+        }
+        if (c && m == c->fadeMsg) {
+            c->lastFadeW = w;
+            c->lastFadeL = l;
+            c->lastFadeValid = c->engine && c->engine->MatchesStream(w, l);
+            c->lastFadePos = c->engine ? c->engine->GetPosition() : 0.0;
+            ++c->fadeCount;
+            if (c->autoFade && c->lastFadeValid) c->engine->OnFadeComplete();
+            return 0;
+        }
+        return DefWindowProcW(h, m, w, l);
+    }
+
+    bool Create(AudioEngine* e) {
+        engine = e;
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = WndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"MusicPlayerAudioTestWnd";
+        RegisterClassW(&wc);
+        hwnd = CreateWindowExW(0, L"MusicPlayerAudioTestWnd", L"", 0, 0, 0, 0, 0,
+                               HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+        if (!hwnd) return false;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)this);
+        return true;
+    }
+
+    void Pump() {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+};
+
+struct AudioRenderStats {
+    uint64_t frames = 0;
+    uint64_t loudFrames = 0;
+    uint64_t firstLoud = 0;
+    uint64_t lastLoud = 0;
+    uint64_t activeSpan = 0;
+    double peak = 0.0;
+    double rmsLoud = 0.0;
+    double freq = 0.0;
+    double maxChannelDiff = 0.0;
+    bool finite = true;
+};
+
+AudioRenderStats RenderAudio(AudioEngine& eng, AudioTestCapture& cap,
+                             double seconds, uint32_t chunk = 480,
+                             int sleepMs = 6, bool stopOnEnd = false) {
+    AudioRenderStats st;
+    std::vector<float> buf((size_t)chunk * 2, 0.0f);
+    std::vector<float> left, right;
+    const uint64_t target = (uint64_t)std::llround(seconds * 48000.0);
+    uint64_t total = 0;
+    const int endBefore = cap.endCount;
+    left.reserve((size_t)target);
+    right.reserve((size_t)target);
+    while (total < target) {
+        uint32_t got = eng.RenderOfflineForTesting(buf.data(), chunk);
+        if (got == 0) break;
+        for (uint32_t i = 0; i < got; ++i) {
+            float l = buf[i * 2];
+            float r = buf[i * 2 + 1];
+            if (!std::isfinite(l) || !std::isfinite(r)) st.finite = false;
+            left.push_back(l);
+            right.push_back(r);
+        }
+        total += got;
+        if (sleepMs > 0) Sleep((DWORD)sleepMs);
+        cap.Pump();
+        if (stopOnEnd && cap.endCount > endBefore) break;
+    }
+    st.frames = total;
+    double sumSq = 0.0;
+    uint64_t loudSamples = 0;
+    bool haveFirst = false;
+    for (uint64_t i = 0; i < st.frames; ++i) {
+        double l = left[(size_t)i];
+        double r = right[(size_t)i];
+        double a = std::max(std::fabs(l), std::fabs(r));
+        if (a > 1e-3) {
+            if (!haveFirst) { st.firstLoud = i; haveFirst = true; }
+            st.lastLoud = i;
+            ++st.loudFrames;
+            sumSq += l * l + r * r;
+            loudSamples += 2;
+            st.maxChannelDiff = std::max(st.maxChannelDiff, std::fabs(l - r));
+        }
+        if (a > st.peak) st.peak = a;
+    }
+    if (haveFirst && st.lastLoud >= st.firstLoud) {
+        st.activeSpan = st.lastLoud - st.firstLoud + 1;
+        long long crossings = 0;
+        bool havePrev = false;
+        float prev = 0.0f;
+        for (uint64_t i = st.firstLoud; i <= st.lastLoud; ++i) {
+            float v = left[(size_t)i];
+            if (havePrev && ((prev <= 0.0f && v > 0.0f) || (prev >= 0.0f && v < 0.0f))) ++crossings;
+            prev = v;
+            havePrev = true;
+        }
+        if (st.lastLoud > st.firstLoud) {
+            st.freq = (crossings / 2.0) * 48000.0 / (double)(st.lastLoud - st.firstLoud);
+        }
+    }
+    st.rmsLoud = loudSamples ? std::sqrt(sumSq / (double)loudSamples) : 0.0;
+    return st;
+}
+
+void PrimeAudioEngine(AudioEngine& eng, int ms = 60) {
+    float silence[480 * 2] = {};
+    eng.RenderOfflineForTesting(silence, 480);   // 模拟设备回调: 确认新流代次
+    Sleep((DWORD)ms);                            // 给后台工作线程预填缓冲的时间
+}
+
+void TestAudioFixturesAndDecode() {
+    // 时长探测: 固定样本精确时长 + 缺失/损坏文件返回 0
+    const wchar_t* fixtures[] = {
+        L"tone_44k_stereo.wav", L"tone_44k_mono.wav",
+        L"tone_44k_stereo.flac", L"tone_44k_stereo24.flac",
+        L"tone_44k_stereo.mp3", L"tone_44k_vbr.mp3",
+    };
+    for (const wchar_t* name : fixtures) {
+        double d = AudioEngine::ProbeDuration(AudioFixturePath(name));
+        CHECK(std::fabs(d - 0.25) < 0.002);
+    }
+    CHECK(AudioEngine::ProbeDuration(
+              std::wstring(L"" MUSICPLAYER_TEST_DATA_DIR L"/does_not_exist.mp3")) == 0.0);
+
+    std::wstring tmp = MakeTempDir();
+    CHECK(!tmp.empty());
+    if (tmp.empty()) return;
+    std::wstring corrupt = tmp + L"\\corrupt.mp3";
+    {
+        HANDLE h = CreateFileW(corrupt.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const char junk[] = "this is definitely not an audio file";
+        DWORD wrote = 0;
+        if (h != INVALID_HANDLE_VALUE) {
+            WriteFile(h, junk, (DWORD)strlen(junk), &wrote, nullptr);
+            CloseHandle(h);
+        }
+    }
+    CHECK(AudioEngine::ProbeDuration(corrupt) == 0.0);
+
+    AudioEngine eng;
+    CHECK(eng.InitializeOfflineForTesting());
+    float dummy[4] = {};
+    CHECK(eng.RenderOfflineForTesting(nullptr, 10) == 0);
+    CHECK(eng.RenderOfflineForTesting(dummy, 0) == 0);
+    // 未加载时的安全行为
+    eng.Play();
+    eng.Pause();
+    eng.SetPosition(1.0);
+    CHECK(!eng.IsLoaded() && !eng.IsPlaying());
+    CHECK(std::fabs(eng.GetPosition()) < 1e-12);
+
+    AudioTestCapture cap;
+    CHECK(cap.Create(&eng));
+    eng.SetNotifyWindow(cap.hwnd, cap.endMsg);
+    eng.SetFadeNotify(cap.hwnd, cap.fadeMsg);
+    eng.SetVolume(50);
+
+    for (const wchar_t* name : fixtures) {
+        std::wstring path = AudioFixturePath(name);
+        cap.endCount = 0;
+        cap.lastEndValid = false;
+        cap.lastEndPos = 0.0;
+        eng.SetSpeed(1.0);
+        CHECK(eng.Load(path));
+        CHECK(eng.IsLoaded());
+        CHECK(std::fabs(eng.GetLength() - 0.25) < 0.002);
+        CHECK(eng.GetError() == AudioError::Success);
+        bool isMono = std::wstring(name).find(L"mono") != std::wstring::npos;
+        bool tagged = std::wstring(name).find(L".flac") != std::wstring::npos ||
+                      std::wstring(name).find(L".mp3") != std::wstring::npos;
+        if (tagged) {
+            std::wstring meta = eng.GetFormattedMetadata();
+            CHECK(meta.find(L"Test Artist") != std::wstring::npos);
+            CHECK(meta.find(L"Test Tone") != std::wstring::npos);
+        }
+        PrimeAudioEngine(eng);
+        eng.Play();
+        AudioRenderStats st = RenderAudio(eng, cap, 0.25 + 0.45, 480, 4, true);
+        CHECK(st.finite);
+        CHECK(cap.endCount == 1);
+        CHECK(cap.lastEndValid);
+        CHECK(!eng.IsLoaded());
+        CHECK(cap.lastEndPos > 0.22 && cap.lastEndPos < 0.28);
+        CHECK(st.peak > 0.05);
+        CHECK(st.rmsLoud > 0.03);
+        CHECK(st.activeSpan > 11700 && st.activeSpan < 12300);
+        CHECK(st.freq > 410.0 && st.freq < 470.0);
+        if (isMono) CHECK(st.maxChannelDiff < 1e-5);
+        else CHECK(st.maxChannelDiff > 0.001);
+        CHECK(eng.UnderrunFramesForTesting() == 0);
+    }
+    // Unicode 路径 (中文 + 空格 + 特殊字符)
+    std::wstring uniPath = tmp + L"\\中文 歌曲 #1.flac";
+    CHECK(CopyFileW(AudioFixturePath(L"tone_44k_stereo.flac").c_str(), uniPath.c_str(), FALSE));
+    CHECK(std::fabs(AudioEngine::ProbeDuration(uniPath) - 0.25) < 0.002);
+    cap.endCount = 0;
+    cap.lastEndValid = false;
+    eng.SetSpeed(1.0);
+    CHECK(eng.Load(uniPath));
+    CHECK(eng.GetFormattedMetadata().find(L"Test Artist") != std::wstring::npos);
+    PrimeAudioEngine(eng);
+    eng.Play();
+    AudioRenderStats uni = RenderAudio(eng, cap, 0.7, 480, 4, true);
+    CHECK(uni.peak > 0.05);
+    CHECK(cap.endCount == 1 && cap.lastEndValid);
+    DeleteFileW(uniPath.c_str());
+
+    eng.Cleanup();
+    DeleteFileW(corrupt.c_str());
+    RemoveDirectoryW(tmp.c_str());
+}
+
+void TestAudioSpeedMatrix() {
+    AudioEngine eng;
+    CHECK(eng.InitializeOfflineForTesting());
+    AudioTestCapture cap;
+    CHECK(cap.Create(&eng));
+    eng.SetNotifyWindow(cap.hwnd, cap.endMsg);
+    eng.SetFadeNotify(cap.hwnd, cap.fadeMsg);
+    eng.SetVolume(50);
+    std::wstring path = AudioFixturePath(L"tone_44k_stereo.wav");
+    const double speeds[] = { 0.1, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 5.0, 10.0 };
+    for (double speed : speeds) {
+        cap.endCount = 0;
+        cap.lastEndValid = false;
+        cap.lastEndPos = 0.0;
+        eng.SetSpeed(speed);
+        CHECK(eng.Load(path));
+        PrimeAudioEngine(eng);
+        eng.Play();
+        const double expectedSec = 0.25 / speed;
+        AudioRenderStats st = RenderAudio(eng, cap, expectedSec + 0.45, 480, 6, true);
+        CHECK(st.finite);
+        CHECK(cap.endCount == 1);
+        CHECK(cap.lastEndValid);
+        CHECK(cap.lastEndPos > 0.23 && cap.lastEndPos < 0.27);
+        const double expectedFrames = 0.25 * 48000.0 / speed;
+        CHECK(st.activeSpan > expectedFrames * 0.96 &&
+              st.activeSpan < expectedFrames * 1.04 + 100.0);
+        CHECK(st.peak > 0.03);
+        if (expectedFrames >= 10000.0) {
+            CHECK(st.freq > 400.0 && st.freq < 480.0);
+        } else {
+            CHECK(st.freq > 380.0 && st.freq < 500.0);
+        }
+        CHECK(eng.UnderrunFramesForTesting() == 0);
+        CHECK(!eng.IsLoaded());
+    }
+    eng.Cleanup();
+}
+
+void TestAudioPauseFadeSeekAndStale() {
+    std::wstring tmp = MakeTempDir();
+    CHECK(!tmp.empty());
+    if (tmp.empty()) return;
+    std::wstring longWav = tmp + L"\\long_1_5s.wav";
+    std::wstring shortWav = tmp + L"\\short_0_2s.wav";
+    CHECK(WriteTestWav(longWav, 1.5));
+    CHECK(WriteTestWav(shortWav, 0.2));
+
+    AudioEngine eng;
+    CHECK(eng.InitializeOfflineForTesting());
+    double speedBefore = eng.GetSpeed();
+    eng.SetSpeed(std::numeric_limits<double>::quiet_NaN());
+    eng.SetSpeed(std::numeric_limits<double>::infinity());
+    CHECK(eng.GetSpeed() == speedBefore);
+    eng.SetSpeed(1.0);
+    AudioTestCapture cap;
+    CHECK(cap.Create(&eng));
+    eng.SetNotifyWindow(cap.hwnd, cap.endMsg);
+    eng.SetFadeNotify(cap.hwnd, cap.fadeMsg);
+    eng.SetVolume(100);
+
+    CHECK(eng.Load(longWav));
+    CHECK(std::fabs(eng.GetLength() - 1.5) < 0.01);
+    PrimeAudioEngine(eng);
+    eng.Play();
+    AudioRenderStats before = RenderAudio(eng, cap, 0.3, 480, 6, false);
+    CHECK(before.peak > 0.1);
+    double posBefore = eng.GetPosition();
+    CHECK(posBefore > 0.15 && posBefore < 0.45);
+
+    // 定位: 首次回调丢弃旧代次缓冲并输出静音, 随后从新位置继续
+    eng.SetPosition(0.5);
+    CHECK(std::fabs(eng.GetPosition() - 0.5) < 0.001);
+    float flushBuf[480 * 2];
+    std::memset(flushBuf, 0x7F, sizeof(flushBuf));
+    eng.RenderOfflineForTesting(flushBuf, 480);
+    double flushPeak = 0.0;
+    for (float v : flushBuf) flushPeak = std::max(flushPeak, (double)std::fabs(v));
+    CHECK(flushPeak == 0.0);
+    AudioRenderStats afterSeek = RenderAudio(eng, cap, 0.25, 480, 6, false);
+    CHECK(afterSeek.peak > 0.1);
+    CHECK(eng.GetPosition() > 0.62 && eng.GetPosition() < 0.95);
+
+    // 暂停淡出 200ms
+    cap.fadeCount = 0;
+    cap.lastFadeValid = false;
+    double fadeStart = eng.GetPosition();
+    eng.PauseFade(200);
+    CHECK(eng.IsFading());
+    CHECK(eng.IsPlaying());
+    AudioRenderStats fade = RenderAudio(eng, cap, 0.45, 480, 6, false);
+    CHECK(fade.finite);
+    CHECK(cap.fadeCount == 1);
+    CHECK(cap.lastFadeValid);
+    CHECK(!eng.IsFading());
+    CHECK(!eng.IsPlaying() && eng.IsPaused());
+    double fadeEnd = eng.GetPosition();
+    CHECK(fadeEnd - fadeStart > 0.12 && fadeEnd - fadeStart < 0.35);
+
+    // 暂停期间完全静音且位置不推进
+    AudioRenderStats paused = RenderAudio(eng, cap, 0.15, 480, 6, false);
+    CHECK(paused.peak == 0.0);
+    CHECK(std::fabs(eng.GetPosition() - fadeEnd) < 1e-9);
+
+    // PlayFade 恢复
+    eng.PlayFade();
+    CHECK(eng.IsPlaying() && !eng.IsPaused());
+    AudioRenderStats resumed = RenderAudio(eng, cap, 0.3, 480, 6, false);
+    CHECK(resumed.peak > 0.1);
+    CHECK(eng.GetPosition() > fadeEnd + 0.15 && eng.GetPosition() < 1.45);
+
+    // 过期淡出事件: 淡出完成后消息尚未处理, 此时重新播放使旧代次失效
+    cap.fadeCount = 0;
+    cap.lastFadeValid = false;
+    cap.autoFade = false;
+    eng.PauseFade(100);
+    RenderAudio(eng, cap, 0.25, 480, 6, false);
+    CHECK(cap.fadeCount == 1 && cap.lastFadeValid);
+    WPARAM oldFadeW = cap.lastFadeW;
+    LPARAM oldFadeL = cap.lastFadeL;
+    eng.Play();
+    CHECK(!eng.IsFading() && eng.IsPlaying());
+    CHECK(!eng.MatchesStream(oldFadeW, oldFadeL));
+    cap.autoFade = true;
+
+    // 过期曲终事件: 定位后旧会话代次失效
+    cap.endCount = 0;
+    cap.lastEndValid = false;
+    cap.autoEnd = false;
+    CHECK(eng.Load(shortWav));
+    PrimeAudioEngine(eng);
+    eng.Play();
+    AudioRenderStats ended = RenderAudio(eng, cap, 0.55, 480, 6, true);
+    CHECK(ended.peak > 0.1);
+    CHECK(cap.endCount == 1);
+    CHECK(cap.lastEndValid);
+    CHECK(cap.lastEndPos > 0.18 && cap.lastEndPos < 0.22);
+    WPARAM oldEndW = cap.lastEndW;
+    LPARAM oldEndL = cap.lastEndL;
+    eng.SetPosition(0.0);
+    CHECK(!eng.MatchesStream(oldEndW, oldEndL));
+    CHECK(!eng.MatchesStream(0, 0));
+    cap.autoEnd = true;
+    // 定位后重新播放应产生新的曲终事件
+    cap.endCount = 0;
+    cap.lastEndValid = false;
+    eng.Play();
+    AudioRenderStats replay = RenderAudio(eng, cap, 0.55, 480, 6, true);
+    CHECK(replay.peak > 0.1);
+    CHECK(cap.endCount == 1 && cap.lastEndValid);
+    CHECK(cap.lastEndPos > 0.18 && cap.lastEndPos < 0.22);
+
+    // 尾部定位: 0.2s 曲目定位到 0.15s, 只播放剩余部分并自然结束一次
+    CHECK(eng.Load(shortWav));
+    PrimeAudioEngine(eng);
+    eng.Play();
+    RenderAudio(eng, cap, 0.08, 480, 6, false);
+    cap.endCount = 0;
+    cap.lastEndValid = false;
+    eng.SetPosition(0.15);
+    CHECK(std::fabs(eng.GetPosition() - 0.15) < 0.001);
+    AudioRenderStats tail = RenderAudio(eng, cap, 0.35, 480, 6, true);
+    CHECK(tail.peak > 0.1);
+    CHECK(cap.endCount == 1 && cap.lastEndValid);
+    CHECK(cap.lastEndPos > 0.18 && cap.lastEndPos < 0.22);
+    eng.Cleanup();
+
+    // 加载失败保留旧曲与位置
+    AudioEngine eng2;
+    CHECK(eng2.InitializeOfflineForTesting());
+    AudioTestCapture cap2;
+    CHECK(cap2.Create(&eng2));
+    eng2.SetNotifyWindow(cap2.hwnd, cap2.endMsg);
+    eng2.SetFadeNotify(cap2.hwnd, cap2.fadeMsg);
+    eng2.SetVolume(100);
+    CHECK(eng2.Load(longWav));
+    PrimeAudioEngine(eng2);
+    eng2.Play();
+    RenderAudio(eng2, cap2, 0.1, 480, 4, false);
+    double keepPos = eng2.GetPosition();
+    CHECK(!eng2.Load(tmp + L"\\missing_file.mp3"));
+    CHECK(eng2.GetError() == AudioError::FileNotFound);
+    CHECK(eng2.GetErrorMessage().find(L"不存在") != std::wstring::npos);
+    CHECK(eng2.IsLoaded() && eng2.IsPlaying() && !eng2.IsPaused());
+    CHECK(std::fabs(eng2.GetLength() - 1.5) < 0.01);
+    CHECK(std::fabs(eng2.GetPosition() - keepPos) < 1e-9);
+    std::wstring corrupt = tmp + L"\\bad.wav";
+    {
+        HANDLE h = CreateFileW(corrupt.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const char junk[] = "not a wav file";
+        DWORD wrote = 0;
+        if (h != INVALID_HANDLE_VALUE) {
+            WriteFile(h, junk, (DWORD)strlen(junk), &wrote, nullptr);
+            CloseHandle(h);
+        }
+    }
+    CHECK(!eng2.Load(corrupt));
+    CHECK(eng2.GetError() != AudioError::Success);
+    CHECK(eng2.IsLoaded() && eng2.IsPlaying());
+    AudioRenderStats still = RenderAudio(eng2, cap2, 0.2, 480, 4, false);
+    CHECK(still.peak > 0.1);
+    CHECK(eng2.GetPosition() > keepPos + 0.05);
+    eng2.Cleanup();
+
+    DeleteFileW(longWav.c_str());
+    DeleteFileW(shortWav.c_str());
+    DeleteFileW(corrupt.c_str());
+    RemoveDirectoryW(tmp.c_str());
+}
+
+void TestAudioBalanceAndReplay() {
+    AudioEngine eng;
+    CHECK(eng.InitializeOfflineForTesting());
+    AudioTestCapture cap;
+    CHECK(cap.Create(&eng));
+    eng.SetNotifyWindow(cap.hwnd, cap.endMsg);
+    eng.SetFadeNotify(cap.hwnd, cap.fadeMsg);
+    eng.SetVolume(100);
+    std::wstring path = AudioFixturePath(L"tone_44k_stereo.flac");
+    eng.SetSpeed(1.0);
+    eng.SetBalanceEnabled(false);
+    CHECK(eng.Load(path));
+    eng.Play();
+    AudioRenderStats off = RenderAudio(eng, cap, 0.18, 480, 4, false);
+    CHECK(off.peak > 0.2);
+
+    // 重新从头播放并启用响度平衡: 同一首更响的素材应被压低
+    cap.endCount = 0;
+    cap.autoEnd = false;   // 让下面手工控制状态
+    eng.SetPosition(0.0);
+    eng.SetBalanceEnabled(true);
+    eng.ApplyBalance();
+    eng.Play();
+    AudioRenderStats on = RenderAudio(eng, cap, 0.18, 480, 4, false);
+    CHECK(on.peak > 0.03);
+    CHECK(on.rmsLoud < off.rmsLoud * 0.85);
+    CHECK(GetFileAttributesW(DataFile(L"loudness").c_str()) != INVALID_FILE_ATTRIBUTES);
+    // 关闭平衡恢复原始增益
+    eng.SetBalanceEnabled(false);
+    eng.SetPosition(0.0);
+    eng.Play();
+    AudioRenderStats restored = RenderAudio(eng, cap, 0.18, 480, 4, false);
+    CHECK(std::fabs(restored.rmsLoud - off.rmsLoud) < off.rmsLoud * 0.05);
+    eng.Cleanup();
+
+    // 重复初始化/清理应安全
+    AudioEngine again;
+    CHECK(again.InitializeOfflineForTesting());
+    CHECK(again.InitializeOfflineForTesting());
+    again.Cleanup();
+    again.Cleanup();
+    CHECK(again.InitializeOfflineForTesting());
+    CHECK(again.Load(AudioFixturePath(L"tone_44k_stereo.wav")));
+    again.Cleanup();
+    CHECK(!again.IsLoaded());
+}
+
+
+void TestAudioResamplerHeadroomAndFinite() {
+    // 同采样率下超过 ±1 的有限浮点峰值必须原样保留（限幅在最终输出端）
+    AudioResampler r;
+    r.Configure(48000, 48000, 2);
+    std::vector<float> in((size_t)256 * 2);
+    for (int i = 0; i < 256; ++i) { in[(size_t)i * 2] = 2.0f; in[(size_t)i * 2 + 1] = -1.5f; }
+    r.Push(in.data(), 256);
+    std::vector<float> out;
+    float buf[128];
+    for (;;) {
+        uint32_t n = r.Process(buf, 64, true);
+        if (n == 0) break;
+        for (uint32_t i = 0; i < n * 2; ++i) out.push_back(buf[i]);
+    }
+    CHECK(out.size() == in.size());
+    double maxL = 0.0, minR = 0.0;
+    bool finite = true;
+    for (size_t i = 0; i + 1 < out.size(); i += 2) {
+        if (!std::isfinite(out[i]) || !std::isfinite(out[i + 1])) finite = false;
+        maxL = std::max(maxL, (double)out[i]);
+        minR = std::min(minR, (double)out[i + 1]);
+    }
+    CHECK(finite);
+    CHECK(maxL > 1.95 && maxL <= 2.0001);
+    CHECK(minR < -1.45 && minR >= -1.5001);
+
+    // 44.1k -> 48k 的过冲同样保留，不提前裁剪
+    r.Configure(44100, 48000, 2);
+    std::vector<float> wide((size_t)512 * 2);
+    for (int i = 0; i < 512; ++i) { wide[(size_t)i * 2] = 2.0f; wide[(size_t)i * 2 + 1] = -3.0f; }
+    r.Push(wide.data(), 512);
+    double maxL48 = 0.0, minR48 = 0.0;
+    bool finite48 = true;
+    size_t count48 = 0;
+    for (;;) {
+        uint32_t n = r.Process(buf, 64, true);
+        if (n == 0) break;
+        for (uint32_t i = 0; i < n; ++i) {
+            float l = buf[i * 2], rr = buf[i * 2 + 1];
+            if (!std::isfinite(l) || !std::isfinite(rr)) finite48 = false;
+            maxL48 = std::max(maxL48, (double)l);
+            minR48 = std::min(minR48, (double)rr);
+        }
+        count48 += n;
+    }
+    CHECK(finite48);
+    CHECK(count48 >= 557);
+    CHECK(maxL48 > 1.95 && maxL48 <= 2.0001);
+    CHECK(minR48 < -2.9 && minR48 >= -3.0001);
+
+    // 全 NaN/±Inf 输入：重采样输出必须全部有限（清零），不能传出非有限值
+    r.Configure(48000, 48000, 2);
+    std::vector<float> bad((size_t)128 * 2);
+    for (int i = 0; i < 128; ++i) {
+        bad[(size_t)i * 2] = (i & 1) ? std::numeric_limits<float>::quiet_NaN()
+                                     : std::numeric_limits<float>::infinity();
+        bad[(size_t)i * 2 + 1] = (i & 1) ? -std::numeric_limits<float>::infinity()
+                                          : std::numeric_limits<float>::quiet_NaN();
+    }
+    r.Push(bad.data(), 128);
+    size_t badOut = 0;
+    double badMaxAbs = 0.0;
+    bool badFinite = true;
+    for (;;) {
+        uint32_t n = r.Process(buf, 64, true);
+        if (n == 0) break;
+        for (uint32_t i = 0; i < n * 2; ++i) {
+            if (!std::isfinite(buf[i])) badFinite = false;
+            badMaxAbs = std::max(badMaxAbs, (double)std::fabs(buf[i]));
+        }
+        badOut += n;
+    }
+    CHECK(badOut == 128);
+    CHECK(badFinite);
+    CHECK(badMaxAbs == 0.0);
+
+    // 混合有限/非有限输入：所有输出仍有限，且有限邻域仍保留正常电平
+    r.Configure(44100, 48000, 2);
+    std::vector<float> mixed((size_t)300 * 2);
+    for (int i = 0; i < 300; ++i) { mixed[(size_t)i * 2] = 0.5f; mixed[(size_t)i * 2 + 1] = 0.5f; }
+    mixed[50 * 2] = std::numeric_limits<float>::quiet_NaN();
+    mixed[60 * 2 + 1] = std::numeric_limits<float>::infinity();
+    mixed[70 * 2] = -std::numeric_limits<float>::infinity();
+    r.Push(mixed.data(), 300);
+    bool mixedFinite = true;
+    double mixedPeak = 0.0;
+    for (;;) {
+        uint32_t n = r.Process(buf, 64, true);
+        if (n == 0) break;
+        for (uint32_t i = 0; i < n * 2; ++i) {
+            if (!std::isfinite(buf[i])) mixedFinite = false;
+            mixedPeak = std::max(mixedPeak, (double)std::fabs(buf[i]));
+        }
+    }
+    CHECK(mixedFinite);
+    CHECK(mixedPeak > 0.4 && mixedPeak < 0.6);
+
+    // 最终输出安全处理：NaN/Inf 归零，超幅有限值裁剪到 ±1
+    CHECK(AudioEngine::FinalizeOutputForTesting(std::numeric_limits<float>::quiet_NaN()) == 0.0f);
+    CHECK(AudioEngine::FinalizeOutputForTesting(std::numeric_limits<float>::infinity()) == 0.0f);
+    CHECK(AudioEngine::FinalizeOutputForTesting(-std::numeric_limits<float>::infinity()) == 0.0f);
+    CHECK(AudioEngine::FinalizeOutputForTesting(2.5f) == 1.0f);
+    CHECK(AudioEngine::FinalizeOutputForTesting(-2.5f) == -1.0f);
+    CHECK(AudioEngine::FinalizeOutputForTesting(0.25f) == 0.25f);
+}
+
+void TestAudioFinalClampAfterGain() {
+    std::wstring tmp = MakeTempDir();
+    CHECK(!tmp.empty());
+    if (tmp.empty()) return;
+    std::wstring loud = tmp + L"\\loud_0_2s.wav";
+    CHECK(WriteTestWav(loud, 0.2, 44100, 2, 440.0, 0.95));
+    auto renderPeak = [&](int volume) -> double {
+        AudioEngine eng;
+        CHECK(eng.InitializeOfflineForTesting());
+        AudioTestCapture cap;
+        CHECK(cap.Create(&eng));
+        eng.SetNotifyWindow(cap.hwnd, cap.endMsg);
+        eng.SetFadeNotify(cap.hwnd, cap.fadeMsg);
+        eng.SetVolume(volume);
+        eng.SetSpeed(2.0);
+        CHECK(eng.Load(loud));
+        PrimeAudioEngine(eng);
+        eng.Play();
+        AudioRenderStats st = RenderAudio(eng, cap, 0.8, 480, 4, true);
+        CHECK(st.finite);
+        CHECK(cap.endCount == 1 && cap.lastEndValid);
+        eng.Cleanup();
+        return st.peak;
+    };
+    // 起音过冲约 1.45×0.95≈1.45；音量 50% 后应保留未削波波形峰值≈0.72，
+    // 旧实现会先在重采样器削到 1.0 再乘 0.5，峰值只能到 0.5。
+    const double p50 = renderPeak(50);
+    CHECK(p50 > 0.62 && p50 < 0.90);
+    // 音量 80% 时 1.45×0.8>1，应在最终输出端限幅到 1.0（旧实现只能到 0.8）。
+    const double p80 = renderPeak(80);
+    CHECK(p80 > 0.98 && p80 <= 1.000001);
+    const double p100 = renderPeak(100);
+    CHECK(p100 > 0.98 && p100 <= 1.000001);
+    DeleteFileW(loud.c_str());
+    RemoveDirectoryW(tmp.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -1253,6 +1965,12 @@ int main() {
     TestUserPlaylists();
     TestDurationScanService();
     TestPlaybackControllerState();
+    TestAudioFixturesAndDecode();
+    TestAudioSpeedMatrix();
+    TestAudioPauseFadeSeekAndStale();
+    TestAudioBalanceAndReplay();
+    TestAudioResamplerHeadroomAndFinite();
+    TestAudioFinalClampAfterGain();
     TestStatsExport();
     TestMarquee();
 

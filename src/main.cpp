@@ -876,9 +876,9 @@ private:
                 return DefWindowProcW(m_hwnd, msg, wp, lp);
             }
             default:
-                if (msg == WM_USER_SONG_END) { if (m_audio.MatchesStream((DWORD)wp)) m_playback.HandleSongEnded(); return 0; }
+                if (msg == WM_USER_SONG_END) { if (m_audio.MatchesStream(wp, lp)) m_playback.HandleSongEnded(); return 0; }
                 if (msg == WM_APP_TRAY) { OnTrayMessage(lp); return 0; }
-                if (msg == WM_APP_FADE_DONE) { if (m_audio.MatchesStream((DWORD)wp)) m_playback.HandleFadeComplete(); return 0; }
+                if (msg == WM_APP_FADE_DONE) { if (m_audio.MatchesStream(wp, lp)) m_playback.HandleFadeComplete(); return 0; }
                 if (msg == WM_APP_BRING_TO_TOP) {
                     SetForegroundWindow(m_hwnd);
                     return 0;
@@ -916,7 +916,7 @@ private:
         m_durationScan.SetListener(this);
 
         if (!m_audio.Initialize(m_hwnd)) {
-            // BASS 是运行时加载的, 错误信息里已说明缺哪个 DLL 以及去哪下载
+            // 错误信息由音频引擎给出具体原因 (设备打开失败/文件不可读等)
             WriteLog(L"初始化音频引擎失败: %ls", m_audio.GetErrorMessage().c_str());
             MessageBoxW(m_hwnd,
                 (L"无法初始化音频引擎。\n\n" + m_audio.GetErrorMessage()).c_str(),
@@ -2156,8 +2156,8 @@ private:
                 UpdateUI();
                 UpdateTrayTip();
             }
-            // 兜底对账: 设备丢失/休眠等导致播放状态与 BASS 脱节时, 半秒内自愈并刷新界面与托盘
-            if (m_audio.SyncStateFromBass()) {
+            // 兜底对账: 设备丢失/休眠等导致播放状态与真实输出脱节时, 半秒内自愈并刷新界面与托盘
+            if (m_audio.SyncState()) {
                 if (m_audio.IsPlaying()) StartListening(); else StopListening();
                 UpdateUI();
                 UpdateTrayTip();

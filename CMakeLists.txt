@@ -1,52 +1,32 @@
 cmake_minimum_required(VERSION 3.16)
 # 版本号唯一来源: 升级版本只改这里的 VERSION
-project(MusicPlayer VERSION 2.5.0)
+project(MusicPlayer VERSION 2.6.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # ============================================
-# BASS Audio Library Configuration
+# 第三方音频依赖 (离线随仓库分发, 均为宽松许可证)
+#  - miniaudio v0.11.26 (MIT-0 / Public Domain): WAV/FLAC/MP3 解码与 WASAPI 输出
+#  - Signalsmith Stretch 1.4.0 + Signalsmith Linear 0.6.6 (MIT): 变速不变调
 # ============================================
-# Download BASS v2.4 from: https://www.un4seen.com/bass.html
-# Extract the ZIP and place contents in project's "bass" directory:
-#
-#   ${PROJECT_SOURCE_DIR}/bass/include/bass.h
-#   ${PROJECT_SOURCE_DIR}/bass/lib/x64/bass.dll
-#
-# Alternatively, set BASS_DIR to point to your BASS installation:
-#   cmake -DBASS_DIR="C:/path/to/bass" ..
-# ============================================
-
-if (NOT DEFINED BASS_DIR)
-    set(BASS_DIR "${PROJECT_SOURCE_DIR}/bass")
+add_library(miniaudio STATIC
+    third_party/miniaudio/miniaudio.c
+)
+target_include_directories(miniaudio PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio
+)
+if (MSVC)
+    target_compile_options(miniaudio PRIVATE /utf-8)
 endif()
-
-if (CMAKE_SIZEOF_VOID_P EQUAL 8)
-    set(BASS_LIB_DIR "${BASS_DIR}/lib/x64")
-else()
-    set(BASS_LIB_DIR "${BASS_DIR}/lib/x86")
-endif()
-
-# BASS 是专有软件, 不在本仓库中分发; 缺失时给出明确指引, 而不是让编译到一半才报错
-if (NOT EXISTS "${BASS_DIR}/include/bass.h" OR NOT EXISTS "${BASS_DIR}/include/bass_fx.h"
-    OR NOT EXISTS "${BASS_LIB_DIR}/bass.dll" OR NOT EXISTS "${BASS_LIB_DIR}/bass_fx.dll"
-    OR NOT EXISTS "${BASS_LIB_DIR}/bassflac.dll")
-    message(FATAL_ERROR
-        "请检查 ${BASS_DIR}/include 下的 bass.h、bass_fx.h 和 ${BASS_LIB_DIR} 下的 bass.dll、bass_fx.dll、bassflac.dll。\n"
-        "BASS 是 Un4seen Developments 的专有软件, 本项目不包含它, 请自行下载:\n"
-        "    https://www.un4seen.com/bass.html   (BASS / BASS_FX / BASSFLAC)\n"
-        "然后按 README.md 的说明放到 ${PROJECT_SOURCE_DIR}/bass,\n"
-        "或在配置时用 -DBASS_DIR=<你的目录> 指定。")
-endif()
-
-include_directories("${BASS_DIR}/include")
 
 # 模块目录同时作为头文件搜索路径, 源文件之间继续使用裸文件名 include
 set(MUSICPLAYER_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/src/app
     ${CMAKE_CURRENT_SOURCE_DIR}/src/audio
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/signalsmith-stretch
     ${CMAKE_CURRENT_SOURCE_DIR}/src/playback
     ${CMAKE_CURRENT_SOURCE_DIR}/src/playlist
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lyrics
@@ -67,6 +47,8 @@ set(SOURCES
 
     src/audio/AudioEngine.h
     src/audio/AudioEngine.cpp
+    src/audio/AudioResampler.h
+    src/audio/AudioResampler.cpp
     src/audio/MetadataParser.h
     src/audio/MetadataParser.cpp
     src/audio/LoudnessCache.h
@@ -187,6 +169,7 @@ target_link_options(MusicPlayer PRIVATE $<$<CONFIG:Release>:-s>)
 
 # Link Libraries
 target_link_libraries(MusicPlayer
+    miniaudio
     winmm.lib
     comctl32.lib
     ole32.lib
@@ -199,28 +182,8 @@ target_link_libraries(MusicPlayer
     oleaut32.lib
 )
 
-# Copy BASS DLLs to output directory
-add_custom_command(TARGET MusicPlayer POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${BASS_LIB_DIR}/bass.dll"
-    "$<TARGET_FILE_DIR:MusicPlayer>"
-    COMMENT "Copying bass.dll to output directory..."
-)
-add_custom_command(TARGET MusicPlayer POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${BASS_LIB_DIR}/bass_fx.dll"
-    "$<TARGET_FILE_DIR:MusicPlayer>"
-    COMMENT "Copying bass_fx.dll to output directory..."
-)
-add_custom_command(TARGET MusicPlayer POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${BASS_LIB_DIR}/bassflac.dll"
-    "$<TARGET_FILE_DIR:MusicPlayer>"
-    COMMENT "Copying bassflac.dll to output directory..."
-)
-
 # ============================================
-# Unit tests (不依赖 HWND / BASS 的纯逻辑)
+# Unit tests (不依赖 HWND 的纯逻辑 + 离线音频渲染)
 # ============================================
 option(MUSICPLAYER_BUILD_TESTS "Build MusicPlayer unit tests" ON)
 if (MUSICPLAYER_BUILD_TESTS)
@@ -237,6 +200,7 @@ if (MUSICPLAYER_BUILD_TESTS)
         src/playback/ListeningHistory.cpp
         src/playback/PlaybackController.cpp
         src/audio/AudioEngine.cpp
+        src/audio/AudioResampler.cpp
         src/audio/MetadataParser.cpp
         src/audio/LoudnessCache.cpp
         src/audio/LoudnessAnalyzer.cpp
@@ -253,8 +217,11 @@ if (MUSICPLAYER_BUILD_TESTS)
     target_include_directories(MusicPlayerTests PRIVATE
         ${MUSICPLAYER_INCLUDE_DIRS}
         ${CMAKE_CURRENT_BINARY_DIR})
+    target_compile_definitions(MusicPlayerTests PRIVATE
+        MUSICPLAYER_TEST_HOOKS
+        MUSICPLAYER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     target_link_libraries(MusicPlayerTests PRIVATE
-        winmm comctl32 ole32 shell32 user32 gdi32 gdiplus msimg32 oleaut32)
+        miniaudio winmm comctl32 ole32 shell32 user32 gdi32 gdiplus msimg32 oleaut32)
     if (MINGW)
         target_link_options(MusicPlayerTests PRIVATE -static-libgcc -static-libstdc++)
     endif()
@@ -265,8 +232,8 @@ endif()
 # 发布暂存 (供 Inno Setup 打包)
 # ============================================
 # 用法: cmake --install <build-dir> --prefix dist
-# 只装 exe 与 BASS 运行时 DLL; Data\ 状态文件与 .error.log 是运行时产物, 绝不打包
-# 只装 exe 与 MinGW 运行库; BASS 的 DLL 不在本项目中分发, 由用户自行放置 (见 README.md)
+# 只装 exe 与 MinGW 运行库; 音频实现已静态编入 exe, 无额外音频 DLL。
+# Data\ 状态文件与 .error.log 是运行时产物, 绝不打包。
 install(TARGETS MusicPlayer RUNTIME DESTINATION .)
 if (MINGW)
     install(FILES "${MINGW_RUNTIME_DLL}" DESTINATION .)
@@ -278,5 +245,13 @@ install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE-Apache-2.0.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE-BSD-3-Clause.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/NOTICE"
-    "${CMAKE_CURRENT_SOURCE_DIR}/BASS-LICENSE.txt"
     DESTINATION licenses)
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio/LICENSE.txt"
+    DESTINATION licenses RENAME miniaudio-LICENSE.txt)
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/signalsmith-stretch/LICENSE.txt"
+    DESTINATION licenses RENAME signalsmith-stretch-LICENSE.txt)
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/signalsmith-linear/LICENSE.txt"
+    DESTINATION licenses RENAME signalsmith-linear-LICENSE.txt)

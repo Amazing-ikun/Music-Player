@@ -7,7 +7,7 @@
 // ============================================
 // 每个声道级联 K-weighting 高通 + 高频搁架两个双二阶滤波器,
 // 按 400ms 分块计算均方, 再做绝对门限 (-70 LUFS) 与相对门限 (-10 LU) 的两遍门控。
-// 不依赖 BASS: 调用方负责解码并提供交错的 float PCM。
+// 不依赖音频后端: 调用方负责解码并提供交错的 float PCM。
 class LoudnessAnalyzer {
 public:
     static constexpr double kSilenceLUFS = -70.0;

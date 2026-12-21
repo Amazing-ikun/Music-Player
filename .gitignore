@@ -39,6 +39,7 @@ installer-out/
 
 # 开发相关的档案 (不提交)
 development-archive/
+docs/
 
 # 历史 BASS 本地目录 (v2.6.0 起构建与运行均不再使用; 保留忽略避免误提交)
 bass/

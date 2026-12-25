@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// SPDX-License-Identifier: GPL-3.0-only
 #include "Resource.h"
 #include "Version.h"   // 由 CMake 从 CMakeLists.txt 的 project(VERSION) 生成
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// SPDX-License-Identifier: GPL-3.0-only
 // 由 CMake 根据 CMakeLists.txt 里的 project(MusicPlayer VERSION x.y.z) 生成。
 // 升级版本号只需修改 CMakeLists.txt 的 project() VERSION, 不要手改生成文件。
 #ifndef MUSICPLAYER_VERSION_H

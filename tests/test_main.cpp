@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// SPDX-License-Identifier: GPL-3.0-only
 // 轻量单元测试入口: 不依赖第三方框架, 失败时返回非 0。
 // 覆盖不依赖 HWND 的纯逻辑与离线音频渲染, 供架构迁移期间做行为回归。
 #include "UserPlaylistStore.h"

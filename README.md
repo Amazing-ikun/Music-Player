@@ -101,20 +101,19 @@ ctest --test-dir build --output-on-failure
 
 ## 五、许可
 
-本项目（即本仓库中的全部自有代码与文档）以
-**Apache License 2.0 AND BSD 3-Clause License** 双许可发布，
-SPDX 标识：`Apache-2.0 AND BSD-3-Clause`。
+Copyright (c) 2026 Amazing-ikun
 
-"AND"（不是"OR"）表示**两个许可同时适用**，使用者须同时遵守两者的条款；两者要求不一致时，
-从严者优先。完整文本见：
+本项目的自有代码和文档采用 **GNU 通用公共许可证第 3 版（仅限第 3 版）**，
+SPDX 标识为 `GPL-3.0-only`。完整条款见 [LICENSE](LICENSE)。项目在适用法律允许的范围内不提供担保。
+已发布的 v2.7.0 及更早版本沿用各自发布时的许可证。
 
-- [`LICENSE`](LICENSE) —— 总声明与适用范围
-- [`LICENSE-Apache-2.0.txt`](LICENSE-Apache-2.0.txt)
-- [`LICENSE-BSD-3-Clause.txt`](LICENSE-BSD-3-Clause.txt)
-- [`NOTICE`](NOTICE) —— 归属声明
+从 [GitHub Releases](https://github.com/Amazing-ikun/Music-Player/releases) 下载二进制文件时，
+请在同一发布页获取对应版本的完整源码。发布者应在二进制下载旁提供免费、等同可访问的对应源码，
+包括构建和安装脚本，以及构建该版本所需的随仓库分发的依赖源码。
 
-**第三方组件不在上述许可范围内。** 当前版本静态编译了 miniaudio（MIT-0 / Public Domain）、
-Signalsmith Stretch 与 Signalsmith Linear（MIT），其版权与许可全文见
-[`NOTICE`](NOTICE)、[`third_party/`](third_party) 及安装包内 `licenses\`；发布的 Windows 构建
-另附带 `libwinpthread-1.dll`（mingw-w64 项目，MIT 式许可）。
+第三方组件保留各自的许可。miniaudio 采用 MIT-0，Signalsmith Stretch 和 Signalsmith Linear 采用 MIT。
+Windows 构建还包含 libwinpthread 和带 GCC 运行库例外的 GCC 运行库。
+详见 [NOTICE](NOTICE)、[third_party](third_party) 和安装目录下的 licenses 文件夹。
+[测试音频](tests/data/README.md) 继续采用 CC0 1.0。
+
 历史版本涉及的 BASS 归属仅见 [`BASS-LICENSE.txt`](BASS-LICENSE.txt) 的历史说明，当前版本不使用 BASS。

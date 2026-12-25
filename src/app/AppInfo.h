@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // 应用版本与更新历史 (关于对话框使用)

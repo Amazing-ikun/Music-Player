@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // 统一日志: 追加写入 exe 同目录的 .error.log (UTF-8, 空文件先写 BOM)。

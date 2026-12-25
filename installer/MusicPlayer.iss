@@ -1,4 +1,4 @@
-; SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+; SPDX-License-Identifier: GPL-3.0-only
 ; ============================================================
 ; MusicPlayer 安装脚本 (Inno Setup 7)
 ;
@@ -54,8 +54,8 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 VersionInfoVersion={#FullVersion}
-; 许可协议页: 展示 LICENSE(声明 AND 关系与范围, 并指向两份全文); 不接受则无法继续安装
-LicenseFile=..\LICENSE
+; 安装前展示 GPL 第 3 版全文
+InfoBeforeFile=..\LICENSE
 ; 程序运行中时提示先关闭 (与 WinMain 里的单实例互斥体同名)
 AppMutex=Local\MusicPlayer_SingleInstance
 CloseApplications=yes
@@ -73,10 +73,12 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 Source: "{#DistDir}\{#AppExe}";           DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistDir}\libwinpthread-1.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistDir}\README.md";           DestDir: "{app}"; Flags: ignoreversion
-; 许可证与第三方归属 (Apache-2.0 第 4 条要求随附许可文本)
-Source: "{#DistDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
+; 排除复用旧暂存目录时可能遗留的历史许可文件
+Source: "{#DistDir}\licenses\*"; Excludes: "LICENSE-Apache-2.0.txt,LICENSE-BSD-3-Clause.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [InstallDelete]
+Type: files; Name: "{app}\licenses\LICENSE-Apache-2.0.txt"
+Type: files; Name: "{app}\licenses\LICENSE-BSD-3-Clause.txt"
 ; 覆盖升级时清掉旧版本随包的 BASS 归属说明 (v2.6.0 起不再使用或分发 BASS)
 Type: files; Name: "{app}\licenses\BASS-LICENSE.txt"
 

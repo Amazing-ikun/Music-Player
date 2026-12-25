@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// SPDX-License-Identifier: GPL-3.0-only
 #include "Dialogs.h"
 #include "DialogHost.h"
 #include "DialogUi.h"

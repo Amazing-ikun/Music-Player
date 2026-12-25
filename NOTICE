@@ -62,6 +62,5 @@ Historical note
 
 MusicPlayer versions up to and including v2.5.1 used the proprietary BASS
 audio library (BASS / BASS_FX / BASSFLAC from Un4seen Developments Ltd.),
-which was never redistributed with this project. Starting with v2.6.0 the
-program no longer uses, loads, bundles or requires BASS or any external audio
-DLL; BASS-LICENSE.txt is kept only as historical attribution.
+supplied separately by users and never redistributed with this project.
+Starting with v2.6.0, MusicPlayer does not use, load, bundle or require BASS.

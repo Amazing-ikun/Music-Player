@@ -17,8 +17,7 @@
   双声道 float32，后台工作线程流式解码并写入约 250 ms 的有界 PCM 环形缓冲。
 - 版本号、上游提交、文件校验值与编译说明见 [`third_party/README.md`](third_party/README.md)。
 - 历史版本（≤ v2.5.1）曾使用专有 BASS 库（需用户自行放置 DLL）；v2.6.0 起已完全移除，
-  不再探测、下载或回退到 BASS。仓库根目录的 `BASS-LICENSE.txt` 仅作历史归属记录，
-  不会随新安装包发布。本地遗留的 `bass/`、`bass24/` 等目录可保留，构建与运行均不使用它们。
+  不再探测、下载或回退到 BASS。本地遗留的 `bass/`、`bass24/` 等目录可保留，构建与运行均不使用它们。
 
 ---
 
@@ -116,4 +115,4 @@ Windows 构建还包含 libwinpthread 和带 GCC 运行库例外的 GCC 运行�
 详见 [NOTICE](NOTICE)、[third_party](third_party) 和安装目录下的 licenses 文件夹。
 [测试音频](tests/data/README.md) 继续采用 CC0 1.0。
 
-历史版本涉及的 BASS 归属仅见 [`BASS-LICENSE.txt`](BASS-LICENSE.txt) 的历史说明，当前版本不使用 BASS。
+历史版本涉及的 BASS 归属见 [`NOTICE`](NOTICE) 的历史说明；当前版本不使用 BASS。

@@ -22,6 +22,7 @@
 #include <vector>
 #include <map>
 #include <algorithm>
+#include <array>
 #include <utility>
 
 #include "Resource.h"
@@ -350,6 +351,7 @@ private:
     PlaylistSidebar m_sidebar;
     NowPlayingView m_nowPlaying;
     bool m_nowPlayingActive = false;
+    bool m_desktopClock = false;
     HWND m_returnFocus = nullptr;
     HBITMAP m_art{};
     HMENU m_mainMenu{};
@@ -666,9 +668,9 @@ private:
             return DefSubclassProc(hwnd, msg, wp, lp);
         }
         if (msg == WM_ERASEBKGND) return 1;
-        if (msg == WM_PAINT) {
+        if (msg == WM_PAINT || msg == WM_PRINTCLIENT) {
             PAINTSTRUCT ps{};
-            HDC dc = BeginPaint(hwnd, &ps);
+            HDC dc = msg == WM_PAINT ? BeginPaint(hwnd, &ps) : (HDC)wp;
             RECT rc{};
             GetClientRect(hwnd, &rc);
             int saved = SaveDC(dc);
@@ -701,7 +703,7 @@ private:
                 if (old) SelectObject(dc, old);
             }
             RestoreDC(dc, saved);
-            EndPaint(hwnd, &ps);
+            if (msg == WM_PAINT) EndPaint(hwnd, &ps);
             return 0;
         }
         if (msg == WM_MOUSEMOVE) {
@@ -740,6 +742,7 @@ private:
                 HandleSystemThemeChange();
                 return 0;
             case WM_CREATE:            OnCreate();                  return 0;
+            case LyricsController::ScanDone: m_lyricsCtl.FinishScan(); return 0;
             case WM_APP+245: m_headingPending=false; Heading(); return 0;
             case WM_DRAWITEM: DrawControl(*reinterpret_cast<DRAWITEMSTRUCT*>(lp)); return TRUE;
             case WM_CTLCOLORLISTBOX:
@@ -781,6 +784,7 @@ private:
                 }
                 if (m_nowPlaying.Hwnd())
                     m_nowPlaying.OnHostVisibilityChanged(wp != FALSE && !IsIconic(m_hwnd));
+                SyncLyricClock(wp == FALSE);
                 return 0;
             case WM_GETMINMAXINFO:     OnMinMaxInfo((MINMAXINFO*)lp);  return 0;
             case WM_CONTEXTMENU:
@@ -794,7 +798,13 @@ private:
             case WM_HSCROLL:           OnHScroll(wp, lp);            return 0;
             case WM_MOUSEWHEEL:        OnMouseWheel(wp);             return 0;
             case WM_TIMER:
-                if (wp == TIMER_ID_SEEK) OnTimer();
+                if (wp == TIMER_ID_LYRIC_SAVE) {
+                    KillTimer(m_hwnd, TIMER_ID_LYRIC_SAVE);
+                    if (!m_lyricsCtl.SaveOffsets()) Log(L"歌词时间偏移保存失败，稍后重试");
+                } else if (wp == TIMER_ID_LYRIC_CLOCK) {
+                    SyncLyricClock();
+                    if (m_desktopClock) OnLyricClock();
+                } else if (wp == TIMER_ID_SEEK) OnTimer();
                 else if (wp == TIMER_ID_DURATION_SCAN) OnTimerDurationScan();
                 else if (wp == TIMER_ID_MARQUEE) OnMarqueeTimer();
                 else if (wp == TIMER_ID_WALLPAPER) { KillTimer(m_hwnd, TIMER_ID_WALLPAPER); OnWallpaperTimer(); }
@@ -928,11 +938,12 @@ private:
         lyricsHost.playbackPosition = [this]() { return m_audio.GetPosition(); };
         lyricsHost.navigate = [this](bool next) { if (next) m_playback.Next(); else m_playback.Prev(); };
         lyricsHost.persistSettings = [this]() { SaveSettings(); };
-        lyricsHost.visibilityChanged = [this]() { UpdateLyricButton(); UpdateSettingsMenu(); };
-        lyricsHost.songCount = [this]() { return m_playlist.GetCount(); };
-        lyricsHost.songPathAt = [this](int i) -> std::wstring {
-            if (i < 0 || i >= m_playlist.GetCount()) return L"";
-            return m_playlist.GetFile(i);
+        lyricsHost.visibilityChanged = [this]() { SyncLyricClock(); UpdateLyricButton(); UpdateSettingsMenu(); };
+        lyricsHost.library = [this] {
+            std::vector<LyricMatch::Track> tracks;
+            for (const auto& song : Library().GetSongs())
+                tracks.push_back({song.filePath, song.title, song.artist});
+            return tracks;
         };
         lyricsHost.lyricsChanged = [this] { UpdateNowPlayingLyrics(); };
         m_nowPlaying.SetTrack(L"", L"就绪", L"", false);
@@ -980,6 +991,10 @@ private:
         SaveSettings();
         UnregisterHotKeys();
         m_tray.Remove();
+        KillTimer(m_hwnd, TIMER_ID_LYRIC_SAVE);
+        KillTimer(m_hwnd, TIMER_ID_LYRIC_CLOCK);
+        if (!m_lyricsCtl.SaveOffsets())
+            MessageBoxW(m_hwnd, L"无法保存歌词时间偏移，原记录已保留。", L"歌词时间偏移", MB_ICONWARNING);
         m_nowPlaying.Destroy();
         m_lyricsCtl.Destroy();
         m_audio.Cleanup();
@@ -1209,6 +1224,7 @@ private:
         m_tips=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,
             WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,CW_USEDEFAULT,CW_USEDEFAULT,
             CW_USEDEFAULT,CW_USEDEFAULT,m_hwnd,nullptr,m_hInst,nullptr);
+        m_nowPlaying.SetTips(m_tips);
         auto tip=[&](HWND h,const wchar_t* text) {
             TOOLINFOW info{sizeof(info)};
             info.hwnd=m_hwnd;
@@ -1281,10 +1297,20 @@ private:
         int left=sidebarDocked?std::max(175,w*193/1000):0;
         int top=compact?62:80, panel=compact?72:84, y=h-panel;
         m_barTop = m_px(y); m_barHeight = rc.bottom - m_barTop;
-        auto place=[this](HWND item,int x,int y,int w,int h,bool show=true) {
+        const bool switching = m_lastPageActive != m_nowPlayingActive;
+        if (switching && !m_nowPlayingActive && m_themeReady) ConfigureWallpaper(false);
+        struct Move { HWND item; int x,y,w,h; UINT flags; };
+        std::vector<Move> moves;
+        auto position = [&](HWND item, int x, int y, int width, int height, UINT flags) {
+            if (!item) return;
+            flags |= SWP_NOACTIVATE | SWP_NOREDRAW;
+            if (switching) moves.push_back({item,x,y,width,height,flags});
+            else SetWindowPos(item, nullptr, x,y,width,height,flags);
+        };
+        auto place=[&](HWND item,int x,int y,int w,int h,bool show=true) {
             // 布局期间先不重绘, 所有窗口移动到位后统一整窗刷新,
             // 避免中途出现尚未绘制内容的白色窗口区域。
-            SetWindowPos(item,nullptr,m_px(x),m_px(y),m_px(x+w)-m_px(x),m_px(y+h)-m_px(y),
+            position(item,m_px(x),m_px(y),m_px(x+w)-m_px(x),m_px(y+h)-m_px(y),
                          SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOREDRAW|(show?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
         };
         if (m_nowPlayingActive) {
@@ -1296,14 +1322,17 @@ private:
             place(m_find,0,0,0,0,false);
             place(m_searchEdit,0,0,0,0,false);
             place(m_empty,0,0,0,0,false);
-            ShowWindow(m_playlistView.Hwnd(), SW_HIDE);
+            position(m_playlistView.Hwnd(),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_HIDEWINDOW);
             bool fullPage = (w >= 900 && h >= 520);
             m_nowPlaying.Layout(0,0,rc.right,m_barTop,fullPage,m_barHeight);
-            m_nowPlaying.SetVisible(true);
-            BringWindowToTop(m_nowPlaying.Hwnd());
+            if (switching) {
+                m_nowPlaying.SetPageActive(true);
+                position(m_nowPlaying.Hwnd(),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
+            }
             if (m_nowPlaying.Hwnd()) m_nowPlaying.OnHostVisibilityChanged(IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd));
         } else {
-            m_nowPlaying.SetVisible(false);
+            if (switching)
+                position(m_nowPlaying.Hwnd(),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_HIDEWINDOW);
             if (narrow)
                 place(m_sidebar.hwnd,0,top,215,std::max(0,y-top),m_openSide);
             else
@@ -1333,7 +1362,7 @@ private:
             place(m_searchEdit,w-55-searchWidth,(top-30)/2,searchWidth,30,search);
             m_playlistView.Layout(m_px(left+10),m_px(top),rc.right-m_px(10)-m_px(left+10),m_barTop-m_px(top+5));
             bool listVisible = !m_playlistView.Visible().empty();
-            SetWindowPos(m_playlistView.Hwnd(),nullptr,0,0,0,0,
+            position(m_playlistView.Hwnd(),0,0,0,0,
                          SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOREDRAW|
                          (listVisible?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
             place(m_empty,(left+w)/2-78,(top+y)/2,156,38,!listVisible);
@@ -1361,19 +1390,32 @@ private:
         }
         place(m_btnMute,w-volume,mid-18,34,36);
         place(m_sliderVol,w-volume+34,mid-15,volume-45,30);
-        ShowWindow(m_staticVolPct,SW_HIDE);
-        if (m_nowPlayingActive || m_lastPageActive) InvalidateBottomBar();
+        position(m_staticVolPct,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_HIDEWINDOW);
+        if (switching) {
+            HDWP batch = BeginDeferWindowPos((int)moves.size());
+            for (auto& p : moves) {
+                if (!batch) break;
+                batch = DeferWindowPos(batch,p.item,nullptr,p.x,p.y,p.w,p.h,p.flags);
+            }
+            if (!batch || !EndDeferWindowPos(batch)) {
+                for (auto& p : moves)
+                    SetWindowPos(p.item,nullptr,p.x,p.y,p.w,p.h,p.flags);
+            }
+            if (!m_nowPlayingActive) m_nowPlaying.SetPageActive(false);
+        }
+        if (!m_themeReady && (m_nowPlayingActive || m_lastPageActive)) InvalidateBottomBar();
         m_lastPageActive = m_nowPlayingActive;
-        InvalidateRect(m_hwnd,nullptr,TRUE);
+        InvalidateRect(m_hwnd,nullptr,!switching);
         if (m_themeReady) {
-            ConfigureWallpaper(true);
-            // 侧栏折叠/展开等布局变化会移动、缩放并显示/隐藏多个子窗口;
-            // 仅失效父窗口会让列表空白区、侧栏等暂时露出白底, 这里同步整窗重绘一次。
+            if (!switching || m_nowPlayingActive) ConfigureWallpaper(true);
+            // Present the new layout once, without erasing its children first.
             if (m_playlistView.Hwnd()) m_playlistView.RefreshAppearance();
             if (m_sidebar.hwnd) m_sidebar.RefreshAppearance();
-            InvalidateBottomBar();
-            RedrawWindow(m_hwnd,nullptr,nullptr,
-                         RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|RDW_UPDATENOW);
+            RECT page{0, 0, rc.right, m_barTop};
+            bool composed = switching && PresentBottomBar(rc);
+            if (!composed) InvalidateBottomBar();
+            RedrawWindow(m_hwnd,composed ? &page : nullptr,nullptr,
+                         RDW_INVALIDATE|(switching ? RDW_NOERASE : RDW_ERASE)|RDW_ALLCHILDREN|RDW_UPDATENOW);
         }
     }
 
@@ -1489,8 +1531,8 @@ private:
         GetClientRect(m_hwnd, &rc);
         int w = rc.right, h = rc.bottom;
         if (w <= 0 || h <= 0) return;
-        RECT all{0, 0, w, h};
-        FillSolid(dc, all, m_palette.windowBg);
+        // Draw the final surface directly. A preliminary white fill can become
+        // visible between the child-window batch and the wallpaper blit.
         int panel = m_barHeight > 0 ? m_barHeight : m_px(w <= m_px(900) ? 72 : 84);
         int barTop = h - panel;
         if (m_nowPlayingActive) {
@@ -1517,7 +1559,9 @@ private:
             RECT bar{0, barTop, w, h};
             FillSolid(dc, bar, m_palette.barBg);
         }
-        if (!(painted && wp)) {
+        if (!painted) {
+            RECT body{0, 0, w, barTop};
+            FillSolid(dc, body, m_palette.windowBg);
             int topH = m_px(w <= m_px(900) ? 62 : 80);
             RECT top{0, 0, w, std::min(topH, barTop)};
             FillSolid(dc, top, m_palette.topBg);
@@ -1548,12 +1592,66 @@ private:
         Theme::NotifyDialogs();
     }
 
+    auto BarControls() const {
+        return std::array{m_cover, m_staticSong, m_staticArtist, m_staticTime, m_endTime,
+                          m_trackSeek, m_btnMode, m_btnPrev, m_btnPlay, m_btnNext,
+                          m_btnRestart, m_btnLocate, m_btnLyrics, m_more, m_btnMute,
+                          m_sliderVol, m_staticVolPct};
+    }
+
+    // For page or artwork changes. The normal parent DC excludes child windows, so
+    // painting it and then each child exposes a mix of the two page palettes.
+    bool PresentBottomBar(const RECT& client) {
+        const int width = client.right, height = client.bottom - m_barTop;
+        if (width <= 0 || height <= 0 || !IsWindowVisible(m_hwnd) || IsIconic(m_hwnd)) return false;
+        HDC target = GetDCEx(m_hwnd, nullptr, DCX_CACHE);
+        if (!target) return false;
+        HDC dc = CreateCompatibleDC(target);
+        HBITMAP image = dc ? CreateCompatibleBitmap(target, width, height) : nullptr;
+        HGDIOBJ old = image ? SelectObject(dc, image) : nullptr;
+        bool ok = old != nullptr;
+        if (ok) {
+            RECT bar{0, m_barTop, width, client.bottom};
+            SetViewportOrgEx(dc, 0, -m_barTop, nullptr);
+            PaintMainBackground(dc);
+            SetViewportOrgEx(dc, 0, 0, nullptr);
+            for (HWND child : BarControls()) {
+                if (!child || !IsWindowVisible(child) || child == m_staticVolPct) continue;
+                RECT r{};
+                GetClientRect(child, &r);
+                if (IsRectEmpty(&r)) continue;
+                POINT origin{};
+                MapWindowPoints(child, m_hwnd, &origin, 1);
+                int saved = SaveDC(dc);
+                if (!saved) { ok = false; break; }
+                SetViewportOrgEx(dc, origin.x, origin.y - m_barTop, nullptr);
+                IntersectClipRect(dc, 0, 0, r.right, r.bottom);
+                if (child == m_trackSeek || child == m_sliderVol || child == m_staticTime ||
+                    child == m_endTime || child == m_staticSong || child == m_staticArtist) {
+                    SendMessageW(child, WM_PRINTCLIENT, (WPARAM)dc, PRF_CLIENT);
+                } else {
+                    DRAWITEMSTRUCT item{};
+                    item.hDC = dc;
+                    item.hwndItem = child;
+                    item.rcItem = r;
+                    if (!IsWindowEnabled(child)) item.itemState |= ODS_DISABLED;
+                    if (SendMessageW(child, BM_GETSTATE, 0, 0) & BST_PUSHED) item.itemState |= ODS_SELECTED;
+                    DrawControl(item);
+                }
+                RestoreDC(dc, saved);
+            }
+            if (ok) ok = BitBlt(target, 0, m_barTop, width, height, dc, 0, 0, SRCCOPY) != FALSE;
+            if (ok) RedrawWindow(m_hwnd, &bar, nullptr, RDW_VALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
+            SelectObject(dc, old);
+        }
+        if (image) DeleteObject(image);
+        if (dc) DeleteDC(dc);
+        ReleaseDC(m_hwnd, target);
+        return ok;
+    }
+
     void InvalidateBottomBar() {
-        HWND ctls[] = { m_cover, m_staticSong, m_staticArtist, m_staticTime, m_endTime,
-                        m_trackSeek, m_btnMode, m_btnPrev, m_btnPlay, m_btnNext,
-                        m_btnRestart, m_btnLocate, m_btnLyrics, m_more, m_btnMute,
-                        m_sliderVol, m_staticVolPct };
-        for (HWND h : ctls) if (h && IsWindow(h)) InvalidateRect(h,nullptr,TRUE);
+        for (HWND h : BarControls()) if (h && IsWindow(h)) InvalidateRect(h,nullptr,TRUE);
         RECT rc{};
         if (GetClientRect(m_hwnd,&rc) && m_barHeight>0) {
             RECT bar{0,rc.bottom-m_barHeight,rc.right,rc.bottom};
@@ -1675,9 +1773,19 @@ private:
         }
         if (m_art) DeleteObject(m_art);
         m_art=newArt;
+    }
+
+    // UpdateUI can synchronously draw individual buttons via WM_SETTEXT.
+    // Keep the old backdrop until metadata, transport and times are all ready.
+    void PresentTrackArtwork() {
         if (m_nowPlaying.Hwnd()) m_nowPlaying.SetCoverArt(m_art);
-        InvalidateRect(m_cover,nullptr,FALSE);
-        if (m_nowPlayingActive) InvalidateBottomBar();
+        if (!m_nowPlayingActive) {
+            InvalidateRect(m_cover,nullptr,FALSE);
+            return;
+        }
+        RECT client{};
+        if (!GetClientRect(m_hwnd, &client) || !PresentBottomBar(client))
+            InvalidateBottomBar();
     }
     void CenterWindow() {
         RECT rc;
@@ -1694,6 +1802,7 @@ private:
         LayoutControls();
         if (m_nowPlaying.Hwnd())
             m_nowPlaying.OnHostVisibilityChanged(w > 0 && h > 0 && IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd));
+        SyncLyricClock();
     }
     void OnMinMaxInfo(MINMAXINFO* mmi) {
         mmi->ptMinTrackSize.x = m_px(MIN_W);
@@ -1952,7 +2061,7 @@ private:
                 if (len > 0 && std::isfinite(len)) {
                     m_audio.SetPosition(len * pos / SEEK_RES);
                     UpdateTimeDisplay();
-                    if (m_nowPlayingActive) UpdateNowPlayingLyrics();
+                    RefreshLyricPosition();
                 }
                 if (code == TB_ENDTRACK) {
                     if (m_settings.rememberProgress) SaveLastSong();
@@ -2101,7 +2210,17 @@ private:
         AppendMenuW(menu, MF_STRING, 3107, L"添加到歌单…");
         if (single) {
             AppendMenuW(menu, playable, 3103, L"在文件管理器中定位(&L)");
-            AppendMenuW(menu, playable, 3106, L"匹配歌词(&M)");
+        }
+        HMENU lyrics = CreatePopupMenu();
+        AppendMenuW(lyrics, single ? playable : MF_STRING, 3108, L"自动匹配歌词(&A)");
+        if (single) {
+            AppendMenuW(lyrics, playable, 3106, m_lyricsCtl.Bound(path) ?
+                        L"重新匹配歌词(&M)…" : L"手动匹配歌词(&M)…");
+            AppendMenuW(lyrics, m_lyricsCtl.Bound(path) ? MF_STRING : MF_GRAYED, 3109, L"取消匹配");
+            AppendMenuW(lyrics, MF_STRING, 3110, L"在文件管理器中定位歌词");
+        }
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)lyrics, L"歌词(&M)");
+        if (single) {
             AppendMenuW(menu, playable, 3105, L"属性(&T)");
         }
         auto remove = std::wstring(m_source ? L"从歌单移除" : L"从列表中移除");
@@ -2124,7 +2243,20 @@ private:
             ShellExecuteW(m_hwnd,L"open",L"explorer.exe",param.c_str(),nullptr,SW_SHOWNORMAL);
             break;
         }
-        case 3106: m_lyricsCtl.MatchForSong(index); break;
+        case 3106: m_lyricsCtl.Manual(path); break;
+        case 3109: m_lyricsCtl.Remove(path); break;
+        case 3110: m_lyricsCtl.Locate(path); break;
+        case 3108: {
+            std::vector<LyricMatch::Track> tracks;
+            auto selected = m_playlistView.Selected();
+            if (selected.empty()) selected.push_back(index);
+            for (int i : selected) {
+                const auto& song = m_playlist.GetSong(i);
+                if (!song.missing) tracks.push_back({song.filePath, song.title, song.artist});
+            }
+            m_lyricsCtl.ScanTracks(std::move(tracks));
+            break;
+        }
         case 3104: RemoveSelected(); break;
         case 3105: {
             SHELLEXECUTEINFOW sei{sizeof(sei)};
@@ -2151,8 +2283,7 @@ private:
         if (m_audio.IsLoaded() && !m_userDraggingSeek) {
             UpdateSeekDisplay();
             UpdateTimeDisplay();
-            m_lyricsCtl.Tick();
-            if (m_nowPlayingActive) UpdateNowPlayingLyrics();
+            SyncLyricClock();
             // 兜底: 暂停淡出的同步回调若丢失(休眠/设备丢失), 到点主动收尾, 否则会一直卡在"正在播放"
             if (m_audio.IsFadeStuck()) {
                 Log(L"暂停淡出超时未完成, 主动收尾为已暂停");
@@ -2189,7 +2320,46 @@ private:
         m_lyricsCtl.OnTranslationChanged(!m_lyricsCtl.ShowTranslation());
     }
 
+    void SyncLyricClock(bool hidden = false) {
+        // The visible record page already samples on its animation timer.
+        bool page = m_nowPlayingActive && !hidden && IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd);
+        bool need = !page && m_lyricsCtl.Visible() && m_lyricsCtl.HasLyrics() &&
+                    m_lyricsCtl.IsSynced() && m_audio.IsPlaying() && !m_audio.IsFading();
+        if (need == m_desktopClock) return;
+        if (need) m_desktopClock = SetTimer(m_hwnd, TIMER_ID_LYRIC_CLOCK, 55, nullptr) != 0;
+        else {
+            KillTimer(m_hwnd, TIMER_ID_LYRIC_CLOCK);
+            m_desktopClock = false;
+        }
+    }
+    void RefreshLyricPosition() {
+        int index = m_lyricsCtl.Tick();
+        if (m_nowPlayingActive) m_nowPlaying.SetCurrentLyric(index);
+    }
+    void OnLyricClock() override {
+        if (!m_userDraggingSeek) RefreshLyricPosition();
+    }
+    void OnLyricOffset(int direction) override {
+        if (!m_lyricsCtl.AdjustOffset(direction)) return;
+        m_nowPlaying.SetOffset(m_lyricsCtl.Offset());
+        RefreshLyricPosition();
+        if (!SetTimer(m_hwnd, TIMER_ID_LYRIC_SAVE, 600, nullptr)) m_lyricsCtl.SaveOffsets();
+    }
+    void OnLyricSeek(int raw) override {
+        if (!m_audio.IsLoaded()) return;
+        double target = m_lyricsCtl.SeekTarget(raw, m_audio.GetLength());
+        if (target < 0) return;
+        m_audio.SetPosition(target);
+        UpdateSeekDisplay();
+        UpdateTimeDisplay();
+        RefreshLyricPosition();
+        m_nowPlaying.ResumeFollow();
+        if (m_settings.rememberProgress) SaveLastSong();
+    }
+
     void UpdateNowPlayingLyrics() {
+        SyncLyricClock();
+        m_nowPlaying.SetOffset(m_lyricsCtl.Offset());
         if (!m_nowPlaying.Hwnd()) return;
         m_nowPlaying.SetLyrics(m_lyricsCtl.Lines(), m_lyricsCtl.IsSynced(),
                                m_lyricsCtl.CurrentLine(), m_lyricsCtl.EmptyText(),
@@ -2200,8 +2370,8 @@ private:
         if (m_nowPlayingActive) return;
         m_returnFocus = GetFocus();
         m_nowPlayingActive = true;
-        LayoutControls();
         UpdateNowPlayingLyrics();
+        LayoutControls();
         if (m_nowPlaying.Hwnd()) {
             m_nowPlaying.SetPlaybackState(m_audio.IsPlaying() && !m_audio.IsFading());
             SetFocus(m_nowPlaying.Hwnd());
@@ -2212,14 +2382,7 @@ private:
         if (!m_nowPlayingActive) return;
         m_nowPlayingActive = false;
         LayoutControls();
-        if (m_nowPlaying.Hwnd()) {
-            m_nowPlaying.SetVisible(false);
-            m_nowPlaying.OnHostVisibilityChanged(IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd));
-        }
-        if (m_themeReady) {
-            ConfigureWallpaper(false);
-            InvalidateAllThemed();
-        }
+        SyncLyricClock();
         if (restoreFocus) {
             HWND target = m_returnFocus;
             if (!target || !IsWindow(target) || !IsWindowVisible(target))
@@ -2279,6 +2442,7 @@ private:
         UpdateNowPlayingStatus(index);
         UpdateSeekDisplay();
         UpdateTimeDisplay();
+        PresentTrackArtwork();
         SetTimer(m_hwnd, TIMER_ID_SEEK, 500, NULL);
         m_saveTick = 0;
         UpdateTrayTip();
@@ -2321,6 +2485,7 @@ private:
         UpdateTimeDisplay();
         EnableWindow(m_trackSeek, FALSE);
         UpdateUI();
+        PresentTrackArtwork();
         UpdateTrayTip();  // 否则托盘会一直挂着刚放完的那首歌
     }
 
@@ -2349,6 +2514,7 @@ private:
         } else {
             UpdateNowPlayingStatus(index);
         }
+        PresentTrackArtwork();
         UpdateTrayTip();
     }
 
@@ -2425,7 +2591,9 @@ private:
         if (!line.hwnd) return;
         if (line.text == text) return;
         line.text = text;
-        SetWindowTextW(line.hwnd, text.c_str());
+        // Store the native caption for accessibility without STATIC's immediate
+        // WM_CTLCOLORSTATIC repaint. MarqueeProc paints the actual bar backdrop.
+        DefWindowProcW(line.hwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(line.text.c_str()));
         RecalcMarqueeLine(line, true);
         UpdateMarqueeTimer();
     }
@@ -2499,6 +2667,7 @@ private:
         ClearUndo();
         SaveLastFolder(path);
         m_playlist=std::move(candidate);
+        m_lyricsCtl.MatchAll(true);
         m_playlistView.SetSortState(1,true);
         m_playlistView.Refresh();
         if (!m_playback.Origin() || !m_audio.IsLoaded()) m_playback.PlayQueue(0,std::move(paths),0);
@@ -2544,6 +2713,7 @@ private:
         }
         Browse(0);
         for (size_t i=previous;i<paths.size();++i) m_playlist.AddFile(paths[i]);
+        m_lyricsCtl.MatchAll(true);
         m_playlistView.Refresh();
         if (previous==0 && !m_audio.IsLoaded()) m_playback.PlayQueue(0,std::move(paths),0);
         UpdateUI();
@@ -3017,6 +3187,7 @@ private:
     // UI helpers
     
     void UpdateUI() {
+        SyncLyricClock();
         bool loaded = m_audio.IsLoaded();
         MarkPlaying();
         InvalidateRect(m_btnPlay,nullptr,FALSE);

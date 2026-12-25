@@ -97,6 +97,7 @@ LRESULT CALLBACK PreviewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 struct LyricsCtx {
+    std::function<void(HWND)> matching;
     HWND hDlg = nullptr;
     HFONT hFont = nullptr;
     HFONT hTitleFont = nullptr;
@@ -240,6 +241,7 @@ LRESULT CALLBACK LyricsSettingsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp
     }
     if (msg == WM_COMMAND) {
         int id = LOWORD(wp);
+        if (id == 505) { ctx->matching(hDlg); return 0; }
         int code = HIWORD(wp);
         if (id == IDOK) {
             ValidateAll(ctx, true, true);
@@ -299,12 +301,13 @@ HWND AddEdit(LyricsCtx* ctx, HWND dlg, HINSTANCE hi, const wchar_t* text, int id
 
 }  // namespace
 
-bool ShowLyricsSettingsDialog(HINSTANCE hInst, HWND owner, LyricsStyle& style) {
+bool ShowLyricsSettingsDialog(HINSTANCE hInst, HWND owner, LyricsStyle& style, std::function<void(HWND)> matching) {
     const wchar_t DLG_CLASS[] = L"LyricsSettingsDlg";
     constexpr int clientW = 560, clientH = 516;
 
     LyricsResult result{false, style};
     LyricsCtx ctx;
+    ctx.matching = matching;
     ctx.hFont = DialogUi::CreateFontPx(14);
     ctx.hTitleFont = DialogUi::CreateFontPx(20, true);
     ctx.hSectionFont = DialogUi::CreateFontPx(14, true);
@@ -398,6 +401,8 @@ bool ShowLyricsSettingsDialog(HINSTANCE hInst, HWND owner, LyricsStyle& style) {
                                    WS_CHILD | WS_VISIBLE, 24, 354, clientW - 48, 86,
                                    hDlg, nullptr, hInst, &ctx.preview);
 
+    DialogUi::CreateButton(hDlg, hInst, L"本地歌词匹配…", 505, 24, 458, 160, 34,
+                           DialogUi::KindPush, ctx.hFont);
     ctx.hOk = DialogUi::CreateButton(hDlg, hInst, L"确定", IDOK, clientW - 24 - 96 - 12 - 96,
                                      458, 96, 34, DialogUi::KindPush, ctx.hFont,
                                      DialogUi::kFlagPrimary);

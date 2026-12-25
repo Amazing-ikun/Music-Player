@@ -33,7 +33,7 @@ struct StatsData {
 double ShowSpeedInputDialog(HINSTANCE hInst, HWND owner, double current);
 
 // 歌词设置对话框: 返回 true 表示确定 (style 为 in/out), false 表示取消
-bool ShowLyricsSettingsDialog(HINSTANCE hInst, HWND owner, LyricsStyle& style);
+bool ShowLyricsSettingsDialog(HINSTANCE hInst, HWND owner, LyricsStyle& style, std::function<void(HWND)> matching);
 
 // 关于对话框 (无模式)
 void ShowAboutDialog(HINSTANCE hInst, HWND owner, const wchar_t* version, const wchar_t* changelog);

@@ -2,7 +2,10 @@
 #pragma once
 #include <windows.h>
 #include <functional>
-#include <map>
+#include "LyricMatch.h"
+#include "LyricOffset.h"
+#include <thread>
+#include <set>
 #include <string>
 #include "LyricParser.h"
 #include "LyricWindow.h"
@@ -28,8 +31,7 @@ struct LyricsHost {
     std::function<void(bool)>        navigate;          // true=下一首, false=上一首
     std::function<void()>            persistSettings;   // 歌词设置变化后落盘
     std::function<void()>            visibilityChanged; // 显示状态变化 → 同步按钮/菜单
-    std::function<int()>             songCount;         // 歌单歌曲数 (匹配扫描)
-    std::function<std::wstring(int)> songPathAt;        // 歌单第 i 首路径 (匹配扫描)
+    std::function<std::vector<LyricMatch::Track>()> library;
     std::function<void()>            lyricsChanged;     // 歌词内容/显示设置变化
 };
 
@@ -43,7 +45,7 @@ public:
 
     void LoadMap();                 // 读取 Data\lyrics_map.mpdf
     void LoadForCurrentSong();      // 切歌: 加载当前歌曲歌词并刷新悬浮窗
-    void Tick();                    // 定时器: 按播放位置刷新高亮行
+    int Tick();                    // 定时器: 按播放位置刷新高亮行
     void SetVisible(bool on);
     bool Visible() const { return m_window.Visible(); }
 
@@ -52,11 +54,21 @@ public:
     bool IsSynced() const { return m_parser.IsSynced(); }
     bool HasLyrics() const { return m_parser.IsLoaded(); }
     const std::wstring& EmptyText() const { return m_emptyText; }
-    int CurrentLine() const { return m_parser.FindIndex(CurrentPosition()); }
+    int CurrentLine() const { return m_parser.FindIndex(LyricOffset::Query(CurrentPosition(), m_offset)); }
+    int Offset() const { return m_offset; }
+    bool AdjustOffset(int direction);
+    bool SaveOffsets();
+    double SeekTarget(int raw, double length) const;
     bool ShowTranslation() const;
 
-    void MatchAll();                // 扫描报告: 统计能同目录找到歌词的歌曲数
-    void MatchForSong(int songIdx); // 手动为单首歌曲选择 .lrc
+    static constexpr UINT ScanDone = WM_APP + 298;
+    void MatchAll(bool silent = false);
+    void ScanTracks(std::vector<LyricMatch::Track> tracks, bool silent = false);
+    void FinishScan();
+    void Manual(const std::wstring& song, std::wstring file = {});
+    void Remove(const std::wstring& song);
+    void Locate(const std::wstring& song);
+    bool Bound(const std::wstring& song) const { return m_map.contains(song); }
     void ShowSettingsDialog();      // 颜色/字号设置对话框
 
     // LyricWindowListener
@@ -69,13 +81,25 @@ public:
 private:
     void ShowWindowInternal();
     void ApplyStyle();
-    void SaveMap();
+    bool Commit(LyricMatch::Map draft);
+    void Review(LyricMatch::Review& item);
+    bool Configure(HWND owner, bool& scan);
+    void StopScan();
     double CurrentPosition() const;
 
     Settings*  m_settings = nullptr;
     LyricsHost m_host;
+    LyricOffset::Store m_offsets;
+    std::wstring m_loadedSong;
+    int m_offset = 0;
     LyricParser m_parser;
     LyricWindow m_window;
     std::wstring m_emptyText = L"暂无歌词";
-    std::map<std::wstring, std::wstring> m_map;  // 歌曲路径 → lrc 路径
+    LyricMatch::Map m_map;
+    LyricMatch::Options m_options;
+    LyricMatch::Report m_report;
+    std::set<std::wstring, LyricMatch::Less> m_editedDuringScan;
+    bool m_silent = false, m_rescan = false, m_failed = false;
+    std::vector<LyricMatch::Track> m_scanTracks;
+    std::jthread m_worker;
 };

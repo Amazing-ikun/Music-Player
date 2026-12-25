@@ -14,6 +14,9 @@
 class NowPlayingViewListener {
 public:
     virtual ~NowPlayingViewListener() = default;
+    virtual void OnLyricOffset(int direction) = 0;
+    virtual void OnLyricSeek(int raw) = 0;
+    virtual void OnLyricClock() = 0;
     virtual void OnNowPlayingBack() = 0;
     virtual void OnNowPlayingTogglePlayback() = 0;
     virtual void OnNowPlayingToggleTranslation() = 0;
@@ -32,7 +35,10 @@ public:
     void SetListener(NowPlayingViewListener* listener);
 
     void Layout(int x, int y, int w, int h, bool fullLayout, int barHeight = 0);
-    void SetVisible(bool visible);
+    void SetPageActive(bool active); // Host batches native visibility with sibling controls.
+    void SetOffset(int ms);
+    void SetTips(HWND tips);
+    void ResumeFollow();
     bool Visible() const;
 
     void SetTrack(const std::wstring& path, const std::wstring& title,

@@ -27,6 +27,10 @@
 #include "WallpaperCrop.h"
 #include "UiDpi.h"
 #include "LyricLayout.h"
+#include "LyricMatch.h"
+#include "LyricOffset.h"
+#include "LyricParser.h"
+#include "TextFile.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1978,7 +1982,142 @@ static void TestLyricLayout() {
     GdiplusShutdown(token);
 }
 
+static void TestLyricOffset() {
+    using namespace LyricOffset;
+    int v = Adjust(Adjust(0, 1), 1);
+    CHECK(v == 500);
+    CHECK(Adjust(v, -1) == 250);
+    CHECK(Adjust(v, 0) == 0);
+    CHECK(Adjust(10000, 1) == 10000 && Adjust(-10000, -1) == -10000);
+    CHECK(Label(-250) == L"−0.25 s" && Label(500) == L"+0.50 s");
+    CHECK(Label(0) == L"0.00 s" && Label(10000) == L"+10.00 s");
+    CHECK(Target(50, 0, 250, 8) == 0);
+    CHECK(Target(8000, 0, -250, 8) == 8);
+    auto dir = MakeTempDir();
+    CHECK(!dir.empty());
+    if (dir.empty()) return;
+    auto file = dir + L"\\offset", lrc = dir + L"\\test.lrc";
+    CHECK(WriteTextUtf8(file, L"a|-250\nb|10000\nc|10001\nd|-10001\ne|abc\nf|99\ng|500junk"));
+    Store store;
+    store.Load(file);
+    CHECK(store.Get(L"A") == -250 && store.Get(L"b") == 10000);
+    for (auto k : {L"c",L"d",L"e",L"f",L"g",L"unknown"}) CHECK(store.Get(k) == 0);
+    store.Set(L"a", 0);
+    store.Set(L"歌曲", 750);
+    CHECK(!store.Save(file + L"\\invalid"));
+    CHECK(store.Save(file));
+    Store restored;
+    restored.Load(file);
+    CHECK(restored.Get(L"a") == 0 && restored.Get(L"歌曲") == 750 && restored.Get(L"b") == 10000);
+    CHECK(ReadLinesAuto(file).size() == 2);
+    CHECK(WriteTextUtf8(lrc,L"[offset:150]\n[00:01.10]A\n[00:01.10]译文\n[00:03.00]B"));
+    LyricParser parser;
+    CHECK(parser.LoadFile(lrc));
+    for (int ms = -1000; ms <= 1000; ms += step) {
+        auto t = Target(1100, parser.OffsetSeconds(), ms, 60);
+        CHECK(std::abs(t - (1.25 - ms / 1000.0)) < 1e-8);
+        CHECK(parser.FindIndex(Query(t, ms)) == 1);
+        CHECK(parser.FindIndex(Query(t - 0.001, ms)) == -1);
+        CHECK(parser.FindIndex(Query(t + 1.9, ms)) == 2);
+    }
+    DeleteFileW(lrc.c_str());
+    DeleteFileW(file.c_str());
+    CHECK(RemoveDirectoryW(dir.c_str()));
+}
+
+static void TestLyricMatching() {
+    using namespace LyricMatch;
+    auto dir = MakeTempDir();
+    CHECK(!dir.empty());
+    if (dir.empty()) return;
+    auto root = dir + L"\\Lyrics", sub = root + L"\\More";
+    CHECK(CreateDirectoryW(root.c_str(), nullptr));
+    CHECK(CreateDirectoryW(sub.c_str(), nullptr));
+    std::vector<Path> files;
+    auto write = [&](Path path, Path contents) {
+        CHECK(WriteTextUtf8(path, contents));
+        files.push_back(path);
+        return path;
+    };
+    auto song = dir + L"\\歌手 - 晴天.mp3";
+    auto plain = write(sub + L"\\晴天（双语）.LRC", L"无时间戳歌词");
+    Options opts{{root, sub}};
+    std::vector<Track> tracks{{song, L"晴天", L"歌手"}};
+    auto scan = [&] { return Scan(opts, tracks, {}); };
+    auto hit = [&](Path path) {
+        auto result = scan();
+        return result.matches.size() == 1 && result.matches.at(song) == Binding{path, true};
+    };
+    CHECK(hit(plain));
+    opts.roots.pop_back();
+    opts.recursive = false;
+    CHECK(scan().missing == 1);
+    opts.recursive = true;
+    opts.simplify = false;
+    CHECK(scan().missing == 1);
+    opts.simplify = true;
+    LyricParser parser;
+    CHECK(Valid(plain, parser) && !parser.IsSynced());
+    CHECK(!Valid(write(root + L"\\晴天.lrc", L"[ti:晴天]\n[00:01]"), parser));
+    CHECK(!Valid(write(root + L"\\晴天.txt", L"普通文本"), parser));
+    CHECK(!Valid(write(root + L"\\空.lrc", L""), parser));
+    CHECK(hit(plain));
+    auto alternate = write(sub + L"\\晴天[FLAC].lrc", L"[00:01]另一版");
+    CHECK(scan().pending.size() == 1 && scan().matches.empty());
+    auto reverse = write(root + L"\\晴天—歌手.lrc", L"[ar:歌手]\n[00:02]歌词");
+    CHECK(hit(reverse));
+    auto exact = write(root + L"\\歌手-晴天.lrc", L"[00:01]歌词");
+    CHECK(hit(exact));
+    tracks[0].artist.clear();
+    CHECK(hit(exact));
+    tracks[0].path = dir + L"\\歌手 - 晴天 (Live).mp3";
+    tracks[0].artist = L"歌手";
+    CHECK(scan().matches.empty() && !scan().pending.empty());
+    tracks[0].path = song;
+    tracks[0].title = L"别的歌";
+    CHECK(scan().matches.empty());
+    tracks[0] = {song, L"", L""};
+    CHECK(hit(exact));
+    auto data = write(dir + L"\\map", song + L"|" + plain + L"\n");
+    auto old = ReadMap(data);
+    CHECK(old.size() == 1 && !old.at(song).automatic);
+    CHECK(Scan(opts, tracks, old).manual == 1);
+    auto local = write(dir + L"\\歌手 - 晴天.lrc", L"同名");
+    CHECK(Resolve(old, song) == plain);
+    old[song] = {reverse, true};
+    CHECK(Resolve(old, song) == local);
+    CHECK(Scan(opts, tracks, old).local == 1);
+    old[L"D:\\Music\\X.mp3"] = {alternate, false};
+    CHECK(SaveMap(data, old));
+    CHECK(ReadMap(data) == old);
+    CHECK(ReadMap(data).contains(L"d:\\music\\x.mp3"));
+    auto lock = CreateFileW(data.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(lock != INVALID_HANDLE_VALUE);
+    CHECK(!SaveMap(data, {}));
+    CloseHandle(lock);
+    CHECK(ReadMap(data) == old);
+    old[song] = {dir + L"\\Gone.lrc", false};
+    CHECK(Scan(opts, tracks, old).broken == 1);
+    CHECK(Resolve(old, song) == old.at(song).file);
+    tracks = {{dir + L"\\Night.mp3", L"Night", L"A"}};
+    write(root + L"\\night (Live).lrc", L"现场版");
+    write(root + L"\\Night.lrc", L"[ar:B]\n[00:01]其他歌手");
+    write(root + L"\\Nightfall.lrc", L"无关");
+    auto conflict = scan();
+    CHECK(conflict.matches.empty() && conflict.pending.size() == 1 &&
+          conflict.pending.front().files.size() == 2);
+    std::stop_source cancel;
+    cancel.request_stop();
+    CHECK(Scan(opts, tracks, {}, cancel.get_token()).pending.empty());
+    for (auto& path : files) DeleteFileW(path.c_str());
+    CHECK(RemoveDirectoryW(sub.c_str()));
+    CHECK(RemoveDirectoryW(root.c_str()));
+    CHECK(RemoveDirectoryW(dir.c_str()));
+}
+
 int main() {
+    TestLyricOffset();
+    TestLyricMatching();
     TestLyricLayout();
     TestParseColor();
     TestColorToHex();

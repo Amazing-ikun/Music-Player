@@ -7,6 +7,10 @@ const wchar_t* APP_VERSION = APP_VERSION_STRING_W;
 
 // Changelog — shown in the About dialog
 const wchar_t* CHANGELOG =
+    L"v2.7.0\r\n"
+    L"  - 唱片页支持按歌曲校准歌词时间、双击原文或译文跳转，优化页面切换重绘。\r\n"
+    L"  - 支持跨目录扫描本地歌词、批量自动匹配、候选预览及解除关联。\r\n"
+    L"  - 手动匹配优先，保存前验证歌词，写入失败保留原记录。\r\n\r\n"
     L"v2.6.1\r\n"
     L"  - 全面适配 Per-Monitor V2 高 DPI：主窗口、音乐列表、侧栏、唱片页、桌面歌词及设置/统计等对话框按显示器 DPI 缩放，\r\n"
     L"    支持跨显示器 DPI 变化；字体、图标、控件尺寸与布局同步调整。\r\n"

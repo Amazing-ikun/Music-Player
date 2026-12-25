@@ -3,6 +3,9 @@
 #define _UNICODE
 #include "UiDpi.h"
 #include "LyricLayout.h"
+#include "LyricOffset.h"
+#include "Theme.h"
+#include <commctrl.h>
 #include "NowPlayingView.h"
 
 #include <windows.h>
@@ -215,6 +218,11 @@ struct NowPlayingView::Impl {
     // ---- Geometry ----
     RECT backRect{};
     RECT transRect{};
+    RECT offsetRect{}, cells[3]{};
+    HWND tips{};
+    int offset = 0, hotCell = -1, downCell = -1, hotLine = -1, firstClick = -1;
+    unsigned long long lastQuery = 0;
+    bool HasClock() const { return synced && !rawLines.empty(); }
     RECT lyricsRect{};
     RECT recordRect{};
     RECT animRect{};
@@ -337,7 +345,7 @@ struct NowPlayingView::Impl {
         bool needPaint = viewVisible && hostVisible && width > 0 && height > 0;
         bool anim = fullLayout &&
                     (rotating || std::fabs(needleAngle - needleTarget) > 0.05);
-        bool need = needPaint && (anim || scrollAnimating || scrollPending || followPaused || resizeBgPending);
+        bool need = needPaint && ((rotating && HasClock()) || anim || scrollAnimating || scrollPending || followPaused || resizeBgPending);
         if (need && !timerOn) {
             lastTick = GetTickCount64();
             timerOn = SetTimer(hwnd, kAnimTimer, kFrameMs, nullptr) != 0;
@@ -348,6 +356,10 @@ struct NowPlayingView::Impl {
 
     void OnTimerTick() {
         unsigned long long now = GetTickCount64();
+        if (listener && rotating && HasClock() && now - lastQuery >= 48) {
+            lastQuery = now;
+            listener->OnLyricClock();
+        }
         double dt = (lastTick == 0) ? 0.0 : (now - lastTick) / 1000.0;
         lastTick = now;
         if (dt < 0.0) dt = 0.0;
@@ -378,6 +390,7 @@ struct NowPlayingView::Impl {
             InvalidateLyrics();
         }
         if (scrollAnimating) {
+            hotLine = -1;
             float diff = scrollTarget - scroll;
             if (std::fabs(diff) < 0.4f) {
                 scroll = scrollTarget;
@@ -422,6 +435,12 @@ struct NowPlayingView::Impl {
         backRect = {24, 18, 24 + 92, 18 + 34};
         constexpr int kTransBtnW = 128;
         transRect = {logicalW - 24 - kTransBtnW, 18, logicalW - 24, 18 + 34};
+        int x = transRect.left, y = transRect.bottom + 8;
+        offsetRect = px.rect({x,y,x+128,y+28});
+        cells[0] = px.rect({x,y,x+28,y+28});
+        cells[1] = px.rect({x+30,y,x+98,y+28});
+        cells[2] = px.rect({x+100,y,x+128,y+28});
+        UpdateTips(false);
         if (fullLayout) {
             int leftW = std::max(300, (int)(logicalW * 0.46f));
             if (leftW > logicalW - 300) leftW = std::max(260, logicalW - 300);
@@ -461,7 +480,7 @@ struct NowPlayingView::Impl {
             titleRect = {0, 0, 0, 0};
             artistRect = {0, 0, 0, 0};
             int lx = logicalW < 620 ? 18 : 32;
-            int ly = backRect.bottom + 16;
+            int ly = HasClock() ? y + 28 + 16 : backRect.bottom + 16;
             lyricsRect = {lx, ly, logicalW - lx, logicalH - 16};
             if (lyricsRect.bottom < lyricsRect.top + 30) lyricsRect.bottom = lyricsRect.top + 30;
         }
@@ -906,6 +925,115 @@ struct NowPlayingView::Impl {
         DrawPillButton(g, backRect, L"← 返回", backPressed, hoverBack, hc);
     }
 
+    void UpdateTips(bool add) {
+        if (!tips) return;
+        static const wchar_t* labels[] = {L"歌词延后 0.25 秒", L"重置歌词时间偏移", L"歌词提前 0.25 秒"};
+        for (int i = 0; i < 3; ++i) {
+            TOOLINFOW tool{sizeof(tool)};
+            tool.hwnd = hwnd;
+            tool.uFlags = TTF_SUBCLASS;
+            tool.uId = 101 + i;
+            tool.rect = HasClock() ? cells[i] : RECT{};
+            tool.lpszText = const_cast<wchar_t*>(labels[i]);
+            SendMessageW(tips, add ? TTM_ADDTOOLW : TTM_NEWTOOLRECTW, 0, (LPARAM)&tool);
+        }
+    }
+
+    bool Enabled(int i) const {
+        return i == 1 || (i == 0 && offset > -LyricOffset::limit) ||
+               (i == 2 && offset < LyricOffset::limit);
+    }
+    int Cell(POINT pt) const {
+        if (HasClock())
+            for (int i = 0; i < 3; ++i)
+                if (Enabled(i) && PtInRect(&cells[i], pt)) return i;
+        return -1;
+    }
+
+    void DrawOffset(HDC dc, RECT dirty) {
+        RECT intersection;
+        if (!HasClock() || !IntersectRect(&intersection, &dirty, &offsetRect)) return;
+        GP::Graphics g(dc);
+        g.SetSmoothingMode(GP::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(GP::TextRenderingHintAntiAliasGridFit);
+        bool hc = IsHighContrast();
+        for (int i = 0; i < 3; ++i) {
+            RECT r = cells[i];
+            float w = float(r.right-r.left), h = float(r.bottom-r.top);
+            float x = r.left + w/2, y = r.top + h/2;
+            if (hotCell == i && Enabled(i)) {
+                GP::GraphicsPath shape;
+                AddRoundRect(shape, r.left, r.top, w, h, px(5));
+                GP::SolidBrush bg(GP::Color(downCell == i ? 46 : 26,255,255,255));
+                g.FillPath(&bg, &shape);
+            }
+            if (i == 1) {
+                GP::FontFamily family(UiFontFamily());
+                GP::Font font(&family, (float)px(13), GP::FontStyleRegular, GP::UnitPixel);
+                GP::StringFormat fmt;
+                fmt.SetAlignment(GP::StringAlignmentCenter);
+                fmt.SetLineAlignment(GP::StringAlignmentCenter);
+                fmt.SetFormatFlags(GP::StringFormatFlagsNoWrap);
+                GP::SolidBrush ink(ToColor(hc ? GetSysColor(COLOR_WINDOWTEXT) :
+                    offset ? Theme::Current().accent : RGB(180,191,208)));
+                auto label = LyricOffset::Label(offset);
+                g.DrawString(label.c_str(), -1, &font, GP::RectF(r.left,r.top,w,h), &fmt, &ink);
+            } else {
+                GP::Pen pen(hc ? ToColor(GetSysColor(Enabled(i) ? COLOR_WINDOWTEXT : COLOR_GRAYTEXT))
+                               : GP::Color(Enabled(i) ? 240 : 82,236,242,252), px(16)*0.1f);
+                pen.SetStartCap(GP::LineCapRound);
+                pen.SetEndCap(GP::LineCapRound);
+                float dir = i == 0 ? -1.f : 1.f;
+                float tip = x + dir * px(7);
+                g.DrawLine(&pen, x-dir*px(7), y, tip, y);
+                g.DrawLine(&pen, tip, y, tip-dir*px(5), y-px(5));
+                g.DrawLine(&pen, tip, y, tip-dir*px(5), y+px(5));
+            }
+        }
+    }
+
+    int HitLine(POINT pt) {
+        if (!HasClock() || lyricsDirty || !staticDC || !PtInRect(&lyricsRect, pt)) return -1;
+        float left = LyricTextLeft(), w = LyricTextWidth();
+        if (pt.x < left || pt.x >= left + w) return -1;
+        for (int i = 0; i < (int)units.size(); ++i) {
+            const auto& u = units[i];
+            float top = std::round(lyricsRect.top + u.top - scroll);
+            if (pt.y < top) break;
+            if (pt.y >= top + u.height) continue;
+            bool translation = pt.y >= top + u.mainH + px(5);
+            if (translation) top += u.mainH + px(5);
+            float height = translation ? u.transH : u.mainH;
+            auto& text = translation ? u.translation : u.text;
+            if (text.empty() || pt.y >= top + height) return -1;
+            // Use the same wrapping and weight as DrawLyrics, excluding trailing whitespace.
+            GP::Graphics g(staticDC);
+            GP::StringFormat fmt;
+            LyricLayout::Configure(g, fmt);
+            GP::CharacterRange range(0, (INT)text.size());
+            fmt.SetMeasurableCharacterRanges(1, &range);
+            GP::FontFamily family(UiFontFamily());
+            GP::Font font(&family, (float)px(translation ? (fullLayout ? 15 : 14) : (fullLayout ? 22 : 20)),
+                !translation && i == currentUnit ? GP::FontStyleBold : GP::FontStyleRegular, GP::UnitPixel);
+            GP::Region region;
+            if (g.MeasureCharacterRanges(text.c_str(), (INT)text.size(), &font,
+                GP::RectF(left, top, w, height), &fmt, 1, &region) != GP::Ok) return -1;
+            return region.IsVisible((INT)pt.x, (INT)pt.y, &g) ? i : -1;
+        }
+        return -1;
+    }
+
+    void Hover(int cell, int line) {
+        if (hotCell != cell) {
+            hotCell = cell;
+            InvalidateRect(hwnd, &offsetRect, FALSE);
+        }
+        if (hotLine != line) {
+            hotLine = line;
+            InvalidateLyrics();
+        }
+    }
+
     void DrawTranslateButton(GP::Graphics& g, bool hc) {
         DrawPillButton(g, transRect,
                        showTranslation ? L"隐藏歌词译文" : L"显示歌词译文",
@@ -996,14 +1124,14 @@ struct NowPlayingView::Impl {
             std::wstring shown = u.text.empty() ? L"···" : u.text;
             GP::SolidBrush mainBrush(
                 hc ? ToColor(GetSysColor(active ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT))
-                   : (active ? GP::Color(255, 250, 252, 255) : GP::Color(218, 176, 187, 204)));
+                   : (active || i == hotLine ? GP::Color(255, 250, 252, 255) : GP::Color(218, 176, 187, 204)));
             g.DrawString(shown.c_str(), (INT)shown.size(), active ? &activeFont : &mainFont,
                          GP::RectF(textX, y, textW, u.mainH), &fmt, &mainBrush);
             if (showTranslation && !u.translation.empty()) {
                 float ty = y + u.mainH + px(5);
                 GP::SolidBrush transBrush(
                     hc ? ToColor(GetSysColor(COLOR_WINDOWTEXT))
-                       : (active ? GP::Color(255, 214, 224, 240) : GP::Color(180, 138, 150, 168)));
+                       : (active || i == hotLine ? GP::Color(255, 214, 224, 240) : GP::Color(180, 138, 150, 168)));
                 g.DrawString(u.translation.c_str(), (INT)u.translation.size(), &transFont,
                              GP::RectF(textX, ty, textW, u.transH), &fmt, &transBrush);
             }
@@ -1173,6 +1301,11 @@ struct NowPlayingView::Impl {
     }
 
     void Paint(HDC hdc, const RECT& paintRc) {
+        PaintBase(hdc, paintRc);
+        DrawOffset(hdc, paintRc);
+    }
+
+    void PaintBase(HDC hdc, const RECT& paintRc) {
         if (width <= 0 || height <= 0) return;
         EnsureBuffers();
         if (!staticDC || !frameDC) return;
@@ -1319,7 +1452,7 @@ struct NowPlayingView::Impl {
                     POINT pt{};
                     GetCursorPos(&pt);
                     ScreenToClient(hwnd, &pt);
-                    if (PtInRect(&backRect, pt) || PtInRect(&transRect, pt) || HitRecord(pt)) {
+                    if (Cell(pt) >= 0 || HitLine(pt) >= 0 || PtInRect(&backRect, pt) || PtInRect(&transRect, pt) || HitRecord(pt)) {
                         SetCursor(LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
                     }
@@ -1334,6 +1467,7 @@ struct NowPlayingView::Impl {
                     TrackMouseEvent(&tm);
                     trackingMouse = true;
                 }
+                Hover(Cell(pt), draggingLyrics ? -1 : HitLine(pt));
                 bool hb = PtInRect(&backRect, pt) != FALSE;
                 if (hb != hoverBack) {
                     hoverBack = hb;
@@ -1348,7 +1482,8 @@ struct NowPlayingView::Impl {
                 }
                 if (draggingLyrics) {
                     int dy = pt.y - dragStart.y;
-                    if (!dragMoved && std::abs(dy) > 4) dragMoved = true;
+                    if (!dragMoved && (std::abs(dy) > px(4) || std::abs(pt.x-dragStart.x) > px(4)))
+                        dragMoved = true;
                     if (dragMoved) {
                         ManualScrollTo(dragStartScroll - (float)dy);
                     }
@@ -1356,6 +1491,7 @@ struct NowPlayingView::Impl {
                 return 0;
             }
             case WM_MOUSELEAVE:
+                Hover(-1, -1);
                 trackingMouse = false;
                 if (hoverBack) {
                     hoverBack = false;
@@ -1368,9 +1504,30 @@ struct NowPlayingView::Impl {
                     InvalidateRect(hwnd, &transRect, FALSE);
                 }
                 return 0;
+            case WM_LBUTTONDBLCLK:
+                // Treat fast arrow clicks as two steps. Other existing buttons
+                // keep their single-click behavior.
+                if (!PtInRect(&lyricsRect, POINT{(short)LOWORD(lp), (short)HIWORD(lp)}) &&
+                    Cell(POINT{(short)LOWORD(lp), (short)HIWORD(lp)}) < 0) return 0;
+                [[fallthrough]];
             case WM_LBUTTONDOWN: {
                 POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
                 SetFocus(hwnd);
+                int cell = Cell(pt);
+                if (cell >= 0) {
+                    firstClick = -1;
+                    downCell = hotCell = cell;
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, &offsetRect, FALSE);
+                    return 0;
+                }
+                int line = HitLine(pt);
+                if (msg == WM_LBUTTONDBLCLK && line >= 0 && firstClick == line && !dragMoved) {
+                    firstClick = -1;
+                    if (listener) listener->OnLyricSeek(units[line].rawStart);
+                    return 0;
+                }
+                firstClick = line;
                 if (PtInRect(&backRect, pt)) {
                     backPressed = true;
                     SetCapture(hwnd);
@@ -1402,6 +1559,14 @@ struct NowPlayingView::Impl {
             }
             case WM_LBUTTONUP: {
                 POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
+                if (downCell >= 0) {
+                    int cell = downCell;
+                    downCell = -1;
+                    ReleaseCapture();
+                    InvalidateRect(hwnd, &offsetRect, FALSE);
+                    if (cell == Cell(pt) && listener) listener->OnLyricOffset(cell - 1);
+                    return 0;
+                }
                 bool wasBack = backPressed;
                 bool wasTrans = transPressed;
                 bool wasRecord = recordPressed;
@@ -1437,6 +1602,10 @@ struct NowPlayingView::Impl {
                 return 0;
             }
             case WM_CAPTURECHANGED:
+                if (downCell >= 0) {
+                    downCell = -1;
+                    InvalidateRect(hwnd, &offsetRect, FALSE);
+                }
                 backPressed = false;
                 transPressed = false;
                 recordPressed = false;
@@ -1447,6 +1616,8 @@ struct NowPlayingView::Impl {
                 ScreenToClient(hwnd, &pt);
                 if (PtInRect(&lyricsRect, pt)) {
                     int delta = GET_WHEEL_DELTA_WPARAM(wp);
+                    Hover(-1, -1);
+                    firstClick = -1;
                     ManualScrollTo(scroll - (delta / (float)WHEEL_DELTA) * 54.0f);
                     return 0;
                 }
@@ -1538,11 +1709,10 @@ void NowPlayingView::Layout(int x, int y, int w, int h, bool fullLayout, int bar
     }
 }
 
-void NowPlayingView::SetVisible(bool visible) {
+void NowPlayingView::SetPageActive(bool visible) {
     if (!m_hwnd) return;
     if (m_impl->viewVisible == visible) return;
     m_impl->viewVisible = visible;
-    ShowWindow(m_hwnd, visible ? SW_SHOWNA : SW_HIDE);
     if (visible) {
         m_impl->UpdateSizeFromWindow();
         m_impl->RecalcLayout();
@@ -1555,11 +1725,21 @@ void NowPlayingView::SetVisible(bool visible) {
         }
         m_impl->lyricsDirty = true;
         m_impl->staticDirty = true;
+        // Warm the normal buffers while the library still covers the client.
+        m_impl->EnsureBuffers();
+        if (m_impl->staticDC && m_impl->frameDC) {
+            m_impl->BuildStatic();
+            if (m_impl->barBgDirty || !m_impl->barDC) m_impl->GenerateBarBackground();
+            if (m_impl->fullLayout && m_impl->recordTargetSize > 0 && m_impl->recordDirty)
+                m_impl->BuildRecord(m_impl->recordTargetSize);
+        }
         InvalidateRect(m_hwnd, nullptr, FALSE);
         m_impl->EnsureTimer();
     } else {
+        m_impl->hotLine = m_impl->firstClick = m_impl->hotCell = m_impl->downCell = -1;
         m_impl->StopTimer();
         m_impl->FreeBuffers();
+        m_impl->FreeBarDib();
     }
 }
 
@@ -1573,6 +1753,7 @@ void NowPlayingView::SetTrack(const std::wstring& path, const std::wstring& titl
                    hasSong != m_impl->hasSong;
     if (!changed) return;
     if (pathChanged) {
+        m_impl->firstClick = m_impl->hotLine = m_impl->downCell = -1;
         m_impl->recordAngle = 0.0;
         m_impl->jumpToCurrent = true;
         m_impl->followPaused = false;
@@ -1639,6 +1820,7 @@ void NowPlayingView::SetPlaybackState(bool rotating) {
     if (!m_impl) return;
     if (m_impl->rotating == rotating) return;
     m_impl->rotating = rotating;
+    m_impl->EnsureTimer();
     double target = rotating ? kNeedleDown : kNeedleUp;
     if (m_impl->needleTarget != target) {
         m_impl->needleTarget = target;
@@ -1676,6 +1858,7 @@ void NowPlayingView::SetLyrics(const std::vector<LyricLine>& lines, bool synced,
     m_impl->showTranslation = showTranslation;
     m_impl->emptyText = emptyText;
     if (contentChanged || showChanged) {
+        m_impl->hotLine = m_impl->firstClick = m_impl->hotCell = m_impl->downCell = -1;
         m_impl->RebuildUnits();
         m_impl->currentRawIndex = synced ? currentIndex : -1;
         m_impl->currentUnit = m_impl->UnitForRawIndex(m_impl->currentRawIndex);
@@ -1685,7 +1868,9 @@ void NowPlayingView::SetLyrics(const std::vector<LyricLine>& lines, bool synced,
         m_impl->lyricsDirty = true;
         m_impl->RecalcLayout();
         m_impl->staticDirty = true;
+        m_impl->EnsureTimer();
         if (m_impl->hwnd) {
+            InvalidateRect(m_hwnd, &m_impl->offsetRect, FALSE);
             if (m_impl->fullLayout) {
                 RECT r = m_impl->lyricsRect;
                 InvalidateRect(m_impl->hwnd, &r, FALSE);
@@ -1699,6 +1884,20 @@ void NowPlayingView::SetLyrics(const std::vector<LyricLine>& lines, bool synced,
     }
 }
 
+void NowPlayingView::SetTips(HWND tips) {
+    m_impl->tips = tips;
+    m_impl->UpdateTips(true);
+}
+void NowPlayingView::SetOffset(int ms) {
+    if (ms == m_impl->offset) return;
+    m_impl->offset = ms;
+    if (m_hwnd) InvalidateRect(m_hwnd, &m_impl->offsetRect, FALSE);
+}
+void NowPlayingView::ResumeFollow() {
+    m_impl->followPaused = m_impl->scrollPending = m_impl->scrollAnimating = false;
+    m_impl->scroll = m_impl->scrollTarget = m_impl->ComputeScrollTarget(m_impl->currentUnit);
+    m_impl->InvalidateLyrics();
+}
 void NowPlayingView::SetCurrentLyric(int currentIndex) {
     if (!m_impl) return;
     if (!m_impl->synced) currentIndex = -1;

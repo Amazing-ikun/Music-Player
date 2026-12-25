@@ -14,7 +14,7 @@ bool ReadFileBytes(const std::wstring& path, std::string& out) {
     if (h == INVALID_HANDLE_VALUE) return false;
 
     LARGE_INTEGER li;
-    if (!GetFileSizeEx(h, &li) || li.QuadPart < 0) { CloseHandle(h); return false; }
+    if (!GetFileSizeEx(h, &li) || li.QuadPart < 0 || li.QuadPart > 4 * 1024 * 1024) { CloseHandle(h); return false; }
     size_t size = (size_t)li.QuadPart;
 
     out.resize(size);
@@ -219,12 +219,11 @@ int LyricParser::FindIndex(double positionSeconds) const {
     if (m_lines.empty() || !m_synced) return -1;
     // 应用 offset: 正值 = 歌词延后, 即用 position - offset 去匹配原始时间戳
     double tMs = positionSeconds * 1000.0 - m_offsetMs;
-    int idx = -1;
-    for (size_t i = 0; i < m_lines.size(); ++i) {
-        if (m_lines[i].timeMs <= tMs) idx = (int)i;
-        else break;
-    }
-    return idx;
+    // Keep the last line at a shared timestamp, including bilingual groups.
+    // Ignore floating point round-off when converting an exact cue back to milliseconds.
+    auto next = std::upper_bound(m_lines.begin(), m_lines.end(), tMs + 1e-7,
+        [](double t, const LyricLine& line) { return t < line.timeMs; });
+    return static_cast<int>(next - m_lines.begin()) - 1;
 }
 
 std::wstring FindLrcFile(const std::wstring& audioPath) {

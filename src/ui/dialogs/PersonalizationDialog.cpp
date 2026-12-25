@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+#include "UiDpi.h"
 #include "Dialogs.h"
 #include "DialogHost.h"
 #include "DialogUi.h"
@@ -365,6 +366,7 @@ bool ShowColorPickerDialog(HINSTANCE hInst, HWND owner, COLORREF initial, COLORR
                                        96, 34, DialogUi::KindPush, c.font);
     CpUpdateUI(&c, true);
 
+    InitDialogDpi(hDlg);
     RunModalDialog(hDlg, owner);
     UnregisterDialogClass(hInst, DLG_CLASS);
     if (c.accepted) out = c.result;
@@ -646,13 +648,14 @@ LRESULT CALLBACK PersonalizeDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
         const auto& p = Theme::Current();
         RECT cr{};
         GetClientRect(hDlg, &cr);
+        const auto px = UiDpi::For(hDlg);
         HBRUSH br = CreateSolidBrush(p.divider);
         int sy = DialogUi::DialogScrollY(hDlg);
         RECT lines[] = {
-            {24, 72 - sy, cr.right - 24, 73 - sy},
-            {24, 286 - sy, cr.right - 24, 287 - sy},
-            {24, 398 - sy, cr.right - 24, 399 - sy},
-            {24, 562 - sy, cr.right - 24, 563 - sy},
+            {px(24), px(72) - sy, cr.right - px(24), px(73) - sy},
+            {px(24), px(286) - sy, cr.right - px(24), px(287) - sy},
+            {px(24), px(398) - sy, cr.right - px(24), px(399) - sy},
+            {px(24), px(562) - sy, cr.right - px(24), px(563) - sy},
         };
         for (auto& r : lines) FillRect(dc, &r, br);
         DeleteObject(br);
@@ -890,7 +893,7 @@ void ShowPersonalizationDialog(HINSTANCE hInst, HWND owner, const Theme::Prefs& 
                                        DialogUi::KindPush, c->font);
 
     UpdateControls(c);
-    DialogUi::EnableDialogScroll(hDlg, clientH);
+    InitDialogDpi(hDlg, false, clientH);
     RunModalDialog(hDlg, owner);
     UnregisterDialogClass(hInst, DLG_CLASS);
     delete c;

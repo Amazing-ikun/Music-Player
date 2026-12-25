@@ -7,6 +7,11 @@ const wchar_t* APP_VERSION = APP_VERSION_STRING_W;
 
 // Changelog — shown in the About dialog
 const wchar_t* CHANGELOG =
+    L"v2.6.1\r\n"
+    L"  - 全面适配 Per-Monitor V2 高 DPI：主窗口、音乐列表、侧栏、唱片页、桌面歌词及设置/统计等对话框按显示器 DPI 缩放，\r\n"
+    L"    支持跨显示器 DPI 变化；字体、图标、控件尺寸与布局同步调整。\r\n"
+    L"  - 优化唱片页歌词排版与绘制：按普通/高亮字重实际测量行高，缓存歌词区域背景，滚动与重绘更平滑，减少闪烁。\r\n"
+    L"\r\n"
     L"v2.6.0\r\n"
     L"  - 音频后端迁移：移除 BASS 运行时依赖，改由随程序内置的 miniaudio 负责 WAV/FLAC/MP3 解码与音频输出，\r\n"
     L"    Signalsmith Stretch 负责 0.1～10 倍速变速不变调；安装与启动不再需要放置任何音频 DLL。\r\n"

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #pragma once
+#include "UiDpi.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <functional>
@@ -90,7 +91,8 @@ private:
     void ApplyAnchoredWidth(int anchor, int desired);
     int AutoFitWidth(int column) const;
     std::vector<int> FlexColumns() const;
-    static int ColumnMin(int column);
+    UiDpi m_px{96};
+    int ColumnMin(int column) const;
     int UsableWidth() const;
     void SetColWidthGuarded(int column, int width);
     static LRESULT CALLBACK LvProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);

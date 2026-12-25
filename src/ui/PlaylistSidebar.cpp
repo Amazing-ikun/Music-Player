@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #define UNICODE
 #define _UNICODE
+#include "UiDpi.h"
 #include "PlaylistSidebar.h"
 #include "Resource.h"
 #include <commctrl.h>
@@ -60,7 +61,7 @@ void PlaylistSidebar::Create(HWND parent, HFONT font, UserPlaylistStore& data) {
         LBS_OWNERDRAWFIXED|LBS_NOINTEGRALHEIGHT|LBS_HASSTRINGS,0,0,0,0,parent,(HMENU)1030,
         GetModuleHandleW(nullptr), nullptr);
     SendMessageW(hwnd, WM_SETFONT, (WPARAM)font, FALSE);
-    SendMessageW(hwnd, LB_SETITEMHEIGHT, 0, 42);
+    SendMessageW(hwnd, LB_SETITEMHEIGHT, 0, UiDpi::For(hwnd)(42));
     SetWindowSubclass(hwnd, Proc, 1, (DWORD_PTR)this);
     Reload(0);
 }
@@ -133,11 +134,11 @@ void PlaylistSidebar::Draw(const DRAWITEMSTRUCT& d) {
     SetTextColor(d.hDC, activeRow ? palette.sidebarActiveText : palette.sidebarText);
     if (!r.parent) {
         RECT plus = rc;
-        plus.left = plus.right-34;
+        plus.left = plus.right-UiDpi::For(hwnd)(34);
         DrawTextW(d.hDC, r.folder ? L"＋" : L"⊞",-1,&plus,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
-        rc.right -= 34;
+        rc.right -= UiDpi::For(hwnd)(34);
     }
-    rc.left += r.parent ? 30 : 12;
+    rc.left += UiDpi::For(hwnd)(r.parent ? 30 : 12);
     auto text = r.folder ? (r.expanded ? L"⌄  " : L"›  ") + r.label : L"♫  "+r.label;
     DrawTextW(d.hDC,text.c_str(),-1,&rc,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
     if (d.itemState & ODS_FOCUS) DrawFocusRect(d.hDC,&d.rcItem);
@@ -310,7 +311,7 @@ LRESULT CALLBACK PlaylistSidebar::Proc(HWND h,UINT msg,WPARAM w,LPARAM l,UINT_PT
         SendMessageW(h,LB_SETCURSEL,i,0);
         RECT rc{};
         GetClientRect(h,&rc);
-        if (pt.x>=rc.right-34 && !self.rows[i].parent) {
+        if (pt.x>=rc.right-UiDpi::For(h)(34) && !self.rows[i].parent) {
             self.Action(i,i ? NewList : NewFolder);
             return 0;
         }

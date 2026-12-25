@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+#include "UiDpi.h"
 #include "Dialogs.h"
 #include "DialogHost.h"
 #include "DialogUi.h"
@@ -41,8 +42,9 @@ void PaintPreview(HWND h, HDC dc, const PreviewState* st) {
     DeleteObject(br);
     if (!st) { RestoreDC(dc, savedGdi); RestoreDC(dc, saved); return; }
 
-    int px1 = std::clamp(st->firstSize, 12, 40);
-    int px2 = std::clamp(st->secondSize, 12, 32);
+    auto px = UiDpi::For(h);
+    int px1 = px(std::clamp(st->firstSize, 12, 40));
+    int px2 = px(std::clamp(st->secondSize, 12, 32));
     int maxTotal = std::max(20, (int)(rc.bottom - rc.top) - 20);
     if (px1 + px2 + 12 > maxTotal) {
         double scale = (double)(maxTotal - 12) / (px1 + px2);
@@ -195,11 +197,12 @@ LRESULT CALLBACK LyricsSettingsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp
         RECT rc{};
         GetClientRect(hDlg, &rc);
         // 两条分隔线
+        const auto px = UiDpi::For(hDlg);
         HBRUSH br = CreateSolidBrush(p.divider);
         int sy = DialogUi::DialogScrollY(hDlg);
-        RECT l1{24, 104 - sy, rc.right - 24, 105 - sy};
-        RECT l2{24, 224 - sy, rc.right - 24, 225 - sy};
-        RECT l3{24, 344 - sy, rc.right - 24, 345 - sy};
+        RECT l1{px(24), px(104) - sy, rc.right - px(24), px(105) - sy};
+        RECT l2{px(24), px(224) - sy, rc.right - px(24), px(225) - sy};
+        RECT l3{px(24), px(344) - sy, rc.right - px(24), px(345) - sy};
         FillRect(dc, &l1, br);
         FillRect(dc, &l2, br);
         FillRect(dc, &l3, br);
@@ -404,7 +407,7 @@ bool ShowLyricsSettingsDialog(HINSTANCE hInst, HWND owner, LyricsStyle& style) {
 
     SetFocus(ctx.hFirstColor);
     ValidateAll(&ctx, false, false);
-    DialogUi::EnableDialogScroll(hDlg, clientH);
+    InitDialogDpi(hDlg, false, clientH);
     RunModalDialog(hDlg, owner);
     UnregisterDialogClass(hInst, DLG_CLASS);
     if (result.ok) style = result.style;

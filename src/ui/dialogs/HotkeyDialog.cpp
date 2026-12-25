@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+#include "UiDpi.h"
 #include "Dialogs.h"
 #include "DialogHost.h"
 #include "DialogUi.h"
@@ -163,10 +164,11 @@ LRESULT CALLBACK HotkeyDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
         const auto& p = Theme::Current();
         RECT cr{};
         GetClientRect(hDlg, &cr);
+        const auto px = UiDpi::For(hDlg);
         HBRUSH br = CreateSolidBrush(p.divider);
         int sy = DialogUi::DialogScrollY(hDlg);
-        RECT line1{24, 106 - sy, cr.right - 24, 107 - sy};
-        RECT line2{24, 492 - sy, cr.right - 24, 493 - sy};
+        RECT line1{px(24), px(106) - sy, cr.right - px(24), px(107) - sy};
+        RECT line2{px(24), px(492) - sy, cr.right - px(24), px(493) - sy};
         FillRect(dc, &line1, br);
         FillRect(dc, &line2, br);
         DeleteObject(br);
@@ -367,7 +369,7 @@ bool ShowHotkeyDialog(HINSTANCE hInst, HWND owner, HotkeyBinding* bindings, int 
                                           DialogUi::KindPush, ctx->hFont);
 
     RefreshAllBadges(ctx);
-    DialogUi::EnableDialogScroll(hDlg, clientH);
+    InitDialogDpi(hDlg, false, clientH);
     RunModalDialog(hDlg, owner, nullptr, HotkeyMsgFilter);
 
     bool ok = (ctx->result == 1);

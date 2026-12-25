@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define UNICODE
 #define _UNICODE
+#include "UiDpi.h"
 #include <windows.h>
 #include <commctrl.h>
 #include <windowsx.h>   // GET_X_LPARAM / GET_Y_LPARAM
@@ -68,32 +69,8 @@ namespace {
                (hc.dwFlags & HCF_HIGHCONTRASTON);
     }
 
-    // 进程未声明 DPI 感知, GetSystemMetrics(SM_CXSMICON) 等返回的是 96 DPI 逻辑值,
-    // DWM 会把整个窗口按系统缩放放大, 直接加载 16px 图标再放大到 24px 会发虚。
-    // 读取实际系统缩放比例后按物理像素加载对应尺寸的图标帧, 标题栏/任务栏图标才能清晰。
-    UINT SystemUiScalePercent() {
-        UINT scale = 100;
-        HMODULE shcore = GetModuleHandleW(L"shcore.dll");
-        bool loaded = false;
-        if (!shcore) {
-            shcore = LoadLibraryW(L"shcore.dll");
-            loaded = true;
-        }
-        if (shcore) {
-            using GetScaleFn = UINT (WINAPI*)(int);
-            auto fn = reinterpret_cast<GetScaleFn>(
-                reinterpret_cast<void*>(GetProcAddress(shcore, "GetScaleFactorForDevice")));
-            if (fn) {
-                UINT value = fn(0);  // DEVICE_PRIMARY
-                if (value >= 100 && value <= 500) scale = value;
-            }
-            if (loaded) FreeLibrary(shcore);
-        }
-        return scale;
-    }
-
     HICON LoadScaledAppIcon(HINSTANCE hInst, int logicalPx) {
-        int px = MulDiv(logicalPx, (int)SystemUiScalePercent(), 100);
+        int px = UiDpi::For()(logicalPx);
         if (px < 1) px = 1;
         return (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
                                  px, px, LR_DEFAULTCOLOR);
@@ -260,7 +237,7 @@ public:
 
         if (!RegisterClassExW(&wc)) return false;
 
-        RECT rc = { 0, 0, 1100, 684 };
+        RECT rc = m_px.rect({0, 0, 1100, 684});
         AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
 
         m_hwnd = CreateWindowExW(0, CLASS_NAME, WINDOW_TITLE,
@@ -346,6 +323,7 @@ private:
     // ---- Undo remove ----
     PlaylistActions m_actions;
 
+    UiDpi m_px = UiDpi::For();
     HFONT m_hFont{}, m_titleFont{}, m_iconFont{};
     HWND m_heading{}, m_count{}, m_find{}, m_nav{}, m_gear{}, m_more{}, m_cover{}, m_endTime{}, m_empty{};
     HWND m_tips{};
@@ -790,6 +768,7 @@ private:
                 DestroyMenu(m_mainMenu);
                 PostQuitMessage(0);          return 0;
             case WM_CLOSE:             OnCloseRequest();            return 0;
+            case WM_DPICHANGED: ChangeDpi(HIWORD(wp), *reinterpret_cast<RECT*>(lp)); return 0;
             case WM_SIZE:              OnSize(LOWORD(lp), HIWORD(lp)); return 0;
             case WM_SHOWWINDOW:
                 if (m_heading && wp != FALSE && !IsIconic(m_hwnd)) {
@@ -1072,15 +1051,41 @@ private:
         m_mainMenu=bar;
     }
 
-    void CreateControls() {
+    void CreateFonts() {
         NONCLIENTMETRICSW ncm = { sizeof(ncm) };
         SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
-        ncm.lfMenuFont.lfHeight=-16;
+        ncm.lfMenuFont.lfHeight=-m_px(16);
         m_hFont = CreateFontIndirectW(&ncm.lfMenuFont);
-        ncm.lfMenuFont.lfHeight=-26;
+        ncm.lfMenuFont.lfHeight=-m_px(26);
         ncm.lfMenuFont.lfWeight=FW_BOLD;
         m_titleFont=CreateFontIndirectW(&ncm.lfMenuFont);
-        m_iconFont=CreateFontW(-19,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI Symbol");
+        m_iconFont=CreateFontW(-m_px(19),0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI Symbol");
+    }
+
+    void ChangeDpi(int dpi, RECT bounds) {
+        m_px = UiDpi(dpi);
+        if (m_hFont) {
+            HFONT body = m_hFont, title = m_titleFont, icon = m_iconFont;
+            CreateFonts();
+            for (HWND h = GetWindow(m_hwnd, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
+                HFONT old = (HFONT)SendMessageW(h, WM_GETFONT, 0, 0);
+                if (old == body || old == title)
+                    SendMessageW(h, WM_SETFONT, (WPARAM)(old == body ? m_hFont : m_titleFont), FALSE);
+            }
+            SendMessageW(m_sidebar.hwnd, LB_SETITEMHEIGHT, 0, m_px(42));
+            m_playlistView.SetFont(m_hFont);
+            DeleteObject(body);
+            DeleteObject(title);
+            DeleteObject(icon);
+        }
+        SetWindowPos(m_hwnd, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
+                     bounds.bottom - bounds.top, SWP_NOACTIVATE | SWP_NOZORDER);
+        LayoutControls();
+    }
+
+    void CreateControls() {
+        m_px = UiDpi::For(m_hwnd);
+        CreateFonts();
         m_sidebar.browse=[this](PlaylistId id){
             m_openSide=false;
             if (id!=m_source && id && m_store.Data().List(id)->paths.empty()) SetWindowTextW(m_searchEdit,L"");
@@ -1268,18 +1273,18 @@ private:
         if (!m_heading || !m_btnPlay) return;
         RECT rc{};
         GetClientRect(m_hwnd,&rc);
-        int w = rc.right, h = rc.bottom;
+        int w = m_px.logical(rc.right), h = m_px.logical(rc.bottom);
         if (!w || !h) return;
         bool narrow = w<=780, compact=w<=900;
         if (!narrow) m_openSide=false;
         bool sidebarDocked = !narrow && !m_settings.sidebarCollapsed;
         int left=sidebarDocked?std::max(175,w*193/1000):0;
         int top=compact?62:80, panel=compact?72:84, y=h-panel;
-        m_barTop = y; m_barHeight = panel;
-        auto place=[](HWND item,int x,int y,int w,int h,bool show=true) {
+        m_barTop = m_px(y); m_barHeight = rc.bottom - m_barTop;
+        auto place=[this](HWND item,int x,int y,int w,int h,bool show=true) {
             // 布局期间先不重绘, 所有窗口移动到位后统一整窗刷新,
             // 避免中途出现尚未绘制内容的白色窗口区域。
-            SetWindowPos(item,nullptr,x,y,w,h,
+            SetWindowPos(item,nullptr,m_px(x),m_px(y),m_px(x+w)-m_px(x),m_px(y+h)-m_px(y),
                          SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOREDRAW|(show?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
         };
         if (m_nowPlayingActive) {
@@ -1293,7 +1298,7 @@ private:
             place(m_empty,0,0,0,0,false);
             ShowWindow(m_playlistView.Hwnd(), SW_HIDE);
             bool fullPage = (w >= 900 && h >= 520);
-            m_nowPlaying.Layout(0,0,w,y,fullPage,panel);
+            m_nowPlaying.Layout(0,0,rc.right,m_barTop,fullPage,m_barHeight);
             m_nowPlaying.SetVisible(true);
             BringWindowToTop(m_nowPlaying.Hwnd());
             if (m_nowPlaying.Hwnd()) m_nowPlaying.OnHostVisibilityChanged(IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd));
@@ -1320,13 +1325,13 @@ private:
             if (old) SelectObject(dc,old);
             ReleaseDC(m_hwnd,dc);
             int maxTitleWidth=std::max(0,(w-55-searchWidth-x)/2);
-            int titleWidth=std::min(std::max(0,(int)titleSize.cx+20),maxTitleWidth);
+            int titleWidth=std::min(std::max(0,m_px.logical(titleSize.cx)+20),maxTitleWidth);
             place(m_heading,x,(top-36)/2,titleWidth,36);
             place(m_count,x+titleWidth,(top-24)/2,w-62-searchWidth-x-titleWidth,24);
             place(m_gear,w-50,(top-40)/2,40,40);
             place(m_find,w-55-searchWidth,(top-40)/2,40,40,!search);
             place(m_searchEdit,w-55-searchWidth,(top-30)/2,searchWidth,30,search);
-            m_playlistView.Layout(left+10,top,w-left-20,y-top-5);
+            m_playlistView.Layout(m_px(left+10),m_px(top),rc.right-m_px(10)-m_px(left+10),m_barTop-m_px(top+5));
             bool listVisible = !m_playlistView.Visible().empty();
             SetWindowPos(m_playlistView.Hwnd(),nullptr,0,0,0,0,
                          SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOREDRAW|
@@ -1390,7 +1395,7 @@ private:
         RECT rc{};
         GetClientRect(m_hwnd, &rc);
         if (rc.right <= 0 || rc.bottom <= 0) return;
-        int panel = m_barHeight > 0 ? m_barHeight : (rc.right <= 900 ? 72 : 84);
+        int panel = m_barHeight > 0 ? m_barHeight : m_px(rc.right <= m_px(900) ? 72 : 84);
         Wallpaper::Config cfg;
         cfg.sourcePath = ResolveWallpaperSource(m_runtimePrefs, m_previewSourceAbs);
         cfg.visible = m_runtimePrefs.wallpaperVisible;
@@ -1486,7 +1491,7 @@ private:
         if (w <= 0 || h <= 0) return;
         RECT all{0, 0, w, h};
         FillSolid(dc, all, m_palette.windowBg);
-        int panel = m_barHeight > 0 ? m_barHeight : (w <= 900 ? 72 : 84);
+        int panel = m_barHeight > 0 ? m_barHeight : m_px(w <= m_px(900) ? 72 : 84);
         int barTop = h - panel;
         if (m_nowPlayingActive) {
             bool filled = false;
@@ -1513,7 +1518,7 @@ private:
             FillSolid(dc, bar, m_palette.barBg);
         }
         if (!(painted && wp)) {
-            int topH = (w <= 900 ? 62 : 80);
+            int topH = m_px(w <= m_px(900) ? 62 : 80);
             RECT top{0, 0, w, std::min(topH, barTop)};
             FillSolid(dc, top, m_palette.topBg);
         }
@@ -1619,9 +1624,9 @@ private:
             SelectObject(dc, GetStockObject(NULL_BRUSH));
             HPEN pen=CreatePen(PS_SOLID,2,penCol);
             SelectObject(dc,pen);
-            Ellipse(dc,10,9,26,25);
-            MoveToEx(dc,23,23,nullptr);
-            LineTo(dc,30,30);
+            Ellipse(dc,m_px(10),m_px(9),m_px(26),m_px(25));
+            MoveToEx(dc,m_px(23),m_px(23),nullptr);
+            LineTo(dc,m_px(30),m_px(30));
             SelectObject(dc,GetStockObject(NULL_PEN));
             DeleteObject(pen);
             label.clear();
@@ -1647,7 +1652,7 @@ private:
         }
         DrawTextW(dc,label.c_str(),-1,&rc,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
         if (b==m_btnPlay && m_audio.IsPlaying() && !m_audio.IsFading())
-            DrawPauseBars(dc,rc,m_palette.accentText,4,14,4);
+            DrawPauseBars(dc,rc,m_palette.accentText,m_px(4),m_px(14),m_px(4));
         bool bottomBarButton = b==m_cover || b==m_btnMode || b==m_btnPrev || b==m_btnPlay ||
                                b==m_btnNext || b==m_btnRestart || b==m_btnLocate ||
                                b==m_btnLyrics || b==m_btnMute || b==m_more ||
@@ -1691,8 +1696,8 @@ private:
             m_nowPlaying.OnHostVisibilityChanged(w > 0 && h > 0 && IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd));
     }
     void OnMinMaxInfo(MINMAXINFO* mmi) {
-        mmi->ptMinTrackSize.x = MIN_W;
-        mmi->ptMinTrackSize.y = MIN_H;
+        mmi->ptMinTrackSize.x = m_px(MIN_W);
+        mmi->ptMinTrackSize.y = m_px(MIN_H);
     }
 
     void ShowSearch() {
@@ -1902,9 +1907,9 @@ private:
                 else if (hCtrl==m_gear) ShowCommands();
                 else if (hCtrl==m_nav) {
                     RECT cr{}; GetClientRect(m_hwnd,&cr);
-                    if (cr.right<=780) m_openSide=!m_openSide;
+                    if (cr.right<=m_px(780)) m_openSide=!m_openSide;
                     else m_settings.sidebarCollapsed=!m_settings.sidebarCollapsed;
-                    if (cr.right>780) SaveSettings();
+                    if (cr.right>m_px(780)) SaveSettings();
                     LayoutControls();
                 }
                 else if (hCtrl==m_more) More();
@@ -2984,7 +2989,7 @@ private:
             if (!GetClientRect(m_hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return false;
             cw = rc.right;
             ch = rc.bottom;
-            bh = m_barHeight > 0 ? m_barHeight : (rc.right <= 900 ? 72 : 84);
+            bh = m_barHeight > 0 ? m_barHeight : m_px(rc.right <= m_px(900) ? 72 : 84);
             return true;
         };
         ::ShowPersonalizationDialog(m_hInst, m_hwnd, m_appliedPrefs, cb);
@@ -3074,19 +3079,19 @@ private:
             if (IsWindowVisible(m_staticVolPct)) ShowWindow(m_staticVolPct,SW_HIDE);
             return;
         }
-        POINT pos{(r.left+r.right)/2-24,-24};
+        POINT pos{(r.left+r.right)/2-m_px(24),-m_px(24)};
         MapWindowPoints(m_sliderVol,m_hwnd,&pos,1);
         RECT rc{};
         GetClientRect(m_hwnd,&rc);
-        int x=std::min((int)pos.x,(int)rc.right-50), y=(int)pos.y;
+        int x=std::min((int)pos.x,(int)rc.right-m_px(50)), y=(int)pos.y;
         RECT cur{};
         GetWindowRect(m_staticVolPct,&cur);
         POINT curPt{cur.left,cur.top};
         ScreenToClient(m_hwnd,&curPt);
         bool same = IsWindowVisible(m_staticVolPct) && curPt.x==x && curPt.y==y &&
-                    cur.right-cur.left==48 && cur.bottom-cur.top==23;
+                    cur.right-cur.left==m_px(48) && cur.bottom-cur.top==m_px(23);
         if (!same)
-            SetWindowPos(m_staticVolPct,HWND_TOP,x,y,48,23,SWP_SHOWWINDOW|SWP_NOACTIVATE);
+            SetWindowPos(m_staticVolPct,HWND_TOP,x,y,m_px(48),m_px(23),SWP_SHOWWINDOW|SWP_NOACTIVATE);
     }
 
     void UpdateVolLabel() {

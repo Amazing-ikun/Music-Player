@@ -25,6 +25,8 @@
 #include "Marquee.h"
 #include "Theme.h"
 #include "WallpaperCrop.h"
+#include "UiDpi.h"
+#include "LyricLayout.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1944,7 +1946,40 @@ void TestAudioFinalClampAfterGain() {
 
 }  // namespace
 
+static void TestLyricLayout() {
+    using namespace Gdiplus;
+    GdiplusStartupInput input;
+    ULONG_PTR token{};
+    CHECK(GdiplusStartup(&token, &input, nullptr) == Ok);
+    if (!token) return;
+    {
+        Bitmap bitmap(8, 8, PixelFormat32bppPARGB);
+        Graphics graphics(&bitmap);
+        StringFormat format;
+        LyricLayout::Configure(graphics, format);
+        FontFamily family(L"Microsoft YaHei UI");
+        const FontFamily* face = family.GetLastStatus() == Ok ? &family : FontFamily::GenericSansSerif();
+        const std::wstring text = L"Testing a long line with different font weights (example)";
+        for (int dpi : {96, 120, 144, 168, 192}) {
+            UiDpi px(dpi);
+            CHECK(px.logical(px(780)) == 780);
+            Font normal(face, (REAL)px(22), FontStyleRegular, UnitPixel);
+            Font bold(face, (REAL)px(22), FontStyleBold, UnitPixel);
+            bool valid = true;
+            for (int width = px(240); width <= px(850); width += 3) {
+                float a = LyricLayout::MeasureTextHeight(graphics, text, normal, width, format);
+                float b = LyricLayout::MeasureTextHeight(graphics, text, bold, width, format);
+                float reserved = LyricLayout::MainHeight(graphics, text, normal, bold, width, format);
+                valid &= a > 0 && b > 0 && reserved == std::max(a, b);
+            }
+            CHECK(valid);
+        }
+    }
+    GdiplusShutdown(token);
+}
+
 int main() {
+    TestLyricLayout();
     TestParseColor();
     TestColorToHex();
     TestHotkeyEncoding();

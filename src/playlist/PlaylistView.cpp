@@ -121,8 +121,7 @@ bool PlaylistView::Create(HWND parent, HINSTANCE hInst) {
     ListView_SetExtendedListViewStyle(m_lv,
         LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT | LVS_EX_HEADERDRAGDROP);
 
-    HIMAGELIST himl = ImageList_Create(1, ROW_HEIGHT, ILC_COLOR32, 1, 1);
-    ListView_SetImageList(m_lv, himl, LVSIL_SMALL);
+
 
     m_header = ListView_GetHeader(m_lv);
     SetWindowSubclass(m_lv, &PlaylistView::LvProc, 1, (DWORD_PTR)this);
@@ -155,17 +154,23 @@ bool PlaylistView::Create(HWND parent, HINSTANCE hInst) {
 }
 
 void PlaylistView::SetFont(HFONT font) {
-    if (m_lv) SendMessageW(m_lv, WM_SETFONT, (WPARAM)font, TRUE);
+    if (!m_lv) return;
+    m_px = UiDpi::For(m_lv);
+    if (auto rows = ImageList_Create(1, m_px(ROW_HEIGHT), ILC_COLOR32, 1, 1)) {
+        auto previous = ListView_SetImageList(m_lv, rows, LVSIL_SMALL);
+        if (previous) ImageList_Destroy(previous);
+    }
+    SendMessageW(m_lv, WM_SETFONT, (WPARAM)font, TRUE);
 }
 
-int PlaylistView::ColumnMin(int column) {
-    return column >= 0 && column < COLUMN_COUNT ? COL_MIN[column] : 0;
+int PlaylistView::ColumnMin(int column) const {
+    return column >= 0 && column < COLUMN_COUNT ? m_px(COL_MIN[column]) : 0;
 }
 
 std::vector<int> PlaylistView::FlexColumns() const {
     std::vector<int> flex{1, 2};
     RECT rc{};
-    if (m_lv && GetClientRect(m_lv, &rc) && rc.right >= ALBUM_MIN_WIDTH)
+    if (m_lv && GetClientRect(m_lv, &rc) && rc.right >= m_px(ALBUM_MIN_WIDTH))
         flex.push_back(3);
     return flex;
 }
@@ -545,7 +550,7 @@ void PlaylistView::ScrollToPos(int pos) {
     const int targetRow = std::max(0, pos - minPos);
     const int deltaRows = targetRow - currentRow;
     if (deltaRows == 0) return;
-    int rowH = ROW_HEIGHT;
+    int rowH = m_px(ROW_HEIGHT);
     RECT item{};
     if (ListView_GetItemRect(m_lv, currentRow, &item, LVIR_BOUNDS) && item.bottom > item.top)
         rowH = item.bottom - item.top;
@@ -904,13 +909,13 @@ void PlaylistView::FitToClient() {
     RECT rc{};
     GetClientRect(m_lv, &rc);
     if (rc.right <= 0) return;
-    const bool showAlbum = rc.right >= ALBUM_MIN_WIDTH;
+    const bool showAlbum = rc.right >= m_px(ALBUM_MIN_WIDTH);
     const int usable = std::max(0, (int)rc.right - COL_BORDER_SLACK);
     const std::vector<int> flex = FlexColumns();
-    const int flexAvail = std::max(0, usable - COL_FIXED[0] - COL_FIXED[4]);
+    const int flexAvail = std::max(0, usable - m_px(COL_FIXED[0]) - m_px(COL_FIXED[4]));
     int widths[COLUMN_COUNT] = {};
-    widths[0] = COL_FIXED[0];
-    widths[4] = COL_FIXED[4];
+    widths[0] = m_px(COL_FIXED[0]);
+    widths[4] = m_px(COL_FIXED[4]);
     widths[3] = 0;
 
     int minSum = 0;
@@ -968,14 +973,14 @@ void PlaylistView::ApplyAnchoredWidth(int anchor, int desired) {
     if (!m_lv || m_applying) return;
     RECT rc{};
     GetClientRect(m_lv, &rc);
-    const bool showAlbum = rc.right >= ALBUM_MIN_WIDTH;
+    const bool showAlbum = rc.right >= m_px(ALBUM_MIN_WIDTH);
     const std::vector<int> flex = FlexColumns();
     if (std::find(flex.begin(), flex.end(), anchor) == flex.end()) {
         FitToClient();
         return;
     }
     const int usable = std::max(0, (int)rc.right - COL_BORDER_SLACK);
-    const int flexAvail = std::max(0, usable - COL_FIXED[0] - COL_FIXED[4]);
+    const int flexAvail = std::max(0, usable - m_px(COL_FIXED[0]) - m_px(COL_FIXED[4]));
     int minSum = 0;
     for (int c : flex) minSum += ColumnMin(c);
     if (flexAvail < minSum) {
@@ -986,8 +991,8 @@ void PlaylistView::ApplyAnchoredWidth(int anchor, int desired) {
     int widths[COLUMN_COUNT] = {};
     for (int i = 0; i < COLUMN_COUNT; ++i)
         widths[i] = (int)ListView_GetColumnWidth(m_lv, i);
-    widths[0] = COL_FIXED[0];
-    widths[4] = COL_FIXED[4];
+    widths[0] = m_px(COL_FIXED[0]);
+    widths[4] = m_px(COL_FIXED[4]);
     if (!showAlbum) widths[3] = 0;
     for (int c : flex)
         if (c != anchor) widths[c] = std::max(widths[c], ColumnMin(c));
@@ -1124,7 +1129,7 @@ LRESULT PlaylistView::HandleNotify(LPARAM lp) {
             RECT rc{};
             GetClientRect(m_lv, &rc);
             const int usable = std::max(0, (int)rc.right - COL_BORDER_SLACK);
-            const int flexAvail = std::max(0, usable - COL_FIXED[0] - COL_FIXED[4]);
+            const int flexAvail = std::max(0, usable - m_px(COL_FIXED[0]) - m_px(COL_FIXED[4]));
             int othersMin = 0;
             for (int c : flex) if (c != col) othersMin += ColumnMin(c);
             const int minW = ColumnMin(col);

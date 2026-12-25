@@ -21,6 +21,10 @@ struct DialogWindowSpec {
     void* context = nullptr;     // 写入 GWLP_USERDATA
 };
 
+// Call once after creating controls, before showing or entering the modal loop.
+void InitDialogDpi(HWND dialog, bool dynamicLayout = false, int contentHeight = 0);
+void MoveDialogControl(HWND child, int x, int y, int w, int h, BOOL repaint);
+
 HWND CreateDialogWindow(const DialogWindowSpec& spec);
 void UnregisterDialogClass(HINSTANCE hInst, const wchar_t* className);
 

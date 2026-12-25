@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #define UNICODE
 #define _UNICODE
+#include "UiDpi.h"
 #include "Dialogs.h"
 #include "DialogHost.h"
 #include "DialogUi.h"
@@ -178,23 +179,26 @@ static std::vector<HWND> RangeRadios(StatsDlgCtx* c) {
 
 static void LayoutStatsControls(StatsDlgCtx* c, int clientW, int clientH) {
     if (!c || !c->hDlg) return;
+    auto px = UiDpi::For(c->hDlg);
+    clientW = px.logical(clientW);
+    clientH = px.logical(clientH);
     const int margin = 24;
     // 顶栏位置固定; 分组列表按高度比例分配
-    MoveWindow(c->hTitle, margin, 14, std::max(100, clientW - margin * 2), 30, TRUE);
-    MoveWindow(c->hSubTitle, margin, 46, std::max(100, clientW - margin * 2), 20, TRUE);
+    MoveDialogControl(c->hTitle, margin, 14, std::max(100, clientW - margin * 2), 30, TRUE);
+    MoveDialogControl(c->hSubTitle, margin, 46, std::max(100, clientW - margin * 2), 20, TRUE);
 
     int filterY = 92;
-    if (c->hRadioAll) MoveWindow(c->hRadioAll, margin, filterY, 74, 28, TRUE);
-    if (c->hRadio7) MoveWindow(c->hRadio7, margin + 80, filterY, 74, 28, TRUE);
-    if (c->hRadio30) MoveWindow(c->hRadio30, margin + 160, filterY, 82, 28, TRUE);
-    if (c->hRadioCustom) MoveWindow(c->hRadioCustom, margin + 248, filterY, 96, 28, TRUE);
+    if (c->hRadioAll) MoveDialogControl(c->hRadioAll, margin, filterY, 74, 28, TRUE);
+    if (c->hRadio7) MoveDialogControl(c->hRadio7, margin + 80, filterY, 74, 28, TRUE);
+    if (c->hRadio30) MoveDialogControl(c->hRadio30, margin + 160, filterY, 82, 28, TRUE);
+    if (c->hRadioCustom) MoveDialogControl(c->hRadioCustom, margin + 248, filterY, 96, 28, TRUE);
 
     int dateY = filterY + 40;
-    if (c->hLabelStart) MoveWindow(c->hLabelStart, margin, dateY + 4, 40, 20, TRUE);
-    if (c->hDtpStart) MoveWindow(c->hDtpStart, margin + 44, dateY, 138, 28, TRUE);
-    if (c->hLabelEnd) MoveWindow(c->hLabelEnd, margin + 198, dateY + 4, 40, 20, TRUE);
-    if (c->hDtpEnd) MoveWindow(c->hDtpEnd, margin + 242, dateY, 138, 28, TRUE);
-    if (c->hRefresh) MoveWindow(c->hRefresh, clientW - margin - 96, dateY - 2, 96, 32, TRUE);
+    if (c->hLabelStart) MoveDialogControl(c->hLabelStart, margin, dateY + 4, 40, 20, TRUE);
+    if (c->hDtpStart) MoveDialogControl(c->hDtpStart, margin + 44, dateY, 138, 28, TRUE);
+    if (c->hLabelEnd) MoveDialogControl(c->hLabelEnd, margin + 198, dateY + 4, 40, 20, TRUE);
+    if (c->hDtpEnd) MoveDialogControl(c->hDtpEnd, margin + 242, dateY, 138, 28, TRUE);
+    if (c->hRefresh) MoveDialogControl(c->hRefresh, clientW - margin - 96, dateY - 2, 96, 32, TRUE);
 
     int listTop = 218;
     int btnH = 34;
@@ -209,46 +213,40 @@ static void LayoutStatsControls(StatsDlgCtx* c, int clientW, int clientH) {
 
     int listW = std::max(200, clientW - margin * 2);
     int y = listTop;
-    if (c->hLabelDay) MoveWindow(c->hLabelDay, margin, y, listW, labelH, TRUE);
+    if (c->hLabelDay) MoveDialogControl(c->hLabelDay, margin, y, listW, labelH, TRUE);
     y += labelH;
-    if (c->hDayList) MoveWindow(c->hDayList, margin, y, listW, hDay, TRUE);
+    if (c->hDayList) MoveDialogControl(c->hDayList, margin, y, listW, hDay, TRUE);
     y += hDay + gap;
-    if (c->hLabelWeek) MoveWindow(c->hLabelWeek, margin, y, listW, labelH, TRUE);
+    if (c->hLabelWeek) MoveDialogControl(c->hLabelWeek, margin, y, listW, labelH, TRUE);
     y += labelH;
-    if (c->hWeekList) MoveWindow(c->hWeekList, margin, y, listW, hWeek, TRUE);
+    if (c->hWeekList) MoveDialogControl(c->hWeekList, margin, y, listW, hWeek, TRUE);
     y += hWeek + gap;
-    if (c->hLabelPlay) MoveWindow(c->hLabelPlay, margin, y, listW, labelH, TRUE);
+    if (c->hLabelPlay) MoveDialogControl(c->hLabelPlay, margin, y, listW, labelH, TRUE);
     y += labelH;
-    if (c->hPlayCountList) MoveWindow(c->hPlayCountList, margin, y, listW, hPlay, TRUE);
+    if (c->hPlayCountList) MoveDialogControl(c->hPlayCountList, margin, y, listW, hPlay, TRUE);
 
     int closeW = 96, exportW = 124;
-    if (c->hClose) MoveWindow(c->hClose, clientW - margin - closeW, btnY, closeW, btnH, TRUE);
-    if (c->hExport) MoveWindow(c->hExport, clientW - margin - closeW - 12 - exportW, btnY, exportW, btnH, TRUE);
+    if (c->hClose) MoveDialogControl(c->hClose, clientW - margin - closeW, btnY, closeW, btnH, TRUE);
+    if (c->hExport) MoveDialogControl(c->hExport, clientW - margin - closeW - 12 - exportW, btnY, exportW, btnH, TRUE);
 
     // 总计行位于标题下方
-    if (c->hLabelTotal) MoveWindow(c->hLabelTotal, margin, 180, 60, 28, TRUE);
-    if (c->hTotalText) MoveWindow(c->hTotalText, margin + 64, 176, std::max(120, clientW - margin * 2 - 64), 34, TRUE);
+    if (c->hLabelTotal) MoveDialogControl(c->hLabelTotal, margin, 180, 60, 28, TRUE);
+    if (c->hTotalText) MoveDialogControl(c->hTotalText, margin + 64, 176, std::max(120, clientW - margin * 2 - 64), 34, TRUE);
 
     // 列表列宽自适应
-    if (c->hDayList && listW > 220) {
-        int c0 = listW * 36 / 100, c1 = listW * 22 / 100;
-        ListView_SetColumnWidth(c->hDayList, 0, c0);
-        ListView_SetColumnWidth(c->hDayList, 1, c1);
-        ListView_SetColumnWidth(c->hDayList, 2, listW - c0 - c1);
-    }
-    if (c->hWeekList && listW > 220) {
-        int c0 = listW * 22 / 100, c1 = listW * 44 / 100;
-        ListView_SetColumnWidth(c->hWeekList, 0, c0);
-        ListView_SetColumnWidth(c->hWeekList, 1, c1);
-        ListView_SetColumnWidth(c->hWeekList, 2, listW - c0 - c1);
-    }
-    if (c->hPlayCountList && listW > 220) {
-        int c0 = std::max(44, listW * 8 / 100);
-        int c2 = std::max(64, listW * 14 / 100);
-        ListView_SetColumnWidth(c->hPlayCountList, 0, c0);
-        ListView_SetColumnWidth(c->hPlayCountList, 1, listW - c0 - c2);
-        ListView_SetColumnWidth(c->hPlayCountList, 2, c2);
-    }
+    // Round column boundaries only once. Three independently rounded widths
+    // can exceed the client by a pixel and trigger a horizontal scrollbar.
+    auto fitColumns = [](HWND list, int first, int second) {
+        RECT rc{};
+        if (!list || !GetClientRect(list, &rc) || rc.right <= second) return;
+        ListView_SetColumnWidth(list, 0, first);
+        ListView_SetColumnWidth(list, 1, second-first);
+        ListView_SetColumnWidth(list, 2, rc.right-second);
+    };
+    fitColumns(c->hDayList, px(listW*36/100), px(listW*58/100));
+    fitColumns(c->hWeekList, px(listW*22/100), px(listW*66/100));
+    fitColumns(c->hPlayCountList, px(std::max(44, listW*8/100)),
+               px(listW - std::max(64, listW*14/100)));
 }
 
 static void RefreshStatsDisplay(StatsDlgCtx* ctx) {
@@ -388,8 +386,9 @@ static LRESULT CALLBACK ExportStatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARA
         const auto& p = Theme::Current();
         RECT cr{};
         GetClientRect(hDlg, &cr);
+        const auto px = UiDpi::For(hDlg);
         HBRUSH br = CreateSolidBrush(p.divider);
-        RECT l1{24, 70, cr.right - 24, 71};
+        RECT l1{px(24), px(70), cr.right - px(24), px(71)};
         FillRect(dc, &l1, br);
         DeleteObject(br);
         EndPaint(hDlg, &ps);
@@ -538,6 +537,7 @@ static void ShowExportStatsDialog(HINSTANCE hInst, StatsDlgCtx* statsCtx) {
                                           DialogUi::KindPush, ctx->font);
 
     HWND hOwner = GetWindow(statsCtx->hDlg, GW_OWNER);
+    InitDialogDpi(hDlg);
     RunModalDialog(hDlg, statsCtx->hDlg, hOwner);
 
     if (ctx->result == 1) {
@@ -554,10 +554,10 @@ static LRESULT CALLBACK StatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) 
     auto* c = (StatsDlgCtx*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
     if (msg == WM_GETMINMAXINFO) {
         MINMAXINFO* mmi = (MINMAXINFO*)lp;
-        mmi->ptMinTrackSize.x = 680;
-        mmi->ptMinTrackSize.y = 500;
-        mmi->ptMaxTrackSize.x = 1400;
-        mmi->ptMaxTrackSize.y = 1200;
+        mmi->ptMinTrackSize.x = UiDpi::For(hDlg)(680);
+        mmi->ptMinTrackSize.y = UiDpi::For(hDlg)(500);
+        mmi->ptMaxTrackSize.x = UiDpi::For(hDlg)(1400);
+        mmi->ptMaxTrackSize.y = UiDpi::For(hDlg)(1200);
         return 0;
     }
     if (msg == WM_SIZE && wp != SIZE_MINIMIZED && c) {
@@ -575,9 +575,10 @@ static LRESULT CALLBACK StatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) 
         const auto& p = Theme::Current();
         RECT cr{};
         GetClientRect(hDlg, &cr);
+        const auto px = UiDpi::For(hDlg);
         HBRUSH br = CreateSolidBrush(p.divider);
-        RECT l1{24, 78, cr.right - 24, 79};
-        RECT l2{24, 168, cr.right - 24, 169};
+        RECT l1{px(24), px(78), cr.right - px(24), px(79)};
+        RECT l2{px(24), px(168), cr.right - px(24), px(169)};
         FillRect(dc, &l1, br);
         FillRect(dc, &l2, br);
         DeleteObject(br);
@@ -851,6 +852,7 @@ void ShowStatsWindow(HINSTANCE hInst, HWND owner, const StatsData& data) {
 
     RECT cr{};
     GetClientRect(hDlg, &cr);
+    InitDialogDpi(hDlg, true);
     LayoutStatsControls(ctx, cr.right, cr.bottom);
     ShowWindow(hDlg, SW_SHOWNA);
 }

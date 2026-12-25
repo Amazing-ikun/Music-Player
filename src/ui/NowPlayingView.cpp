@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 #define UNICODE
 #define _UNICODE
+#include "UiDpi.h"
+#include "LyricLayout.h"
 #include "NowPlayingView.h"
 
 #include <windows.h>
@@ -9,6 +11,7 @@
 #include <cmath>
 #include <cwctype>
 #include <cstdio>
+#include <new>
 #include <vector>
 
 namespace {
@@ -58,15 +61,6 @@ void AddRoundRect(GP::GraphicsPath& path, float x, float y, float w, float h, fl
 
 const wchar_t* UiFontFamily() {
     return L"Microsoft YaHei UI";
-}
-
-float MeasureTextHeight(GP::Graphics& g, const std::wstring& text, const GP::Font& font,
-                        float width, const GP::StringFormat& fmt) {
-    if (text.empty()) return 0.0f;
-    GP::RectF layout(0.0f, 0.0f, std::max(1.0f, width), 10000.0f);
-    GP::RectF out(0.0f, 0.0f, 0.0f, 0.0f);
-    g.MeasureString(text.c_str(), (INT)text.size(), &font, layout, &fmt, &out);
-    return out.Height;
 }
 
 std::wstring Ellipsize(const std::wstring& s, size_t maxChars) {
@@ -146,6 +140,9 @@ struct NowPlayingView::Impl {
     std::vector<unsigned char> centerPixels;    // 预合成的中心封面圆片 BGRA(预乘)
     int centerSize = 0;
     std::unique_ptr<GP::Bitmap> backgroundBmp;  // 最长边 <= 1600 的暗化背景
+    // Trade the cover background cache for the already scaled
+    // backdrop under the lyrics. Only one of the two persists between paints.
+    std::unique_ptr<DWORD[]> lyricBackdrop;
     // 底栏背景缓存 (DIB, 供各子控件 BitBlt 快速绘制)
     HBITMAP barBmp = nullptr;
     HDC barDC = nullptr;
@@ -193,6 +190,8 @@ struct NowPlayingView::Impl {
     int currentUnit = -1;
     std::wstring emptyText = L"暂无歌词";
     bool lyricsDirty = true;
+    bool lyricPaintDirty = false; // Cached geometry is valid; only repaint the viewport.
+    bool scrollPending = false;
     float contentHeight = 0.0f;
     float scroll = 0.0f;
     float scrollTarget = 0.0f;
@@ -229,13 +228,15 @@ struct NowPlayingView::Impl {
     HGDIOBJ staticOld = nullptr, frameOld = nullptr;
     void* staticBits = nullptr;
     void* frameBits = nullptr;
-    int bufW = 0, bufH = 0;
+    int bufW = 0, bufH = 0, frameW = 0;
     bool staticDirty = true;
 
     // ========================================================
     // Resource management
     // ========================================================
     void FreeBuffers() {
+        lyricBackdrop.reset();
+        scrollPending = false;
         if (staticDC) {
             if (staticOld) SelectObject(staticDC, staticOld);
             DeleteDC(staticDC);
@@ -252,7 +253,7 @@ struct NowPlayingView::Impl {
         if (frameBmp) { DeleteObject(frameBmp); frameBmp = nullptr; }
         staticBits = nullptr;
         frameBits = nullptr;
-        bufW = bufH = 0;
+        bufW = bufH = frameW = 0;
         staticDirty = true;
     }
 
@@ -270,6 +271,7 @@ struct NowPlayingView::Impl {
     }
 
     void FreeImages() {
+        lyricBackdrop.reset();
         origCover.reset();
         centerPixels.clear();
         centerSize = 0;
@@ -289,7 +291,10 @@ struct NowPlayingView::Impl {
 
     void EnsureBuffers() {
         if (width <= 0 || height <= 0) return;
-        if (staticDC && frameDC && bufW == width && bufH == height) return;
+        // Only the disc and needle need a second surface. Lyrics are static
+        // between scroll ticks and can be copied straight to the window.
+        const int animatedWidth = fullLayout ? std::clamp((int)animRect.right, 1, width) : 1;
+        if (staticDC && frameDC && bufW == width && bufH == height && frameW == animatedWidth) return;
         FreeBuffers();
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -299,6 +304,8 @@ struct NowPlayingView::Impl {
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
         staticBmp = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &staticBits, nullptr, 0);
+        frameW = animatedWidth;
+        bmi.bmiHeader.biWidth = frameW;
         frameBmp = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &frameBits, nullptr, 0);
         if (!staticBmp || !frameBmp) { FreeBuffers(); return; }
         staticDC = CreateCompatibleDC(nullptr);
@@ -330,11 +337,10 @@ struct NowPlayingView::Impl {
         bool needPaint = viewVisible && hostVisible && width > 0 && height > 0;
         bool anim = fullLayout &&
                     (rotating || std::fabs(needleAngle - needleTarget) > 0.05);
-        bool need = needPaint && (anim || scrollAnimating || followPaused || resizeBgPending);
+        bool need = needPaint && (anim || scrollAnimating || scrollPending || followPaused || resizeBgPending);
         if (need && !timerOn) {
             lastTick = GetTickCount64();
-            SetTimer(hwnd, kAnimTimer, kFrameMs, nullptr);
-            timerOn = true;
+            timerOn = SetTimer(hwnd, kAnimTimer, kFrameMs, nullptr) != 0;
         } else if (!need && timerOn) {
             StopTimer();
         }
@@ -367,6 +373,10 @@ struct NowPlayingView::Impl {
             InvalidateRect(hwnd, &r, FALSE);
         }
 
+        if (scrollPending) {
+            scrollPending = false;
+            InvalidateLyrics();
+        }
         if (scrollAnimating) {
             float diff = scrollTarget - scroll;
             if (std::fabs(diff) < 0.4f) {
@@ -376,10 +386,7 @@ struct NowPlayingView::Impl {
                 float factor = (float)std::min(1.0, dt * 12.0);
                 scroll += diff * factor;
             }
-            lyricsDirty = true;
-            staticDirty = true;
-            RECT r = lyricsRect;
-            InvalidateRect(hwnd, &r, FALSE);
+            InvalidateLyrics();
         }
 
         if (followPaused && now >= followPausedUntil) {
@@ -387,12 +394,6 @@ struct NowPlayingView::Impl {
             if (synced) {
                 scrollTarget = ComputeScrollTarget(currentUnit);
                 scrollAnimating = std::fabs(scrollTarget - scroll) > 0.4f;
-                if (scrollAnimating) {
-                    lyricsDirty = true;
-                    staticDirty = true;
-                    RECT r = lyricsRect;
-                    InvalidateRect(hwnd, &r, FALSE);
-                }
             }
         }
 
@@ -411,18 +412,21 @@ struct NowPlayingView::Impl {
     // ========================================================
     // Geometry / layout
     // ========================================================
+    UiDpi px{96};
     void RecalcLayout() {
         if (width <= 0 || height <= 0) return;
         bool wasFull = fullLayout;
         // fullLayout 由宿主根据主窗口客户区阈值设置; 此处仅按尺寸计算几何
+        px = UiDpi::For(hwnd);
+        const int logicalW = px.logical(width), logicalH = px.logical(height);
         backRect = {24, 18, 24 + 92, 18 + 34};
         constexpr int kTransBtnW = 128;
-        transRect = {width - 24 - kTransBtnW, 18, width - 24, 18 + 34};
+        transRect = {logicalW - 24 - kTransBtnW, 18, logicalW - 24, 18 + 34};
         if (fullLayout) {
-            int leftW = std::max(300, (int)(width * 0.46f));
-            if (leftW > width - 300) leftW = std::max(260, width - 300);
+            int leftW = std::max(300, (int)(logicalW * 0.46f));
+            if (leftW > logicalW - 300) leftW = std::max(260, logicalW - 300);
             int topMargin = 36, bottomMargin = 24;
-            int availH = std::max(120, height - topMargin - bottomMargin);
+            int availH = std::max(120, logicalH - topMargin - bottomMargin);
             int D = std::min(leftW - 100, availH);
             D = std::max(150, D);
             D = std::min(D, 620);
@@ -440,15 +444,15 @@ struct NowPlayingView::Impl {
                                (LONG)(px + arm + margin), (LONG)(py + arm + margin)};
             UnionRect(&animRect, &recordRect, &needleRect);
             int rightX = leftW + 16;
-            int rightW = width - rightX - 32;
-            if (rightW < 220) { rightX = leftW + 8; rightW = width - rightX - 16; }
+            int rightW = logicalW - rightX - 32;
+            if (rightW < 220) { rightX = leftW + 8; rightW = logicalW - rightX - 16; }
             // 右上角“显示/隐藏歌词译文”按钮与标题同排, 标题/歌手右侧避让按钮
             int rightEdge = rightX + rightW;
             if (transRect.left - 16 < rightEdge) rightEdge = std::max(rightX, (int)transRect.left - 16);
             titleRect = {rightX, 38, rightEdge, 38 + 38};
             artistRect = {rightX, 78, rightEdge, 78 + 26};
             int ly = 118;
-            lyricsRect = {rightX, ly, width - 32, height - 24};
+            lyricsRect = {rightX, ly, logicalW - 32, logicalH - 24};
             if (lyricsRect.bottom < lyricsRect.top + 40) lyricsRect.bottom = lyricsRect.top + 40;
         } else {
             recordRect = {0, 0, 0, 0};
@@ -456,11 +460,16 @@ struct NowPlayingView::Impl {
             recR = 0.0f;
             titleRect = {0, 0, 0, 0};
             artistRect = {0, 0, 0, 0};
-            int lx = width < 620 ? 18 : 32;
+            int lx = logicalW < 620 ? 18 : 32;
             int ly = backRect.bottom + 16;
-            lyricsRect = {lx, ly, width - lx, height - 16};
+            lyricsRect = {lx, ly, logicalW - lx, logicalH - 16};
             if (lyricsRect.bottom < lyricsRect.top + 30) lyricsRect.bottom = lyricsRect.top + 30;
         }
+        for (RECT* r : {&backRect, &transRect, &recordRect, &animRect,
+                        &titleRect, &artistRect, &lyricsRect}) *r = px.rect(*r);
+        recCx *= px.value / 96.f;
+        recCy *= px.value / 96.f;
+        recR *= px.value / 96.f;
         int wantRecord = fullLayout ? std::clamp((int)std::ceil(recR * 0.76f), 32, 512) : 0;
         if (wantRecord != recordTargetSize) {
             recordTargetSize = wantRecord;
@@ -481,11 +490,11 @@ struct NowPlayingView::Impl {
     }
 
     float LyricTextLeft() const {
-        return (float)lyricsRect.left + (fullLayout ? 18.0f : 14.0f);
+        return (float)lyricsRect.left + px(fullLayout ? 18 : 14);
     }
     float LyricTextWidth() const {
         float l = LyricTextLeft();
-        return std::max(40.0f, (float)lyricsRect.right - 12.0f - l);
+        return std::max(40.0f, (float)lyricsRect.right - px(12) - l);
     }
     float LyricViewportHeight() const {
         return std::max(1.0f, (float)(lyricsRect.bottom - lyricsRect.top));
@@ -500,30 +509,29 @@ struct NowPlayingView::Impl {
         if (units.empty()) { contentHeight = 0.0f; return; }
         if (!EnsureGdiplus()) return;
         float width = LyricTextWidth();
-        int mainPx = fullLayout ? 22 : 20;
-        int transPx = fullLayout ? 15 : 14;
+        int mainPx = px(fullLayout ? 22 : 20);
+        int transPx = px(fullLayout ? 15 : 14);
         GP::Bitmap tmp(8, 8, PixelFormat32bppPARGB);
         GP::Graphics g(&tmp);
         GP::FontFamily family(UiFontFamily());
         GP::Font mainFont(&family, (GP::REAL)mainPx, GP::FontStyleRegular, GP::UnitPixel);
+        GP::Font activeFont(&family, (GP::REAL)mainPx, GP::FontStyleBold, GP::UnitPixel);
         GP::Font transFont(&family, (GP::REAL)transPx, GP::FontStyleRegular, GP::UnitPixel);
         GP::StringFormat fmt;
-        fmt.SetAlignment(GP::StringAlignmentNear);
-        fmt.SetLineAlignment(GP::StringAlignmentNear);
-        fmt.SetTrimming(GP::StringTrimmingNone);
-        fmt.SetFormatFlags(GP::StringFormatFlagsNoClip);
+        LyricLayout::Configure(g, fmt);
 
         float y = 8.0f;
         for (auto& u : units) {
             std::wstring shown = u.text.empty() ? L"···" : u.text;
-            float mh = MeasureTextHeight(g, shown, mainFont, width, fmt);
+            // Reserve both weights so changing the active line cannot shift the list.
+            float mh = LyricLayout::MainHeight(g, shown, mainFont, activeFont, width, fmt);
             float th = 0.0f;
             if (showTranslation && !u.translation.empty())
-                th = MeasureTextHeight(g, u.translation, transFont, width, fmt);
+                th = LyricLayout::MeasureTextHeight(g, u.translation, transFont, width, fmt);
             u.top = y;
             u.mainH = mh;
             u.transH = th;
-            u.height = mh + (th > 0.0f ? (5.0f + th) : 0.0f) + 18.0f;
+            u.height = mh + (th > 0.0f ? (px(5) + th) : 0.0f) + px(18);
             y += u.height;
         }
         contentHeight = y + 10.0f;
@@ -885,7 +893,7 @@ struct NowPlayingView::Impl {
         GP::Pen pen(border, 1.0f);
         g.DrawPath(&pen, &path);
         GP::FontFamily family(UiFontFamily());
-        GP::Font font(&family, 14.0f, GP::FontStyleRegular, GP::UnitPixel);
+        GP::Font font(&family, (float)px(14), GP::FontStyleRegular, GP::UnitPixel);
         GP::StringFormat fmt;
         fmt.SetAlignment(GP::StringAlignmentCenter);
         fmt.SetLineAlignment(GP::StringAlignmentCenter);
@@ -907,8 +915,8 @@ struct NowPlayingView::Impl {
     void DrawTitleAndArtist(GP::Graphics& g, bool hc) {
         if (titleRect.right <= titleRect.left) return;
         GP::FontFamily family(UiFontFamily());
-        GP::Font titleFont(&family, 28.0f, GP::FontStyleBold, GP::UnitPixel);
-        GP::Font artistFont(&family, 15.0f, GP::FontStyleRegular, GP::UnitPixel);
+        GP::Font titleFont(&family, (float)px(28), GP::FontStyleBold, GP::UnitPixel);
+        GP::Font artistFont(&family, (float)px(15), GP::FontStyleRegular, GP::UnitPixel);
         GP::StringFormat fmt;
         fmt.SetAlignment(GP::StringAlignmentNear);
         fmt.SetLineAlignment(GP::StringAlignmentCenter);
@@ -941,21 +949,17 @@ struct NowPlayingView::Impl {
         g.SetClip(GP::RectF((GP::REAL)lyricsRect.left, (GP::REAL)lyricsRect.top,
                             (GP::REAL)(lyricsRect.right - lyricsRect.left),
                             (GP::REAL)(lyricsRect.bottom - lyricsRect.top)));
-        g.SetTextRenderingHint(GP::TextRenderingHintAntiAliasGridFit);
         GP::FontFamily family(UiFontFamily());
-        int mainPx = fullLayout ? 22 : 20;
-        int transPx = fullLayout ? 15 : 14;
+        int mainPx = px(fullLayout ? 22 : 20);
+        int transPx = px(fullLayout ? 15 : 14);
         GP::Font mainFont(&family, (GP::REAL)mainPx, GP::FontStyleRegular, GP::UnitPixel);
         GP::Font activeFont(&family, (GP::REAL)mainPx, GP::FontStyleBold, GP::UnitPixel);
         GP::Font transFont(&family, (GP::REAL)transPx, GP::FontStyleRegular, GP::UnitPixel);
         GP::StringFormat fmt;
-        fmt.SetAlignment(GP::StringAlignmentNear);
-        fmt.SetLineAlignment(GP::StringAlignmentNear);
-        fmt.SetTrimming(GP::StringTrimmingNone);
-        fmt.SetFormatFlags(GP::StringFormatFlagsNoClip);
+        LyricLayout::Configure(g, fmt);
 
         if (units.empty()) {
-            GP::Font emptyFont(&family, 18.0f, GP::FontStyleRegular, GP::UnitPixel);
+            GP::Font emptyFont(&family, (float)px(18), GP::FontStyleRegular, GP::UnitPixel);
             GP::StringFormat center;
             center.SetAlignment(GP::StringAlignmentCenter);
             center.SetLineAlignment(GP::StringAlignmentCenter);
@@ -976,32 +980,32 @@ struct NowPlayingView::Impl {
         float viewBottom = (float)lyricsRect.bottom;
         for (int i = 0; i < (int)units.size(); ++i) {
             const Unit& u = units[i];
-            float y = viewTop + u.top - scroll;
+            float y = std::round(viewTop + u.top - scroll);
             if (y + u.height < viewTop - 8.0f) continue;
             if (y > viewBottom + 8.0f) break;
             bool active = synced && i == currentUnit;
             if (active && !hc) {
                 GP::SolidBrush glow(GP::Color(26, 255, 255, 255));
-                g.FillRectangle(&glow, (GP::REAL)lyricsRect.left + 2.0f, (GP::REAL)y + 4.0f,
+                g.FillRectangle(&glow, (GP::REAL)lyricsRect.left + 2.0f, (GP::REAL)y + px(4),
                                 (GP::REAL)(lyricsRect.right - lyricsRect.left) - 4.0f,
-                                u.height - 10.0f);
+                                u.height - px(10));
                 GP::SolidBrush accent(ToColor(accentColor));
-                g.FillRectangle(&accent, (GP::REAL)lyricsRect.left + 2.0f, (GP::REAL)y + 8.0f,
-                                3.0f, std::max(8.0f, u.height - 22.0f));
+                g.FillRectangle(&accent, (GP::REAL)lyricsRect.left + 2.0f, (GP::REAL)y + px(8),
+                                3.0f, std::max(8.0f, u.height - px(22)));
             }
             std::wstring shown = u.text.empty() ? L"···" : u.text;
             GP::SolidBrush mainBrush(
                 hc ? ToColor(GetSysColor(active ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT))
                    : (active ? GP::Color(255, 250, 252, 255) : GP::Color(218, 176, 187, 204)));
             g.DrawString(shown.c_str(), (INT)shown.size(), active ? &activeFont : &mainFont,
-                         GP::RectF(textX, y, textW, u.height + 16.0f), &fmt, &mainBrush);
+                         GP::RectF(textX, y, textW, u.mainH), &fmt, &mainBrush);
             if (showTranslation && !u.translation.empty()) {
-                float ty = y + u.mainH + 3.0f;
+                float ty = y + u.mainH + px(5);
                 GP::SolidBrush transBrush(
                     hc ? ToColor(GetSysColor(COLOR_WINDOWTEXT))
                        : (active ? GP::Color(255, 214, 224, 240) : GP::Color(180, 138, 150, 168)));
                 g.DrawString(u.translation.c_str(), (INT)u.translation.size(), &transFont,
-                             GP::RectF(textX, ty, textW, 120.0f), &fmt, &transBrush);
+                             GP::RectF(textX, ty, textW, u.transH), &fmt, &transBrush);
             }
         }
 
@@ -1023,30 +1027,61 @@ struct NowPlayingView::Impl {
         g.Restore(saved);
     }
 
+    void InvalidateLyrics() {
+        lyricPaintDirty = true;
+        if (hwnd) InvalidateRect(hwnd, &lyricsRect, FALSE);
+    }
+
+    void CopyLyricBackdrop(bool restore) {
+        GdiFlush();
+        const int stride = lyricsRect.right - lyricsRect.left;
+        auto* cached = lyricBackdrop.get();
+        for (int y = lyricsRect.top; y < lyricsRect.bottom; ++y) {
+            auto* row = static_cast<DWORD*>(staticBits) + size_t(y) * width + lyricsRect.left;
+            if (restore) std::copy_n(cached, stride, row);
+            else std::copy_n(row, stride, cached);
+            cached += stride;
+        }
+    }
+
     void BuildStatic() {
-        staticDirty = false;
         bool hc = IsHighContrast();
         if (!EnsureGdiplus()) return;
+        const bool lyricsOnly = !staticDirty;
+        staticDirty = lyricPaintDirty = false;
+        if (!lyricsOnly) lyricBackdrop.reset();
+        const bool restore = lyricBackdrop && !hc && hasCover && !bgDirty;
+        if (restore) CopyLyricBackdrop(true);
         GP::Graphics g(staticDC);
+        // Keep the full background transform so gradients and covers stay aligned.
+        if (lyricsOnly) {
+            g.SetClip(GP::Rect(lyricsRect.left, lyricsRect.top,
+                               lyricsRect.right - lyricsRect.left, lyricsRect.bottom - lyricsRect.top));
+        }
         g.SetSmoothingMode(GP::SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(GP::PixelOffsetModeHighQuality);
         g.SetInterpolationMode(GP::InterpolationModeHighQualityBicubic);
         g.SetTextRenderingHint(GP::TextRenderingHintAntiAliasGridFit);
 
         // 背景
+        if (restore) {
+            DrawLyrics(g, hc);
+            return;
+        }
         if (hc) {
             GP::SolidBrush bg(ToColor(GetSysColor(COLOR_WINDOW)));
             g.FillRectangle(&bg, 0.0f, 0.0f, (GP::REAL)width, (GP::REAL)height);
         } else if (hasCover) {
+            // Transparent artwork and filtered bitmap edges must never blend
+            // over a previous frame's text or decorations.
+            GP::SolidBrush base(GP::Color(255, 18, 20, 27));
+            g.FillRectangle(&base, 0, 0, width, height);
             if (bgDirty || !backgroundBmp) GenerateBackground();
             if (backgroundBmp) {
                 if (bgW > 0 && bgH > 0 && (bgW != width || bgH != height))
                     g.DrawImage(backgroundBmp.get(), GP::RectF(0, 0, (GP::REAL)width, (GP::REAL)height));
                 else
                     g.DrawImage(backgroundBmp.get(), 0, 0);
-            } else {
-                GP::SolidBrush bg(GP::Color(255, 18, 20, 27));
-                g.FillRectangle(&bg, 0.0f, 0.0f, (GP::REAL)width, (GP::REAL)height);
             }
         } else {
             GP::LinearGradientBrush bg(
@@ -1055,10 +1090,27 @@ struct NowPlayingView::Impl {
             g.FillRectangle(&bg, 0.0f, 0.0f, (GP::REAL)width, (GP::REAL)height);
         }
 
-        if (fullLayout && recR > 0.0f) DrawVinylDisc(g);
-        DrawBackButton(g, hc);
-        DrawTranslateButton(g, hc);
-        if (fullLayout) DrawTitleAndArtist(g, hc);
+        if (!lyricsOnly && !hc && hasCover && backgroundBmp && !resizeBgPending &&
+            lyricsRect.right <= width &&
+            lyricsRect.bottom <= height && lyricsRect.left >= 0 && lyricsRect.top >= 0 &&
+            !IsRectEmpty(&lyricsRect)) {
+            size_t pixels = size_t(lyricsRect.right - lyricsRect.left) *
+                            (lyricsRect.bottom - lyricsRect.top);
+            if (pixels <= 1600u * 1600u) {
+                g.Flush(GP::FlushIntentionSync);
+                lyricBackdrop.reset(new (std::nothrow) DWORD[pixels]);
+                if (lyricBackdrop) {
+                    CopyLyricBackdrop(false);
+                    backgroundBmp.reset();
+                }
+            }
+        }
+        if (!lyricsOnly) {
+            if (fullLayout && recR > 0.0f) DrawVinylDisc(g);
+            DrawBackButton(g, hc);
+            DrawTranslateButton(g, hc);
+            if (fullLayout) DrawTitleAndArtist(g, hc);
+        }
         DrawLyrics(g, hc);
     }
 
@@ -1124,14 +1176,19 @@ struct NowPlayingView::Impl {
         if (width <= 0 || height <= 0) return;
         EnsureBuffers();
         if (!staticDC || !frameDC) return;
-        if (staticDirty) BuildStatic();
+        if (staticDirty || lyricPaintDirty) BuildStatic();
         RECT dirty = paintRc;
         RECT client{0, 0, width, height};
         IntersectRect(&dirty, &dirty, &client);
         if (IsRectEmpty(&dirty)) return;
 
-        int w = dirty.right - dirty.left;
         int h = dirty.bottom - dirty.top;
+        const int split = fullLayout ? std::max((int)dirty.left, frameW) : (int)dirty.left;
+        if (dirty.right > split) {
+            BitBlt(hdc, split, dirty.top, dirty.right - split, h, staticDC, split, dirty.top, SRCCOPY);
+            dirty.right = split;
+        }
+        int w = dirty.right - dirty.left;
         if (w <= 0 || h <= 0) return;
         BitBlt(frameDC, dirty.left, dirty.top, w, h, staticDC, dirty.left, dirty.top, SRCCOPY);
 
@@ -1139,9 +1196,9 @@ struct NowPlayingView::Impl {
             int want = recordTargetSize > 0 ? recordTargetSize : 32;
             if (recordDirty || centerSize != want)
                 BuildRecord(want);
-            BlitRotatedCenter(reinterpret_cast<BYTE*>(frameBits), width, height);
+            BlitRotatedCenter(reinterpret_cast<BYTE*>(frameBits), frameW, height);
             if (EnsureGdiplus()) {
-                GP::Bitmap surface(width, height, width * 4, PixelFormat32bppPARGB,
+                GP::Bitmap surface(frameW, height, frameW * 4, PixelFormat32bppPARGB,
                                    reinterpret_cast<BYTE*>(frameBits));
                 GP::Graphics gf(&surface);
                 gf.SetClip(GP::RectF((GP::REAL)dirty.left, (GP::REAL)dirty.top,
@@ -1182,15 +1239,20 @@ struct NowPlayingView::Impl {
         EnsureTimer();
     }
 
-    void ManualScrollBy(float delta) {
+    void ManualScrollTo(float position) {
+        const float next = std::clamp(position, 0.0f, MaxScroll());
         if (synced) PauseFollow();
-        scroll = std::clamp(scroll + delta, 0.0f, MaxScroll());
+        if (next == scroll && !scrollAnimating) return;
+        scroll = next;
         scrollTarget = scroll;
         scrollAnimating = false;
-        lyricsDirty = true;
-        staticDirty = true;
-        RECT r = lyricsRect;
-        InvalidateRect(hwnd, &r, FALSE);
+        // Apply every input delta, but publish at most once per animation tick.
+        scrollPending = true;
+        EnsureTimer();
+        if (!timerOn) {
+            scrollPending = false;
+            InvalidateLyrics();
+        }
     }
 
     // ========================================================
@@ -1209,7 +1271,7 @@ struct NowPlayingView::Impl {
         if (width <= 0 || height <= 0) return;
         RecalcLayout();
         staticDirty = true;
-        if (backgroundBmp) {
+        if (backgroundBmp || lyricBackdrop) {
             int bw = 1, bh = 1;
             BackgroundTargetSize(bw, bh);
             if (bw != bgW || bh != bgH) {
@@ -1288,14 +1350,7 @@ struct NowPlayingView::Impl {
                     int dy = pt.y - dragStart.y;
                     if (!dragMoved && std::abs(dy) > 4) dragMoved = true;
                     if (dragMoved) {
-                        PauseFollow();
-                        scroll = std::clamp(dragStartScroll - (float)dy, 0.0f, MaxScroll());
-                        scrollTarget = scroll;
-                        scrollAnimating = false;
-                        lyricsDirty = true;
-                        staticDirty = true;
-                        RECT r = lyricsRect;
-                        InvalidateRect(hwnd, &r, FALSE);
+                        ManualScrollTo(dragStartScroll - (float)dy);
                     }
                 }
                 return 0;
@@ -1392,7 +1447,7 @@ struct NowPlayingView::Impl {
                 ScreenToClient(hwnd, &pt);
                 if (PtInRect(&lyricsRect, pt)) {
                     int delta = GET_WHEEL_DELTA_WPARAM(wp);
-                    ManualScrollBy(-(delta / 120.0f) * 54.0f);
+                    ManualScrollTo(scroll - (delta / (float)WHEEL_DELTA) * 54.0f);
                     return 0;
                 }
                 if (parent) return SendMessageW(parent, WM_MOUSEWHEEL, wp, lp);
@@ -1466,7 +1521,8 @@ void NowPlayingView::Layout(int x, int y, int w, int h, bool fullLayout, int bar
         m_impl->barHeight = barHeight;
         m_impl->barBgDirty = true;
     }
-    bool fullChanged = m_impl->fullLayout != fullLayout;
+    bool fullChanged = m_impl->fullLayout != fullLayout ||
+                       m_impl->px.value != UiDpi::For(m_hwnd).value;
     m_impl->fullLayout = fullLayout;
     SetWindowPos(m_hwnd, nullptr, x, y, std::max(0, w), std::max(0, h),
                  SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1503,6 +1559,7 @@ void NowPlayingView::SetVisible(bool visible) {
         m_impl->EnsureTimer();
     } else {
         m_impl->StopTimer();
+        m_impl->FreeBuffers();
     }
 }
 
@@ -1650,8 +1707,7 @@ void NowPlayingView::SetCurrentLyric(int currentIndex) {
     int unit = m_impl->UnitForRawIndex(currentIndex);
     bool unitChanged = unit != m_impl->currentUnit;
     m_impl->currentUnit = unit;
-    m_impl->lyricsDirty = true;
-    m_impl->staticDirty = true;
+    // Both weights are already measured. Scrolling only invalidates painting.
     if (m_impl->synced && !m_impl->followPaused) {
         float target = m_impl->ComputeScrollTarget(unit);
         if (unitChanged) {
@@ -1667,10 +1723,7 @@ void NowPlayingView::SetCurrentLyric(int currentIndex) {
             }
         }
     }
-    if (m_impl->hwnd) {
-        RECT r = m_impl->lyricsRect;
-        InvalidateRect(m_impl->hwnd, m_impl->fullLayout ? &r : nullptr, FALSE);
-    }
+    if (unitChanged) m_impl->InvalidateLyrics();
 }
 
 void NowPlayingView::OnHostVisibilityChanged(bool visible) {

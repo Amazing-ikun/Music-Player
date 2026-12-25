@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+#include "UiDpi.h"
 #include "LyricWindow.h"
 #include <gdiplus.h>
 
@@ -86,10 +87,10 @@ bool LyricWindow::Create(HINSTANCE hInst) {
 
     int sw = GetSystemMetrics(SM_CXSCREEN);
     int sh = GetSystemMetrics(SM_CYSCREEN);
-    int w  = 700;
-    int h  = HeightForFontSize(m_fontSize, m_secondFontSize);
+    int w  = UiDpi::For()(700);
+    int h  = UiDpi::For(m_hwnd)(HeightForFontSize(m_fontSize, m_secondFontSize));
     int x  = (sw - w) / 2;
-    int y  = sh - h - 120;
+    int y  = sh - h - UiDpi::For()(120);
 
     m_hwnd = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -190,10 +191,10 @@ void LyricWindow::RecalcSize() {
     RECT rc;
     GetClientRect(m_hwnd, &rc);
     int w = rc.right - rc.left;
-    if (w < kMinWidth) w = kMinWidth;
+    w = std::max(w, UiDpi::For(m_hwnd)(kMinWidth));
     int maxW = GetSystemMetrics(SM_CXSCREEN);
     if (w > maxW) w = maxW;
-    int h = HeightForFontSize(m_fontSize, m_secondFontSize);
+    int h = UiDpi::For(m_hwnd)(HeightForFontSize(m_fontSize, m_secondFontSize));
     SetWindowPos(m_hwnd, NULL, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
@@ -258,8 +259,9 @@ void LyricWindow::Redraw() {
         Color nextCol(255, GetRValue(m_nextColor), GetGValue(m_nextColor), GetBValue(m_nextColor));
 
         FontFamily family(kFontFamily);
-        Font fontCur(&family, (REAL)m_fontSize, FontStyleBold, UnitPixel);
-        Font fontSecond(&family, (REAL)m_secondFontSize, FontStyleRegular, UnitPixel);
+        const auto px = UiDpi::For(m_hwnd);
+        Font fontCur(&family, (REAL)px(m_fontSize), FontStyleBold, UnitPixel);
+        Font fontSecond(&family, (REAL)px(m_secondFontSize), FontStyleRegular, UnitPixel);
         StringFormat fmt;
         fmt.SetAlignment(StringAlignmentCenter);
         fmt.SetLineAlignment(StringAlignmentCenter);
@@ -291,8 +293,8 @@ void LyricWindow::Redraw() {
             // 第二行: 显示译文时为译文, 否则为下一句(仅原文)
             std::wstring secondLine = !translation.empty() ? translation : next;
 
-            int origH = (int)(m_fontSize * 1.5);
-            int secondH = (int)(m_secondFontSize * 1.25);
+            int origH = (int)(px(m_fontSize) * 1.5);
+            int secondH = (int)(px(m_secondFontSize) * 1.25);
 
             int contentW = w - 2 * kPadX;
 
@@ -366,6 +368,14 @@ LRESULT CALLBACK LyricWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 LRESULT LyricWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_DPICHANGED: {
+            const RECT r = *reinterpret_cast<RECT*>(lp);
+            SetWindowPos(m_hwnd, nullptr, r.left, r.top, r.right-r.left,
+                         UiDpi(HIWORD(wp))(HeightForFontSize(m_fontSize, m_secondFontSize)),
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            Redraw();
+            return 0;
+        }
         case WM_PAINT:
             Redraw();
             ValidateRect(m_hwnd, NULL);
@@ -379,7 +389,7 @@ LRESULT LyricWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_GETMINMAXINFO: {
             // 约束拖拽缩放范围: 等比缩放, 拖到某一行字号先触及 12/72 即停止
             MINMAXINFO* mmi = (MINMAXINFO*)lp;
-            mmi->ptMinTrackSize.x = kMinWidth;
+            mmi->ptMinTrackSize.x = UiDpi::For(m_hwnd)(kMinWidth);
             mmi->ptMaxTrackSize.x = GetSystemMetrics(SM_CXSCREEN);
 
             double ratio = (double)m_secondFontSize / (double)m_fontSize;
@@ -388,8 +398,8 @@ LRESULT LyricWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             int maxFirst = kMaxFontSize, maxSecond = (int)(kMaxFontSize * ratio + 0.5);
             if (maxSecond > kMaxFontSize) { maxSecond = kMaxFontSize; maxFirst = (int)(kMaxFontSize / ratio + 0.5); }
 
-            mmi->ptMinTrackSize.y = HeightForFontSize(minFirst, minSecond);
-            mmi->ptMaxTrackSize.y = HeightForFontSize(maxFirst, maxSecond);
+            mmi->ptMinTrackSize.y = UiDpi::For(m_hwnd)(HeightForFontSize(minFirst, minSecond));
+            mmi->ptMaxTrackSize.y = UiDpi::For(m_hwnd)(HeightForFontSize(maxFirst, maxSecond));
             return 0;
         }
 
@@ -455,11 +465,11 @@ LRESULT LyricWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             int h = rc.bottom - rc.top;
 
             int maxW = GetSystemMetrics(SM_CXSCREEN);
-            if (w < kMinWidth) w = kMinWidth;
+            w = std::max(w, UiDpi::For(m_hwnd)(kMinWidth));
             if (w > maxW) w = maxW;
 
             double oldTotal = m_fontSize * 1.5 + m_secondFontSize * 1.25;
-            double newTotal = h - kHeightPad;
+            double newTotal = UiDpi::For(m_hwnd).logical(h) - kHeightPad;
             if (oldTotal > 0 && newTotal > 0) {
                 double scale = newTotal / oldTotal;
                 int newFirst = (int)(m_fontSize * scale + 0.5);
@@ -473,7 +483,7 @@ LRESULT LyricWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 m_fontSize = newFirst;
                 m_secondFontSize = newSecond;
 
-                SetWindowPos(m_hwnd, NULL, 0, 0, w, HeightForFontSize(m_fontSize, m_secondFontSize),
+                SetWindowPos(m_hwnd, NULL, 0, 0, w, UiDpi::For(m_hwnd)(HeightForFontSize(m_fontSize, m_secondFontSize)),
                              SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
                 Redraw();
 

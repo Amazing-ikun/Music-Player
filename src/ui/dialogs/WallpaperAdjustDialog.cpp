@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+#include "UiDpi.h"
 #include "WallpaperAdjustDialog.h"
 #include "DialogHost.h"
 #include "DialogUi.h"
@@ -348,7 +349,8 @@ void LayoutControls(AdjustCtx* c) {
     if (!c || !c->hDlg || !c->hCanvas || !c->hSlider) return;
     RECT rc{};
     GetClientRect(c->hDlg, &rc);
-    int cw = rc.right, ch = rc.bottom;
+    auto scale = UiDpi::For(c->hDlg);
+    int cw = scale.logical(rc.right), ch = scale.logical(rc.bottom);
     if (cw < 320 || ch < 300) return;
     const int margin = 24;
     int yButtons = ch - 24 - 34;
@@ -356,23 +358,23 @@ void LayoutControls(AdjustCtx* c) {
     int yHint = yZoom - 10 - 28;
     int chkW = 176;
     int chkX = cw - margin - chkW;
-    MoveWindow(c->hLblHint, margin, yHint + 2, std::max(80, chkX - 12 - margin), 24, TRUE);
-    MoveWindow(c->hChkPreview, chkX, yHint, chkW, 28, TRUE);
-    MoveWindow(c->hLblZoomTitle, margin, yZoom + 4, 42, 22, TRUE);
+    MoveDialogControl(c->hLblHint, margin, yHint + 2, std::max(80, chkX - 12 - margin), 24, TRUE);
+    MoveDialogControl(c->hChkPreview, chkX, yHint, chkW, 28, TRUE);
+    MoveDialogControl(c->hLblZoomTitle, margin, yZoom + 4, 42, 22, TRUE);
     int minusX = margin + 44;
-    MoveWindow(c->hMinus, minusX, yZoom, 34, 30, TRUE);
+    MoveDialogControl(c->hMinus, minusX, yZoom, 34, 30, TRUE);
     int pctX = cw - margin - 56;
     int plusX = pctX - 10 - 34;
     int sliderX = minusX + 34 + 10;
     int sliderW = std::max(60, plusX - 10 - sliderX);
-    MoveWindow(c->hSlider, sliderX, yZoom, sliderW, 30, TRUE);
-    MoveWindow(c->hPlus, plusX, yZoom, 34, 30, TRUE);
-    MoveWindow(c->hLblZoom, pctX, yZoom + 4, 56, 22, TRUE);
+    MoveDialogControl(c->hSlider, sliderX, yZoom, sliderW, 30, TRUE);
+    MoveDialogControl(c->hPlus, plusX, yZoom, 34, 30, TRUE);
+    MoveDialogControl(c->hLblZoom, pctX, yZoom + 4, 56, 22, TRUE);
     int okX = cw - margin - 96;
     int cancelX = okX - 12 - 96;
-    MoveWindow(c->hCancel, cancelX, yButtons, 96, 34, TRUE);
-    MoveWindow(c->hOk, okX, yButtons, 96, 34, TRUE);
-    MoveWindow(c->hReset, margin, yButtons, 132, 34, TRUE);
+    MoveDialogControl(c->hCancel, cancelX, yButtons, 96, 34, TRUE);
+    MoveDialogControl(c->hOk, okX, yButtons, 96, 34, TRUE);
+    MoveDialogControl(c->hReset, margin, yButtons, 132, 34, TRUE);
 
     // 取景框按实际壁纸区域比例在可用区内等比放大
     double A = (double)std::max(1, c->clientW);
@@ -394,7 +396,7 @@ void LayoutControls(AdjustCtx* c) {
     ph = std::min(ph, availH);
     int px = availX + (availW - pw) / 2;
     int py = availY + (availH - ph) / 2;
-    MoveWindow(c->hCanvas, px, py, pw, ph, TRUE);
+    MoveDialogControl(c->hCanvas, px, py, pw, ph, TRUE);
 }
 
 void HandlePan(AdjustCtx* c, int dx, int dy) {
@@ -551,8 +553,8 @@ LRESULT CALLBACK AdjustDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
             }
             int availW = std::max(360, (int)(work.right - work.left) - 16);
             int availH = std::max(300, (int)(work.bottom - work.top) - 16);
-            mmi->ptMinTrackSize.x = std::min(560, availW);
-            mmi->ptMinTrackSize.y = std::min(430, availH);
+            mmi->ptMinTrackSize.x = std::min(UiDpi::For(hDlg)(560), availW);
+            mmi->ptMinTrackSize.y = std::min(UiDpi::For(hDlg)(430), availH);
         }
         return 0;
     }
@@ -742,6 +744,7 @@ bool ShowWallpaperAdjustDialog(HINSTANCE hInst, HWND owner,
     SetForegroundWindow(hDlg);
     SetFocus(c.hCanvas);
 
+    InitDialogDpi(hDlg, true);
     RunModalDialog(hDlg, owner, nullptr, AdjustModalFilter);
     UnregisterClassW(CANVAS_CLASS, hInst);
     if (c.accepted) state = c.result;

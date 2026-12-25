@@ -2,6 +2,101 @@
 #include "DialogHost.h"
 #include "DialogUi.h"
 #include <algorithm>
+#include <commctrl.h>
+#include <vector>
+#include "UiDpi.h"
+
+namespace {
+RECT WorkArea(HWND owner) {
+    MONITORINFO info{sizeof(info)};
+    if (GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &info))
+        return info.rcWork;
+    return {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+}
+
+struct DialogScale {
+    struct Control {
+        HWND hwnd;
+        RECT design;
+        HFONT original;
+        HFONT scaled = nullptr;
+    };
+    bool dynamic;
+    int contentHeight;
+    std::vector<Control> controls;
+
+    void Apply(HWND dlg, UiDpi px) {
+        for (auto& item : controls) {
+            LOGFONTW lf{};
+            if (item.original && GetObjectW(item.original, sizeof(lf), &lf)) {
+                lf.lfHeight = px(lf.lfHeight);
+                HFONT font = CreateFontIndirectW(&lf);
+                if (font) {
+                    SendMessageW(item.hwnd, WM_SETFONT, (WPARAM)font, FALSE);
+                    if (item.scaled) DeleteObject(item.scaled);
+                    item.scaled = font;
+                }
+            }
+            if (!dynamic) {
+                RECT r = px.rect(item.design);
+                MoveWindow(item.hwnd, r.left, r.top, r.right-r.left, r.bottom-r.top, FALSE);
+            }
+        }
+        if (contentHeight) DialogUi::EnableDialogScroll(dlg, px(contentHeight));
+        RedrawWindow(dlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
+    }
+    ~DialogScale() {
+        for (auto& item : controls) if (item.scaled) DeleteObject(item.scaled);
+    }
+};
+
+LRESULT CALLBACK DialogDpiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+    auto* state = reinterpret_cast<DialogScale*>(data);
+    if (msg == WM_DPICHANGED) {
+        RECT r = *reinterpret_cast<RECT*>(lp);
+        MONITORINFO monitor{sizeof(monitor)};
+        RECT work = GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &monitor)
+                  ? monitor.rcWork : WorkArea(h);
+        int w = std::min(r.right-r.left, work.right-work.left);
+        int height = std::min(r.bottom-r.top, work.bottom-work.top);
+        SetWindowPos(h, nullptr, std::clamp(r.left, work.left, work.right-w),
+                     std::clamp(r.top, work.top, work.bottom-height), w, height,
+                     SWP_NOACTIVATE | SWP_NOZORDER);
+        state->Apply(h, UiDpi(HIWORD(wp)));
+        if (state->dynamic) {
+            RECT rc{};
+            GetClientRect(h, &rc);
+            SendMessageW(h, WM_SIZE, SIZE_RESTORED, MAKELPARAM(rc.right, rc.bottom));
+        }
+        return 0;
+    }
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(h, DialogDpiProc, id);
+        delete state;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+}
+
+void InitDialogDpi(HWND dlg, bool dynamicLayout, int contentHeight) {
+    auto* state = new DialogScale{dynamicLayout, contentHeight, {}};
+    for (HWND h = GetWindow(dlg, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        RECT r{};
+        GetWindowRect(h, &r);
+        MapWindowPoints(nullptr, dlg, reinterpret_cast<POINT*>(&r), 2);
+        state->controls.push_back({h, r, (HFONT)SendMessageW(h, WM_GETFONT, 0, 0)});
+    }
+    if (!SetWindowSubclass(dlg, DialogDpiProc, 1, (DWORD_PTR)state)) {
+        delete state;
+        return;
+    }
+    state->Apply(dlg, UiDpi::For(dlg));
+}
+
+void MoveDialogControl(HWND child, int x, int y, int w, int h, BOOL repaint) {
+    RECT r = UiDpi::For(GetParent(child)).rect({x, y, x+w, y+h});
+    MoveWindow(child, r.left, r.top, r.right-r.left, r.bottom-r.top, repaint);
+}
 
 HWND CreateDialogWindow(const DialogWindowSpec& spec) {
     WNDCLASSEXW wc = {};
@@ -17,13 +112,20 @@ HWND CreateDialogWindow(const DialogWindowSpec& spec) {
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
         return nullptr;
 
-    RECT work{};
-    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) {
-        work = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    }
+    RECT work = WorkArea(spec.owner);
+    UiDpi px = UiDpi::For(spec.owner);
     int availW = work.right - work.left;
     int availH = work.bottom - work.top;
-    int winW = spec.width, winH = spec.height;
+    // Most callers already added the non-client margins at system DPI.
+    RECT border{};
+    AdjustWindowRectEx(&border, spec.style, FALSE, 0);
+    RECT frame{0, 0, px(spec.width - (border.right-border.left)),
+                      px(spec.height - (border.bottom-border.top))};
+    using Adjust = BOOL (WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    auto adjust = reinterpret_cast<Adjust>(GetProcAddress(GetModuleHandleW(L"user32"), "AdjustWindowRectExForDpi"));
+    if (adjust) adjust(&frame, spec.style, FALSE, 0, px.value);
+    else AdjustWindowRectEx(&frame, spec.style, FALSE, 0);
+    int winW = frame.right-frame.left, winH = frame.bottom-frame.top;
     if (winW > availW - 8) winW = std::max(200, availW - 8);
     if (winH > availH - 8) winH = std::max(160, availH - 8);
     int x = work.left + (availW - winW) / 2;

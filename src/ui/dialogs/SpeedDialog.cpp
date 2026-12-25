@@ -161,6 +161,7 @@ double ShowSpeedInputDialog(HINSTANCE hInst, HWND owner, double current) {
 
     SetFocus(ctx.edit);
     SendMessageW(ctx.edit, EM_SETSEL, 0, -1);
+    InitDialogDpi(hDlg);
     RunModalDialog(hDlg, owner);
     UnregisterDialogClass(hInst, DLG_CLASS);
     return result;

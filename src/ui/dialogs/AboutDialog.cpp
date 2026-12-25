@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+#include "UiDpi.h"
 #include "Dialogs.h"
 #include "DialogHost.h"
 #include "DialogUi.h"
@@ -46,24 +47,26 @@ void LayoutAboutControls(AboutCtx* ctx) {
     if (!ctx->hChangelog || !ctx->hDlg) return;
     RECT cr{};
     GetClientRect(ctx->hDlg, &cr);
-    int clientW = cr.right, clientH = cr.bottom;
+    auto px = UiDpi::For(ctx->hDlg);
+    int clientW = px.logical(cr.right), clientH = px.logical(cr.bottom);
     const int marginX = 24;
     const int btnW = 96, btnH = 34;
 
-    MoveWindow(ctx->hIcon, marginX, 20, 48, 48, TRUE);
-    MoveWindow(ctx->hTitle, marginX + 64, 16, std::max(100, (int)clientW - marginX * 2 - 64), 32, TRUE);
-    MoveWindow(ctx->hVersion, marginX + 64, 48, std::max(100, (int)clientW - marginX * 2 - 64), 22, TRUE);
-    MoveWindow(ctx->hChangelogLabel, marginX, 106, 200, 24, TRUE);
+    MoveDialogControl(ctx->hIcon, marginX, 20, 48, 48, TRUE);
+    MoveDialogControl(ctx->hTitle, marginX + 64, 16, std::max(100, (int)clientW - marginX * 2 - 64), 32, TRUE);
+    MoveDialogControl(ctx->hVersion, marginX + 64, 48, std::max(100, (int)clientW - marginX * 2 - 64), 22, TRUE);
+    MoveDialogControl(ctx->hChangelogLabel, marginX, 106, 200, 24, TRUE);
 
     int editY = 136;
     int btnY = clientH - 20 - btnH;
     int editH = std::max(80, btnY - 14 - editY);
-    MoveWindow(ctx->hChangelog, marginX, editY, std::max(120, clientW - marginX * 2), editH, TRUE);
-    MoveWindow(ctx->hClose, clientW - marginX - btnW, btnY, btnW, btnH, TRUE);
+    MoveDialogControl(ctx->hChangelog, marginX, editY, std::max(120, clientW - marginX * 2), editH, TRUE);
+    MoveDialogControl(ctx->hClose, clientW - marginX - btnW, btnY, btnW, btnH, TRUE);
 
     // 编辑框内部格式矩形对齐到整行, 避免底部裁切半行
     HDC dc = GetDC(ctx->hChangelog);
-    HGDIOBJ old = ctx->hGuiFont ? SelectObject(dc, ctx->hGuiFont) : nullptr;
+    HFONT font = (HFONT)SendMessageW(ctx->hChangelog, WM_GETFONT, 0, 0);
+    HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
     TEXTMETRICW tm{};
     GetTextMetricsW(dc, &tm);
     if (old) SelectObject(dc, old);
@@ -73,8 +76,8 @@ void LayoutAboutControls(AboutCtx* ctx) {
     SendMessageW(ctx->hChangelog, EM_GETRECT, 0, (LPARAM)&fmt);
     fmt.top = 8;
     fmt.left = 10;
-    fmt.right = (LONG)std::max((int)fmt.left + 10, clientW - marginX * 2 - 10);
-    fmt.bottom = fmt.top + ((editH - 16) / lineH) * lineH;
+    fmt.right = (LONG)std::max((int)fmt.left + 10, px(clientW - marginX * 2 - 10));
+    fmt.bottom = fmt.top + ((px(editH) - 16) / lineH) * lineH;
     SendMessageW(ctx->hChangelog, EM_SETRECT, 0, (LPARAM)&fmt);
     InvalidateRect(ctx->hChangelog, nullptr, TRUE);
 }
@@ -83,10 +86,10 @@ LRESULT CALLBACK AboutDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
     auto* ctx = (AboutCtx*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
     if (msg == WM_GETMINMAXINFO) {
         auto* mmi = (MINMAXINFO*)lp;
-        mmi->ptMinTrackSize.x = ABOUT_MIN_W;
-        mmi->ptMinTrackSize.y = ABOUT_MIN_H;
-        mmi->ptMaxTrackSize.x = ABOUT_MAX_W;
-        mmi->ptMaxTrackSize.y = ABOUT_MAX_H;
+        mmi->ptMinTrackSize.x = UiDpi::For(hDlg)(ABOUT_MIN_W);
+        mmi->ptMinTrackSize.y = UiDpi::For(hDlg)(ABOUT_MIN_H);
+        mmi->ptMaxTrackSize.x = UiDpi::For(hDlg)(ABOUT_MAX_W);
+        mmi->ptMaxTrackSize.y = UiDpi::For(hDlg)(ABOUT_MAX_H);
         return 0;
     }
     if (msg == WM_SIZE && ctx) {
@@ -104,8 +107,9 @@ LRESULT CALLBACK AboutDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
         const auto& p = Theme::Current();
         RECT cr{};
         GetClientRect(hDlg, &cr);
+        const auto px = UiDpi::For(hDlg);
         HBRUSH br = CreateSolidBrush(p.divider);
-        RECT line{24, 92, cr.right - 24, 93};
+        RECT line{px(24), px(92), cr.right - px(24), px(93)};
         FillRect(dc, &line, br);
         DeleteObject(br);
         EndPaint(hDlg, &ps);
@@ -233,6 +237,7 @@ void ShowAboutDialog(HINSTANCE hInst, HWND owner, const wchar_t* version,
                                          DialogUi::KindPush, ctx->hGuiFont,
                                          DialogUi::kFlagPrimary);
 
+    InitDialogDpi(hDlg, true);
     LayoutAboutControls(ctx);
     ShowWindow(hDlg, SW_SHOW);
     UpdateWindow(hDlg);

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 # 版本号唯一来源: 升级版本只改这里的 VERSION
-project(MusicPlayer VERSION 2.7.2 LANGUAGES C CXX)
+project(MusicPlayer VERSION 2.8.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -61,6 +61,7 @@ set(SOURCES
     src/playback/PlayMode.h
     src/playback/ListeningHistory.h
     src/playback/ListeningHistory.cpp
+    src/playback/AnnualReport.cpp
 
     src/playlist/PlaylistManager.h
     src/playlist/PlaylistManager.cpp
@@ -122,6 +123,7 @@ set(SOURCES
     src/ui/dialogs/LyricsSettingsDialog.cpp
     src/ui/dialogs/AboutDialog.cpp
     src/ui/dialogs/StatsDialog.cpp
+    src/ui/dialogs/AnnualReportDialog.cpp
     src/ui/dialogs/HotkeyDialog.cpp
     src/ui/dialogs/PersonalizationDialog.cpp
     src/ui/dialogs/WallpaperAdjustDialog.h
@@ -204,6 +206,7 @@ if (MUSICPLAYER_BUILD_TESTS)
         src/playlist/DurationCache.cpp
         src/playlist/DurationScanService.cpp
         src/playback/ListeningHistory.cpp
+        src/playback/AnnualReport.cpp
         src/playback/PlaybackController.cpp
         src/audio/AudioEngine.cpp
         src/audio/AudioResampler.cpp

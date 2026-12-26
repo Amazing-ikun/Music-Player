@@ -7,6 +7,10 @@ const wchar_t* APP_VERSION = APP_VERSION_STRING_W;
 
 // Changelog — shown in the About dialog
 const wchar_t* CHANGELOG =
+    L"v2.8.0\r\n"
+    L"  - 优化主页收起和展开侧栏时的局部重绘，减少矩形色块闪现。\r\n"
+    L"  - 从统计窗口打开年度报告，按年份查看听歌日历、日均时长、连续天数和月度趋势。\r\n"
+    L"  - 完整统计期支持年度单曲、常听排行和听歌日占比。过渡年份显示可用时段，排除异常时长。\r\n\r\n"
     L"v2.7.2\r\n"
     L"  - 常听排行按有效播放计数，单次累计播放达到歌曲时长的 55% 计一次，跳过的部分不计。\r\n"
     L"  - 排行和导出支持按日期筛选，修正 7 天、30 天的起始日期。\r\n"

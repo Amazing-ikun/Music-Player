@@ -30,6 +30,7 @@
 #include "MetadataParser.h"
 #include "PlaylistManager.h"
 #include "ListeningHistory.h"
+#include "AnnualReport.h"
 #include "LyricsController.h"
 #include "DurationCache.h"
 #include "Settings.h"
@@ -309,6 +310,7 @@ private:
 
     // ---- Listening history ----
     ListeningHistory m_history;
+    ReportCoverage m_reportCoverage;
     bool m_listening;
     std::chrono::steady_clock::time_point m_listenStart;
     time_t m_listenStartWall;
@@ -927,6 +929,7 @@ private:
 
         LoadVolume();
         m_history.Load(DataFile(L"history"));
+        m_reportCoverage = AnnualReport::InitCoverage(m_history, m_plays, DataFile(L"report_coverage"), time(nullptr));
         m_audio.SetNotifyWindow(m_hwnd, WM_USER_SONG_END);
         m_audio.SetFadeNotify(m_hwnd, WM_APP_FADE_DONE);
         LyricsHost lyricsHost;
@@ -1284,7 +1287,7 @@ private:
         }
     }
 
-    void LayoutControls() {
+    void LayoutControls(bool sidebarOnly = false) {
         if (!m_heading || !m_btnPlay) return;
         RECT rc{};
         GetClientRect(m_hwnd,&rc);
@@ -1297,14 +1300,39 @@ private:
         int top=compact?62:80, panel=compact?72:84, y=h-panel;
         m_barTop = m_px(y); m_barHeight = rc.bottom - m_barTop;
         const bool switching = m_lastPageActive != m_nowPlayingActive;
+        sidebarOnly = sidebarOnly && !switching && !m_nowPlayingActive && m_themeReady;
+        if (sidebarOnly && narrow) {
+            // The drawer overlays the list. Only its footprint changes.
+            RECT drawer{0,m_px(top),m_px(215),m_barTop};
+            SetWindowPos(m_sidebar.hwnd,HWND_TOP,0,drawer.top,drawer.right,drawer.bottom-drawer.top,
+                         SWP_NOACTIVATE|SWP_NOREDRAW|SWP_NOCOPYBITS|
+                         (m_openSide?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
+            if (m_openSide)
+                RedrawWindow(m_sidebar.hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_FRAME|RDW_UPDATENOW);
+            else
+                RedrawWindow(m_hwnd,&drawer,nullptr,RDW_INVALIDATE|RDW_NOERASE|RDW_ALLCHILDREN|RDW_UPDATENOW);
+            return;
+        }
         if (switching && !m_nowPlayingActive && m_themeReady) ConfigureWallpaper(false);
         struct Move { HWND item; int x,y,w,h; UINT flags; };
         std::vector<Move> moves;
         auto position = [&](HWND item, int x, int y, int width, int height, UINT flags) {
             if (!item) return;
             flags |= SWP_NOACTIVATE | SWP_NOREDRAW;
-            if (switching) moves.push_back({item,x,y,width,height,flags});
+            if (sidebarOnly) flags |= SWP_NOCOPYBITS;
+            if (switching || sidebarOnly) moves.push_back({item,x,y,width,height,flags});
             else SetWindowPos(item, nullptr, x,y,width,height,flags);
+        };
+        auto applyMoves = [&]() {
+            HDWP batch = BeginDeferWindowPos((int)moves.size());
+            for (auto& p : moves) {
+                if (!batch) break;
+                batch = DeferWindowPos(batch,p.item,nullptr,p.x,p.y,p.w,p.h,p.flags);
+            }
+            if (!batch || !EndDeferWindowPos(batch)) {
+                for (auto& p : moves)
+                    SetWindowPos(p.item,nullptr,p.x,p.y,p.w,p.h,p.flags);
+            }
         };
         auto place=[&](HWND item,int x,int y,int w,int h,bool show=true) {
             // 布局期间先不重绘, 所有窗口移动到位后统一整窗刷新,
@@ -1359,8 +1387,27 @@ private:
             place(m_gear,w-50,(top-40)/2,40,40);
             place(m_find,w-55-searchWidth,(top-40)/2,40,40,!search);
             place(m_searchEdit,w-55-searchWidth,(top-30)/2,searchWidth,30,search);
-            m_playlistView.Layout(m_px(left+10),m_px(top),rc.right-m_px(10)-m_px(left+10),m_barTop-m_px(top+5));
             bool listVisible = !m_playlistView.Visible().empty();
+            if (sidebarOnly) {
+                // Move the list with the header controls. WM_SIZE fits the columns
+                // and scroll overlay after the list has its final client width.
+                const bool freezeList = listVisible && IsWindowVisible(m_playlistView.Hwnd());
+                position(m_playlistView.Hwnd(),m_px(left+10),m_px(top),
+                         rc.right-m_px(10)-m_px(left+10),m_barTop-m_px(top+5),
+                         SWP_NOZORDER|(freezeList?0:listVisible?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
+                place(m_empty,(left+w)/2-78,(top+y)/2,156,38,!listVisible);
+                if (freezeList) m_playlistView.SetLayoutRedraw(false);
+                applyMoves();
+                if (freezeList) m_playlistView.SetLayoutRedraw(true);
+                // Wallpaper coordinates and playback controls did not change.
+                // The owner-drawn list box alone needs its background erased.
+                RECT page{0,0,rc.right,m_barTop};
+                RedrawWindow(m_hwnd,&page,nullptr,RDW_INVALIDATE|RDW_NOERASE|RDW_ALLCHILDREN);
+                if (sidebarDocked) m_sidebar.RefreshAppearance();
+                RedrawWindow(m_hwnd,&page,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN);
+                return;
+            }
+            m_playlistView.Layout(m_px(left+10),m_px(top),rc.right-m_px(10)-m_px(left+10),m_barTop-m_px(top+5));
             position(m_playlistView.Hwnd(),0,0,0,0,
                          SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOREDRAW|
                          (listVisible?SWP_SHOWWINDOW:SWP_HIDEWINDOW));
@@ -1391,15 +1438,7 @@ private:
         place(m_sliderVol,w-volume+34,mid-15,volume-45,30);
         position(m_staticVolPct,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_HIDEWINDOW);
         if (switching) {
-            HDWP batch = BeginDeferWindowPos((int)moves.size());
-            for (auto& p : moves) {
-                if (!batch) break;
-                batch = DeferWindowPos(batch,p.item,nullptr,p.x,p.y,p.w,p.h,p.flags);
-            }
-            if (!batch || !EndDeferWindowPos(batch)) {
-                for (auto& p : moves)
-                    SetWindowPos(p.item,nullptr,p.x,p.y,p.w,p.h,p.flags);
-            }
+            applyMoves();
             if (!m_nowPlayingActive) m_nowPlaying.SetPageActive(false);
         }
         if (!m_themeReady && (m_nowPlayingActive || m_lastPageActive)) InvalidateBottomBar();
@@ -2015,10 +2054,11 @@ private:
                 else if (hCtrl==m_gear) ShowCommands();
                 else if (hCtrl==m_nav) {
                     RECT cr{}; GetClientRect(m_hwnd,&cr);
-                    if (cr.right<=m_px(780)) m_openSide=!m_openSide;
+                    const bool narrow = m_px.logical(cr.right)<=780;
+                    if (narrow) m_openSide=!m_openSide;
                     else m_settings.sidebarCollapsed=!m_settings.sidebarCollapsed;
-                    if (cr.right>m_px(780)) SaveSettings();
-                    LayoutControls();
+                    LayoutControls(true);
+                    if (!narrow) SaveSettings();
                 }
                 else if (hCtrl==m_more) More();
                 else if (hCtrl==m_cover) {
@@ -3031,6 +3071,7 @@ private:
         StatsData data;
         data.history = &m_history;
         data.plays = &m_plays;
+        data.coverage = &m_reportCoverage;
         ::ShowStatsWindow(m_hInst, m_hwnd, data);
     }
 

@@ -7,6 +7,7 @@
 #include "Hotkey.h"
 #include "PlaylistManager.h"
 #include "ListeningHistory.h"
+#include "AnnualReport.h"
 #include <ctime>
 #include "PathUtil.h"
 #include "AppInfo.h"
@@ -1058,6 +1059,68 @@ void TestPlaybackControllerState() {
     CHECK(playback.NextScheduled() == -1);
 }
 
+void TestAnnualReport() {
+    auto dir = MakeTempDir();
+    CHECK(!dir.empty());
+    if (dir.empty()) return;
+    const auto file = dir + L"\\history.mpdf", counts = dir + L"\\valid_plays.mpdf";
+    const auto metadata = dir + L"\\report_coverage.mpdf";
+    auto noon = [](int y,int m,int d) {
+        std::tm t{};
+        t.tm_year=y-1900; t.tm_mon=m-1; t.tm_mday=d; t.tm_hour=12; t.tm_isdst=-1;
+        return std::mktime(&t);
+    };
+    ListeningHistory h;
+    PlayHistory p;
+    const auto now = noon(2027,1,5);
+    auto fresh = AnnualReport::InitCoverage(h,p,metadata,now);
+    auto blank = AnnualReport::Build(h,p,fresh,2027,now);
+    CHECK(blank.active==0 && blank.plays==0 && blank.top.empty() && blank.peak==-1);
+    CHECK(blank.Average()==0 && blank.Percent()==0 && blank.bestMonth==-1);
+    auto wide = AnnualReport::Build(h,p,ReportCoverage{"2012-01-01","2012-01-01"},2012,now);
+    CHECK(wide.days.size()==366 && wide.days.front().weekday==6 && wide.days.back().weekday==0);
+    CHECK((wide.days.front().weekday+wide.days.size()+6)/7==54);
+    CHECK(fresh.listeningHistoryReliableSince == "2027-01-05" && !fresh.inferred);
+    CHECK(AnnualReport::InitCoverage(h,p,metadata,noon(2028,1,1)).validPlayReliableSince=="2027-01-05");
+    DeleteFileW(metadata.c_str());
+    CHECK(WriteAtomicFile(file, "2026-08-04=94000\n2026-08-18=610\n2026-12-31=1\n"
+        "2027-01-01=60\n2027-01-02=120\n2027-01-04=180\n2027-01-05=240\n2027-01-07=600\n"
+        "2027-01-08=86401\n2027-01-09=123abc\n2027-01-10=-1\n2027-01-11=nan\n2027-02-29=10\n"
+        "2028-02-28=60\n2028-02-29=120\n2028-03-01=180\n"));
+    h.Load(file);
+    std::string lines="2026-12-26\t1\tOld\n2027-01-01\t5\tA\n2027-01-02\t1\tA\n";
+    for (int i=0;i<24;++i) lines+="2027-01-01\t1\tB"+std::to_string(i)+"\n";
+    lines+="2027-02-01\t1\tZ\n";
+    CHECK(WriteAtomicFile(counts,lines));
+    p.Load(counts,{{L"Old",999}});
+    auto c=AnnualReport::InitCoverage(h,p,metadata,now);
+    CHECK(c.listeningHistoryReliableSince=="2026-08-18" && c.validPlayReliableSince=="2026-12-26");
+    auto old=AnnualReport::Build(h,p,c,2026,now);
+    CHECK(!old.fullTime && !old.fullPlays && old.seconds==611 && old.active==2);
+    auto a=AnnualReport::Build(h,p,c,2027,now);
+    CHECK(a.elapsed==5 && a.active==4 && a.current==2 && a.longest==2);
+    CHECK(a.Average()==150 && a.Percent()==80 && a.seconds==600);
+    CHECK(a.top.size()==10 && a.distinct==25 && a.plays==30);
+    CHECK(!a.top.empty() && a.top[0].count==6 && a.top[0].days==2);
+    auto next=AnnualReport::Build(h,p,c,2027,noon(2027,1,6));
+    CHECK(next.current==0 && next.longest==2 && next.elapsed==6 && a.current==2);
+    auto year=AnnualReport::Build(h,p,c,2027,noon(2028,1,1));
+    CHECK(year.excluded==4 && year.seconds==1200 && year.partial);
+    CHECK(year.months[1].favorite==L"Z" && year.elapsed==365);
+    auto leap=AnnualReport::Build(h,p,c,2028,noon(2028,3,1));
+    CHECK(leap.days.size()==366 && leap.elapsed==61 && leap.current==3 && leap.seconds==360);
+    CHECK(leap.months[1].seconds==leap.months[2].seconds);
+    CHECK(!AnnualReport::ValidDate("2026-02-29"));
+    CHECK(AnnualReport::ValidDate("2028-02-29"));
+    ListeningHistory bad;
+    bad.Load(dir); // directory cannot be read as a regular history file
+    auto partial = AnnualReport::Build(bad,p,c,2027,now);
+    CHECK(partial.timeError && !partial.playError && partial.plays==30);
+    DeleteFileW(file.c_str());
+    DeleteFileW(metadata.c_str());
+    RemoveTestDir(dir);
+}
+
 void TestValidPlays() {
     const auto dir = MakeTempDir();
     CHECK(!dir.empty());
@@ -1096,13 +1159,25 @@ void TestValidPlays() {
     CHECK(day.size() == 1 && day[0].first == path && day[0].second == 1);
     auto both = plays.TopSongs("2026-01-01", "2026-01-02", false);
     CHECK(both.size() == 1 && both[0].second == 2);
-    auto all = plays.TopSongs("", "", true);
+    bool includesLegacy = false;
+    auto all = plays.TopSongs("", "", true, &includesLegacy);
+    CHECK(includesLegacy);
+    plays.TopSongs("2026-01-01", "2026-01-02", false, &includesLegacy);
+    CHECK(!includesLegacy);
+    plays.Load(file, {{path, 1}});
+    plays.TopSongs("", "", true, &includesLegacy);
+    CHECK(includesLegacy);
+    plays.Load(file, {{L"zzz.mp3", 1}});
     CHECK(all.size() == 2 && all[0].second == 11 && all[1].second == 3);
     for (int i = 0; i < 25; ++i) {
         plays.Begin(std::to_wstring(i), 1, 400 + i);
         CHECK(plays.Update(401 + i, second));
     }
-    CHECK(plays.TopSongs("", "", true).size() == 20);
+    CHECK(plays.TopSongs("", "", true, &includesLegacy).size() == 20);
+    CHECK(!includesLegacy); // Legacy entry fell outside the visible top 20.
+    plays.Load(file, {});
+    plays.TopSongs("", "", true, &includesLegacy);
+    CHECK(!includesLegacy);
     RemoveTestDir(dir);
 }
 
@@ -2234,6 +2309,7 @@ int main() {
     TestAudioBalanceAndReplay();
     TestAudioResamplerHeadroomAndFinite();
     TestAudioFinalClampAfterGain();
+    TestAnnualReport();
     TestValidPlays();
     TestWeeklySummaries();
     TestStatsExport();

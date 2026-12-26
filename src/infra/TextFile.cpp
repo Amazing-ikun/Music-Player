@@ -53,13 +53,18 @@ std::wstring Utf8OrAnsiToWide(const std::string& s) {
     return FromCodePage(s.data(), (int)s.size(), CP_ACP, false);
 }
 
-std::wstring ReadTextAuto(const std::wstring& path) {
+std::wstring ReadTextAuto(const std::wstring& path, bool* failed) {
+    if (failed) *failed = false;
     HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return L"";
+    if (hFile == INVALID_HANDLE_VALUE) {
+        if (failed) *failed = GetLastError() != ERROR_FILE_NOT_FOUND;
+        return L"";
+    }
 
     DWORD size = GetFileSize(hFile, NULL);
     if (size == 0 || size == INVALID_FILE_SIZE || size > kMaxTextFileBytes) {
+        if (failed) *failed = size != 0;
         CloseHandle(hFile);
         return L"";
     }
@@ -68,13 +73,14 @@ std::wstring ReadTextAuto(const std::wstring& path) {
     DWORD read = 0;
     BOOL ok = ReadFile(hFile, buf.data(), size, &read, NULL);
     CloseHandle(hFile);
+    if (failed) *failed = !ok || read != size;
     if (!ok || read == 0) return L"";
     return DecodeAuto(buf.data(), read);
 }
 
-std::vector<std::wstring> ReadLinesAuto(const std::wstring& path) {
+std::vector<std::wstring> ReadLinesAuto(const std::wstring& path, bool* failed) {
     std::vector<std::wstring> lines;
-    std::wstring text = ReadTextAuto(path);
+    std::wstring text = ReadTextAuto(path, failed);
     size_t start = 0;
     while (start < text.size()) {
         size_t nl = text.find(L'\n', start);

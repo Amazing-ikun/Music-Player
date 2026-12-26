@@ -5,6 +5,7 @@
 #include <map>
 #include <ctime>
 #include <utility>
+#include <set>
 
 // Legacy totals have no dates. Only the all-time ranking includes them.
 class PlayHistory {
@@ -14,10 +15,12 @@ public:
     bool Save();
     void Begin(const std::wstring& path, double length, double rendered);
     bool Update(double rendered, time_t now);
-    bool HasLegacy() const { return !m_legacy.empty(); }
     std::vector<std::pair<std::wstring, int>> TopSongs(
-        const std::string& from, const std::string& to, bool all) const;
+        const std::string& from, const std::string& to, bool all,
+        bool* includesLegacy = nullptr) const;
 private:
+    friend struct AnnualReport;
+    bool readFailed = false, malformed = false;
     std::wstring m_file, m_current;
     Counts m_legacy;
     std::map<std::string, Counts> m_daily;
@@ -103,6 +106,9 @@ public:
     static std::string DateOfTime(time_t t);
 
 private:
+    friend struct AnnualReport;
+    bool readFailed = false, malformed = false;
+    std::set<std::string> invalidDays;
     std::map<std::string, double> m_daily;  // "YYYY-MM-DD" -> seconds
     std::wstring m_filePath;
     bool m_dirty = false;

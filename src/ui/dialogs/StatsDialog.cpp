@@ -28,6 +28,7 @@ constexpr int IDC_STATS_RADIO_CUSTOM  = 302;
 constexpr int IDC_STATS_RADIO_ALL     = 303;
 constexpr int IDC_STATS_REFRESH       = 304;
 constexpr int IDC_STATS_EXPORT        = 305;
+constexpr int IDC_STATS_ANNUAL        = 306;
 constexpr int IDC_STATS_DATE_START    = 310;
 constexpr int IDC_STATS_DATE_END      = 311;
 constexpr int IDC_STATS_LABEL_START   = 312;
@@ -59,6 +60,7 @@ struct StatsDlgCtx {
     HWND hDtpStart = nullptr, hDtpEnd = nullptr;
     HWND hLabelStart = nullptr, hLabelEnd = nullptr;
     HWND hRefresh = nullptr, hExport = nullptr, hClose = nullptr;
+    HWND hAnnual = nullptr;
     HWND hDayList = nullptr, hWeekList = nullptr, hPlayCountList = nullptr;
     HWND hLabelDay = nullptr, hLabelWeek = nullptr, hLabelPlay = nullptr;
     HWND hLabelTotal = nullptr, hTotalText = nullptr;
@@ -228,6 +230,7 @@ static void LayoutStatsControls(StatsDlgCtx* c, int clientW, int clientH) {
     if (c->hPlayCountList) MoveDialogControl(c->hPlayCountList, margin, y, listW, hPlay, TRUE);
 
     int closeW = 96, exportW = 124;
+    if (c->hAnnual) MoveDialogControl(c->hAnnual, clientW - margin - closeW - 24 - 2*exportW, btnY, exportW, btnH, TRUE);
     if (c->hClose) MoveDialogControl(c->hClose, clientW - margin - closeW, btnY, closeW, btnH, TRUE);
     if (c->hExport) MoveDialogControl(c->hExport, clientW - margin - closeW - 12 - exportW, btnY, exportW, btnH, TRUE);
 
@@ -297,12 +300,12 @@ static void RefreshStatsDisplay(StatsDlgCtx* ctx) {
 static void RefreshRanking(StatsDlgCtx* ctx) {
     std::string fromDate, toDate;
     ComputeStatsRange(ctx, fromDate, toDate);
-    SetWindowTextW(ctx->hLabelPlay, ctx->useAllRange && ctx->data.plays->HasLegacy()
-        ? L"常听排行（含旧版累计次数）" : L"常听排行（单次累计播放 ≥ 55%）");
+    bool includesLegacy = false;
+    auto sorted = ctx->data.plays->TopSongs(fromDate, toDate, ctx->useAllRange, &includesLegacy);
+    SetWindowTextW(ctx->hLabelPlay, includesLegacy ? L"常听排行（包含旧版数据）" : L"常听排行");
     ListView_DeleteAllItems(ctx->hPlayCountList);
     ctx->playCountPaths.clear();
     ctx->playCountDisplay.clear();
-    auto sorted = ctx->data.plays->TopSongs(fromDate, toDate, ctx->useAllRange);
     int limit = static_cast<int>(sorted.size());
     ctx->playCountPaths.reserve(limit);
     ctx->playCountDisplay.reserve(limit);
@@ -709,6 +712,10 @@ static LRESULT CALLBACK StatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) 
             RefreshStatsDisplay(c);
             return 0;
         }
+        if (id == IDC_STATS_ANNUAL && code == BN_CLICKED) {
+            ShowAnnualReport(c->hInst, hDlg, c->data);
+            return 0;
+        }
         if (id == IDC_STATS_EXPORT && code == BN_CLICKED) {
             ShowExportStatsDialog(c->hInst, c);
             return 0;
@@ -854,6 +861,8 @@ void ShowStatsWindow(HINSTANCE hInst, HWND owner, const StatsData& data) {
     const int playWidths[] = {50, 300, 90};
     makeList(L"暂无播放排行", playCols, playWidths, 3, ctx->hPlayCountList);
 
+    ctx->hAnnual = DialogUi::CreateButton(hDlg, hInst, L"年度报告", IDC_STATS_ANNUAL,
+                                          0, 0, 124, 34, DialogUi::KindPush, ctx->font);
     ctx->hExport = DialogUi::CreateButton(hDlg, hInst, L"导出数据...", IDC_STATS_EXPORT,
                                           0, 0, 124, 34, DialogUi::KindPush, ctx->font,
                                           DialogUi::kFlagPrimary);

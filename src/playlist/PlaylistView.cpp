@@ -1104,6 +1104,17 @@ int PlaylistView::AutoFitWidth(int column) const {
     return maxW + 24;
 }
 
+void PlaylistView::SetLayoutRedraw(bool enabled) {
+    // Resizing can synchronously scroll old cell pixels while columns are
+    // fitted. Keep the header and rows frozen until the final widths are set.
+    SendMessageW(m_lv, WM_SETREDRAW, enabled, 0);
+    if (m_header) SendMessageW(m_header, WM_SETREDRAW, enabled, 0);
+    if (enabled) {
+        FitToClient();
+        UpdateScrollOverlay();
+    }
+}
+
 void PlaylistView::Layout(int x, int y, int w, int h) {
     if (!m_lv) return;
     // 位置/尺寸变化由调用方在布局完成后统一刷新, 避免移动途中短暂露出空白

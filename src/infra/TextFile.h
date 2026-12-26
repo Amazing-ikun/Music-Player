@@ -20,9 +20,9 @@ std::wstring Utf8OrAnsiToWide(const std::string& s);
 
 // 读取整个文本文件: 识别 UTF-16LE BOM(FF FE) / UTF-8 BOM(EF BB BF) / 无 BOM 按 UTF-8。
 // 文件不存在或过大返回空串。
-std::wstring ReadTextAuto(const std::wstring& path);
+std::wstring ReadTextAuto(const std::wstring& path, bool* failed = nullptr);
 // 按行读取 (去掉行尾 \r\n, 丢弃空行)
-std::vector<std::wstring> ReadLinesAuto(const std::wstring& path);
+std::vector<std::wstring> ReadLinesAuto(const std::wstring& path, bool* failed = nullptr);
 // 以 UTF-8 写入整个文本, 覆盖原文件
 bool WriteTextUtf8(const std::wstring& path, const std::wstring& text, bool withBom = false);
 

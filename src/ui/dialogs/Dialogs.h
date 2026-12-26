@@ -14,6 +14,7 @@
 
 class ListeningHistory;
 class PlayHistory;
+struct ReportCoverage;
 struct HotkeyBinding;
 
 // 歌词样式 (歌词设置对话框的结果)
@@ -28,6 +29,7 @@ struct LyricsStyle {
 struct StatsData {
     ListeningHistory* history;
     const PlayHistory* plays;
+    const ReportCoverage* coverage = nullptr;
 };
 
 // 倍速输入对话框: 返回输入值, 取消返回 -1
@@ -42,6 +44,7 @@ void ShowAboutDialog(HINSTANCE hInst, HWND owner, const wchar_t* version, const 
 // 统计窗口 (无模式)
 void ShowStatsWindow(HINSTANCE hInst, HWND owner, const StatsData& data);
 void RefreshPlayRankings(HWND owner);
+void ShowAnnualReport(HINSTANCE instance, HWND owner, const StatsData& data);
 
 // 快捷键对话框: 返回 true 表示确定 (bindings 为 in/out), false 表示取消
 bool ShowHotkeyDialog(HINSTANCE hInst, HWND owner, HotkeyBinding* bindings, int count);

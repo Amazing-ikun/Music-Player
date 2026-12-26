@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "ListeningHistory.h"
+#include "AnnualReport.h"
 #include "TextFile.h"
 #include <chrono>
 #include <charconv>
@@ -17,21 +18,21 @@ void PlayHistory::Load(const std::wstring& file, Counts legacy) {
     m_daily.clear();
     m_current.clear();
     m_dirty = false;
-    for (const auto& line : ReadLinesAuto(file)) {
+    malformed = false;
+    for (const auto& line : ReadLinesAuto(file, &readFailed)) {
         // YYYY-MM-DD<TAB>count<TAB>path. Windows paths may contain '='.
-        if (line.size() < 14 || line[10] != L'\t') continue;
+        if (line.size() < 14 || line[10] != L'\t') { malformed = true; continue; }
         auto sep = line.find(L'\t', 11);
-        if (sep == std::wstring::npos || sep + 1 == line.size()) continue;
+        if (sep == std::wstring::npos || sep + 1 == line.size()) { malformed = true; continue; }
         auto date = WideToUtf8(line.substr(0, 10));
-        int y, m, d;
-        if (sscanf(date.c_str(), "%4d-%2d-%2d", &y, &m, &d) != 3 ||
-            !(std::chrono::year{y}/m/d).ok()) continue;
+        if (!AnnualReport::ValidDate(date)) { malformed = true; continue; }
         auto digits = WideToUtf8(line.substr(11, sep - 11));
         int count = 0;
         auto end = digits.data() + digits.size();
         auto parsed = std::from_chars(digits.data(), end, count);
         if (parsed.ec == std::errc{} && parsed.ptr == end && count > 0)
             m_daily[date][line.substr(sep + 1)] = count;
+        else malformed = true;
     }
 }
 
@@ -62,7 +63,7 @@ bool PlayHistory::Update(double rendered, time_t now) {
 }
 
 std::vector<std::pair<std::wstring, int>> PlayHistory::TopSongs(
-    const std::string& from, const std::string& to, bool all) const {
+    const std::string& from, const std::string& to, bool all, bool* includesLegacy) const {
     Counts totals;
     if (all) totals = m_legacy;
     for (auto it = all ? m_daily.begin() : m_daily.lower_bound(from);
@@ -79,6 +80,12 @@ std::vector<std::pair<std::wstring, int>> PlayHistory::TopSongs(
             return a.second != b.second ? a.second > b.second : a.first < b.first;
         });
     result.resize(limit);
+    if (includesLegacy) {
+        *includesLegacy = all && std::any_of(result.begin(), result.end(), [&](const auto& song) {
+            auto it = m_legacy.find(song.first);
+            return it != m_legacy.end() && it->second > 0;
+        });
+    }
     return result;
 }
 
@@ -181,11 +188,19 @@ void ListeningHistory::AddSession(double seconds, time_t startTime) {
 void ListeningHistory::Load(const std::wstring& filePath) {
     m_filePath = filePath;
     m_daily.clear();
-    for (const std::wstring& line : ReadLinesAuto(filePath)) {
+    invalidDays.clear();
+    malformed = false;
+    for (const std::wstring& line : ReadLinesAuto(filePath, &readFailed)) {
         size_t eq = line.find(L'=');
-        if (eq == std::wstring::npos || eq == 0) continue;
+        if (eq == std::wstring::npos || eq == 0) { malformed = true; continue; }
         std::string date = WideToUtf8(line.substr(0, eq));
-        m_daily[date] += wcstod(line.substr(eq + 1).c_str(), NULL);
+        const auto* start = line.c_str() + eq + 1;
+        wchar_t* end = nullptr;
+        const double value = wcstod(start, &end);
+        if (!AnnualReport::ValidDate(date)) malformed = true;
+        else if (start == end || *end || !std::isfinite(value) || value < 0)
+            invalidDays.insert(date);
+        m_daily[date] += value; // Preserve the existing statistics and save semantics.
     }
     m_dirty = false;
 }
@@ -293,6 +308,8 @@ std::string ListeningHistory::GetEarliestDate() const {
 }
 
 void ListeningHistory::Clear() {
+    invalidDays.clear();
+    malformed = readFailed = false;
     m_daily.clear();
     m_dirty = true;
 }

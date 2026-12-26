@@ -41,6 +41,7 @@ public:
     bool Create(HWND parent, HINSTANCE hInst);
     void SetFont(HFONT font);
     void Layout(int x, int y, int w, int h);
+    void SetLayoutRedraw(bool enabled);
     HWND Hwnd() const { return m_lv; }
 
     // 主题与壁纸外观: 壁纸回调参数为 (dc, dstX, dstY, w, h, mainClientX, mainClientY)

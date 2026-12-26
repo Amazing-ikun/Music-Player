@@ -315,7 +315,7 @@ private:
     int m_saveTick;
 
     // ---- Play count tracking ----
-    std::map<std::wstring, int> m_playCount;
+    PlayHistory m_plays;
 
     // ---- Duration cache & progressive scan ----
     DurationCache m_durationCache;
@@ -820,7 +820,7 @@ private:
                     // 把状态定死在休眠之前, 免得醒来后卡在"正在播放"
                     m_audio.FinishPendingPause();
                     StopListening();
-                    m_history.Save(DataFile(L"history"));
+                    SaveStats();
                 } else if (wp == PBT_APMRESUMESUSPEND || wp == PBT_APMRESUMEAUTOMATIC) {
                     m_audio.ResumeAfterSuspend();
                     if (m_audio.IsPlaying())
@@ -912,7 +912,7 @@ private:
                 L"音频初始化失败", MB_OK | MB_ICONWARNING);
         }
 
-        m_playCount = m_stateStore.LoadPlayCount();
+        m_plays.Load(DataFile(L"valid_plays"), m_stateStore.LoadPlayCount());
         LoadSettings();
         UpdateSettingsMenu();
         UpdateModeUI();
@@ -982,9 +982,8 @@ private:
 
     void OnRealClose() {
         StopListening();
-        m_history.Save(DataFile(L"history"));
+        SaveStats();
         if (m_settings.rememberProgress) SaveLastSong();
-        SavePlayCount();
         m_stateStore.SaveView(m_source);
         // 音乐库变更已即时原子写入，退出时不覆盖用户文件。
         SaveVolume();
@@ -2280,6 +2279,7 @@ private:
 
     // Timer
     void OnTimer() {
+        CheckValidPlay();
         if (m_audio.IsLoaded() && !m_userDraggingSeek) {
             UpdateSeekDisplay();
             UpdateTimeDisplay();
@@ -2308,7 +2308,7 @@ private:
                     StopListening();
                     StartListening();
                 }
-                m_history.Save(DataFile(L"history"));
+                SaveStats();
             }
         }
     }
@@ -2404,6 +2404,8 @@ private:
     }
 
     void OnSongLoaded(int) override {
+        CheckValidPlay();
+        m_plays.Begin(m_playback.CurrentPath(), m_audio.GetLength(), m_audio.GetRenderedMediaSeconds());
         LoadArtwork();
         m_lyricsCtl.LoadForCurrentSong();
     }
@@ -2411,7 +2413,6 @@ private:
     void OnPlaybackStarted(int index) override {
         StartListening();
         auto path = m_playback.CurrentPath();
-        m_playCount[path]++;
 
         UpdateUI();
         int visible = FindInView(path);
@@ -2469,6 +2470,7 @@ private:
     }
 
     void OnPlaybackEnded() override {
+        CheckValidPlay();
         KillTimer(m_hwnd, TIMER_ID_SEEK);
     }
 
@@ -3025,9 +3027,10 @@ private:
     }
 
     void ShowStatsWindow() {
+        CheckValidPlay();
         StatsData data;
         data.history = &m_history;
-        data.playCount = &m_playCount;
+        data.plays = &m_plays;
         ::ShowStatsWindow(m_hInst, m_hwnd, data);
     }
 
@@ -3174,6 +3177,7 @@ private:
     }
 
     void StopListening() {
+        CheckValidPlay();
         if (m_listening) {
             auto now = std::chrono::steady_clock::now();
             double elapsed = std::chrono::duration<double>(now - m_listenStart).count();
@@ -3477,9 +3481,14 @@ private:
     }
 
     
-    // Play count persistence
-    void SavePlayCount() {
-        m_stateStore.SavePlayCount(m_playCount);
+    void CheckValidPlay() {
+        if (m_plays.Update(m_audio.GetRenderedMediaSeconds(), time(nullptr)))
+            RefreshPlayRankings(m_hwnd);
+    }
+
+    void SaveStats() {
+        m_history.Save(DataFile(L"history"));
+        if (!m_plays.Save()) Log(L"保存有效播放记录失败");
     }
 
     // Playlist persistence

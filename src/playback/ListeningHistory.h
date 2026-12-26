@@ -4,6 +4,26 @@
 #include <vector>
 #include <map>
 #include <ctime>
+#include <utility>
+
+// Legacy totals have no dates. Only the all-time ranking includes them.
+class PlayHistory {
+public:
+    using Counts = std::map<std::wstring, int>;
+    void Load(const std::wstring& file, Counts legacy);
+    bool Save();
+    void Begin(const std::wstring& path, double length, double rendered);
+    bool Update(double rendered, time_t now);
+    bool HasLegacy() const { return !m_legacy.empty(); }
+    std::vector<std::pair<std::wstring, int>> TopSongs(
+        const std::string& from, const std::string& to, bool all) const;
+private:
+    std::wstring m_file, m_current;
+    Counts m_legacy;
+    std::map<std::string, Counts> m_daily;
+    double m_threshold = 0;
+    bool m_dirty = false;
+};
 
 // Daily listening record
 struct ListenRecord {
@@ -80,6 +100,7 @@ public:
     void Clear();
 
     bool IsEmpty() const { return m_daily.empty(); }
+    static std::string DateOfTime(time_t t);
 
 private:
     std::map<std::string, double> m_daily;  // "YYYY-MM-DD" -> seconds
@@ -87,7 +108,6 @@ private:
     bool m_dirty = false;
 
     static std::string GetToday();
-    static std::string DateOfTime(time_t t);
     static std::string DateToKey(int year, int month, int day);
     static void KeyToDate(const std::string& key, int& year, int& month, int& day);
     static std::wstring GetWeekday(int year, int month, int day);

@@ -108,7 +108,7 @@ static void ComputeStatsRange(const StatsDlgCtx* ctx, std::string& from, std::st
         snprintf(toBuf, sizeof(toBuf), "%04d-%02d-%02d",
                  ctx->calEnd.wYear, ctx->calEnd.wMonth, ctx->calEnd.wDay);
     } else {
-        tm_now.tm_mday -= ctx->rangeDays;
+        tm_now.tm_mday -= ctx->rangeDays - 1; // Both endpoints are inclusive.
         tm_now.tm_isdst = -1;
         mktime(&tm_now);
         snprintf(fromBuf, sizeof(fromBuf), "%04d-%02d-%02d",
@@ -137,7 +137,9 @@ static SYSTEMTIME DateFromNow(int days) {
 static void SyncDtpToRange(StatsDlgCtx* c) {
     if (!c->hDtpStart || !c->hDtpEnd) return;
     SYSTEMTIME endSt = DateFromNow(0);
-    SYSTEMTIME startSt = DateFromNow(-c->rangeDays);
+    SYSTEMTIME startSt = DateFromNow(1 - c->rangeDays);
+    c->calStart = startSt;
+    c->calEnd = endSt;
     c->dtpGuard = true;
     SendMessageW(c->hDtpStart, DTM_SETSYSTEMTIME, GDT_VALID, (LPARAM)&startSt);
     SendMessageW(c->hDtpEnd,   DTM_SETSYSTEMTIME, GDT_VALID, (LPARAM)&endSt);
@@ -249,6 +251,8 @@ static void LayoutStatsControls(StatsDlgCtx* c, int clientW, int clientH) {
                px(listW - std::max(64, listW*14/100)));
 }
 
+static void RefreshRanking(StatsDlgCtx* ctx);
+
 static void RefreshStatsDisplay(StatsDlgCtx* ctx) {
     std::string fromDate, toDate;
     ComputeStatsRange(ctx, fromDate, toDate);
@@ -283,14 +287,23 @@ static void RefreshStatsDisplay(StatsDlgCtx* ctx) {
         ListView_SetItemText(ctx->hWeekList, (int)i, 2, tbuf);
     }
 
+    RefreshRanking(ctx);
+    wchar_t tbuf[128], label[256];
+    FormatListenTime(total, tbuf, 128);
+    swprintf(label, 256, L"总计: %ls", tbuf);
+    SetWindowTextW(ctx->hTotalText, label);
+}
+
+static void RefreshRanking(StatsDlgCtx* ctx) {
+    std::string fromDate, toDate;
+    ComputeStatsRange(ctx, fromDate, toDate);
+    SetWindowTextW(ctx->hLabelPlay, ctx->useAllRange && ctx->data.plays->HasLegacy()
+        ? L"常听排行（含旧版累计次数）" : L"常听排行（单次累计播放 ≥ 55%）");
     ListView_DeleteAllItems(ctx->hPlayCountList);
     ctx->playCountPaths.clear();
     ctx->playCountDisplay.clear();
-    const auto& playCount = *ctx->data.playCount;
-    std::vector<std::pair<std::wstring, int>> sorted(playCount.begin(), playCount.end());
-    std::sort(sorted.begin(), sorted.end(),
-        [](const auto& a, const auto& b) { return a.second > b.second; });
-    int limit = (int)sorted.size() < 20 ? (int)sorted.size() : 20;
+    auto sorted = ctx->data.plays->TopSongs(fromDate, toDate, ctx->useAllRange);
+    int limit = static_cast<int>(sorted.size());
     ctx->playCountPaths.reserve(limit);
     ctx->playCountDisplay.reserve(limit);
     for (int i = 0; i < limit; i++) {
@@ -309,10 +322,6 @@ static void RefreshStatsDisplay(StatsDlgCtx* ctx) {
         ListView_SetItemText(ctx->hPlayCountList, i, 2, cnt);
     }
 
-    wchar_t tbuf[128], label[256];
-    FormatListenTime(total, tbuf, 128);
-    swprintf(label, 256, L"总计: %ls", tbuf);
-    SetWindowTextW(ctx->hTotalText, label);
 }
 
 static void DoExportStats(StatsDlgCtx* statsCtx, bool asCsv,
@@ -326,14 +335,9 @@ static void DoExportStats(StatsDlgCtx* statsCtx, bool asCsv,
     data.weeklyRecords = statsCtx->data.history->GetWeeklySummaries(fromDate, toDate);
     data.totalSeconds = statsCtx->data.history->GetTotalSeconds(fromDate, toDate);
 
-    const auto& playCount = *statsCtx->data.playCount;
-    std::vector<std::pair<std::wstring, int>> sorted(playCount.begin(), playCount.end());
-    std::sort(sorted.begin(), sorted.end(),
-        [](const auto& a, const auto& b) { return a.second > b.second; });
-    int limit = (int)sorted.size() < 20 ? (int)sorted.size() : 20;
-    for (int i = 0; i < limit; i++) {
-        data.topSongs.push_back({ PathUtil::DisplayName(sorted[i].first), sorted[i].second });
-    }
+    if (includeTopSongs)
+        for (const auto& [path, count] : statsCtx->data.plays->TopSongs(fromDate, toDate, statsCtx->useAllRange))
+            data.topSongs.push_back({ PathUtil::DisplayName(path), count });
 
     ExportOptions opt;
     opt.asCsv = asCsv;
@@ -713,8 +717,21 @@ static LRESULT CALLBACK StatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) 
     return DefWindowProcW(hDlg, msg, wp, lp);
 }
 
+static constexpr wchar_t STATS_CLASS[] = L"StatsWindow";
+
+void RefreshPlayRankings(HWND owner) {
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM param) -> BOOL {
+        wchar_t name[32]{};
+        if (GetWindow(window, GW_OWNER) == reinterpret_cast<HWND>(param) &&
+            GetClassNameW(window, name, 32) && wcscmp(name, STATS_CLASS) == 0) {
+            auto* ctx = reinterpret_cast<StatsDlgCtx*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+            if (ctx && ctx->hPlayCountList) RefreshRanking(ctx);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(owner));
+}
+
 void ShowStatsWindow(HINSTANCE hInst, HWND owner, const StatsData& data) {
-    const wchar_t STATS_CLASS[] = L"StatsWindow";
     constexpr int clientW = 780, clientH = 700;
 
     auto* ctx = new StatsDlgCtx();
@@ -792,12 +809,7 @@ void ShowStatsWindow(HINSTANCE hInst, HWND owner, const StatsData& data) {
     ctx->hRefresh = DialogUi::CreateButton(hDlg, hInst, L"刷新", IDC_STATS_REFRESH,
                                            0, 0, 96, 32, DialogUi::KindPush, ctx->font);
 
-    SYSTEMTIME todayDtp;
-    GetLocalTime(&todayDtp);
-    SendMessageW(ctx->hDtpStart, DTM_SETSYSTEMTIME, GDT_VALID, (LPARAM)&todayDtp);
-    SendMessageW(ctx->hDtpEnd, DTM_SETSYSTEMTIME, GDT_VALID, (LPARAM)&todayDtp);
-    ctx->calStart = todayDtp;
-    ctx->calEnd = todayDtp;
+    SyncDtpToRange(ctx);
 
     ctx->hLabelTotal = addLabel(L"总计", ctx->sectionFont, DialogUi::RolePrimary);
     ctx->hTotalText = addLabel(L"", ctx->totalFont, DialogUi::RoleAccent, IDC_STATS_TOTAL);

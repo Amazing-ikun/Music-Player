@@ -44,7 +44,7 @@ bool StateStore::ReplacePlaylist(const std::vector<std::wstring>& paths) const {
 std::map<std::wstring, int> StateStore::LoadPlayCount() const {
     std::map<std::wstring, int> counts;
     for (const std::wstring& line : ReadLinesAuto(File(L"playcount"))) {
-        size_t eq = line.find(L'=');
+        size_t eq = line.rfind(L'=');
         if (eq == std::wstring::npos) continue;
         std::wstring path = line.substr(0, eq);
         int count = _wtoi(line.substr(eq + 1).c_str());

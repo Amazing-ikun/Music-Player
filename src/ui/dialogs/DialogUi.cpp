@@ -158,13 +158,9 @@ LRESULT CALLBACK ListViewSubProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PT
             if (PaintHeaderCustomDraw((NMCUSTOMDRAW*)lp, res)) return res;
         }
     }
-    if (msg == WM_ERASEBKGND) {
-        HDC dc = (HDC)wp;
-        RECT rc{};
-        GetClientRect(h, &rc);
-        if (dc) FillBackground(dc, rc, Theme::Current().listBg);
-        return 1;
-    }
+    // 滚动只重绘新露出的行，提前擦除整个客户区会抹掉表头和保留的行。
+    // 由双缓冲列表使用 ListView_SetBkColor 指定的背景绘制。
+    if (msg == WM_ERASEBKGND) return 1;
     return DefSubclassProc(h, msg, wp, lp);
 }
 
@@ -598,10 +594,10 @@ bool HandleListCustomDraw(LPARAM lp, LRESULT& result) {
     const auto& p = Theme::Current();
     DWORD stage = d->nmcd.dwDrawStage;
     if (stage == CDDS_PREPAINT) {
-        RECT rc{};
-        GetClientRect(hdr->hwndFrom, &rc);
-        FillBackground(d->nmcd.hdc, rc, p.listBg);
         if (ListView_GetItemCount(hdr->hwndFrom) == 0) {
+            RECT rc{};
+            GetClientRect(hdr->hwndFrom, &rc);
+            FillBackground(d->nmcd.hdc, rc, p.listBg);
             wchar_t msg[64]{};
             GetWindowTextW(hdr->hwndFrom, msg, 64);
             if (!msg[0]) wcscpy(msg, L"暂无数据");

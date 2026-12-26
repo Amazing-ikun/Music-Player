@@ -78,6 +78,8 @@ public:
 
     // 进度 (秒)
     double GetPosition() const;
+    // Lifetime media seconds rendered, excluding seeks and underrun silence.
+    double GetRenderedMediaSeconds() const;
     double GetLength() const;
     void SetPosition(double seconds);
 

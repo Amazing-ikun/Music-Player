@@ -7,6 +7,7 @@
 #include "Hotkey.h"
 #include "PlaylistManager.h"
 #include "ListeningHistory.h"
+#include <ctime>
 #include "PathUtil.h"
 #include "AppInfo.h"
 #include "Version.h"
@@ -190,7 +191,7 @@ void TouchFile(const std::wstring& path) {
 
 void RemoveTestDir(const std::wstring& dir) {
     const wchar_t* stateFiles[] = {
-        L"playlist.mpdf", L"playcount.mpdf", L"lastsong.mpdf",
+        L"playlist.mpdf", L"playcount.mpdf", L"valid_plays.mpdf", L"lastsong.mpdf",
         L"lastfolder.mpdf", L"lastview.mpdf", L"volume.mpdf"
     };
     for (const wchar_t* name : stateFiles)
@@ -1057,6 +1058,87 @@ void TestPlaybackControllerState() {
     CHECK(playback.NextScheduled() == -1);
 }
 
+void TestValidPlays() {
+    const auto dir = MakeTempDir();
+    CHECK(!dir.empty());
+    if (dir.empty()) return;
+    StateStore store(dir);
+    const std::wstring path = L"C:\\音乐\\a=b.mp3";
+    const auto file = dir + L"\\valid_plays.mpdf";
+    const PlayHistory::Counts legacy{{path, 9}, {L"old.mp3", 3}};
+    store.SavePlayCount(legacy);
+    PlayHistory plays;
+    plays.Load(file, store.LoadPlayCount());
+    std::tm local{};
+    local.tm_year = 126;
+    local.tm_mday = 1;
+    local.tm_hour = 12;
+    local.tm_isdst = -1;
+    auto first = std::mktime(&local);
+    local.tm_mday = 2;
+    auto second = std::mktime(&local);
+    CHECK(plays.TopSongs("2026-01-01", "2026-01-02", false).empty());
+    plays.Begin(path, 100, 0);
+    CHECK(!plays.Update(54.999, first));
+    plays.Begin(path, 100, 54.999);
+    CHECK(!plays.Update(55, first)); // previous load does not carry over
+    CHECK(plays.Update(109.999, first));
+    CHECK(!plays.Update(220, first));
+    plays.Begin(path, 200, 220);
+    CHECK(!plays.Update(329, first));
+    CHECK(plays.Update(330, second));
+    plays.Begin(path, 0, 330);
+    CHECK(!plays.Update(400, second));
+    CHECK(plays.Save());
+    CHECK(store.LoadPlayCount() == legacy);
+    plays.Load(file, store.LoadPlayCount());
+    auto day = plays.TopSongs("2026-01-02", "2026-01-02", false);
+    CHECK(day.size() == 1 && day[0].first == path && day[0].second == 1);
+    auto both = plays.TopSongs("2026-01-01", "2026-01-02", false);
+    CHECK(both.size() == 1 && both[0].second == 2);
+    auto all = plays.TopSongs("", "", true);
+    CHECK(all.size() == 2 && all[0].second == 11 && all[1].second == 3);
+    for (int i = 0; i < 25; ++i) {
+        plays.Begin(std::to_wstring(i), 1, 400 + i);
+        CHECK(plays.Update(401 + i, second));
+    }
+    CHECK(plays.TopSongs("", "", true).size() == 20);
+    RemoveTestDir(dir);
+}
+
+void TestWeeklySummaries() {
+    ListeningHistory history;
+    auto add = [&](int year, int month, int day) {
+        std::tm noon{};
+        noon.tm_year = year - 1900;
+        noon.tm_mon = month - 1;
+        noon.tm_mday = day;
+        noon.tm_hour = 12;
+        noon.tm_isdst = -1;
+        history.AddSession(60, std::mktime(&noon));
+    };
+    add(2020, 12, 28);
+    add(2021, 1, 3);
+    add(2021, 1, 4);
+    add(2024, 2, 29);
+    add(2025, 12, 29);
+    add(2026, 1, 5);
+    StatsExportData data;
+    data.weeklyRecords = history.GetWeeklySummaries("2020-12-28", "2026-01-05");
+    const auto& weeks = data.weeklyRecords;
+    CHECK(weeks.size() == 5);
+    if (weeks.size() != 5) return;
+    CHECK(weeks[0].label == L"第53周");
+    CHECK(weeks[0].dateRange == L"12/28-01/03");
+    CHECK(weeks[0].seconds == 120);
+    CHECK(weeks[1].label == L"第1周");
+    CHECK(weeks[2].label == L"第9周");
+    CHECK(weeks[3].label == L"第1周");
+    CHECK(weeks[4].label == L"第2周");
+    CHECK_STR_CONTAINS(data.ToCsv(ExportOptions{}), "第53周");
+    CHECK_STR_CONTAINS(data.ToJson(ExportOptions{}), "第53周");
+}
+
 void TestStatsExport() {
     StatsExportData data;
     data.dailyRecords.push_back({ L"2026-12-08", L"周一", 125.0 });
@@ -1565,7 +1647,9 @@ void TestAudioSpeedMatrix() {
         PrimeAudioEngine(eng);
         eng.Play();
         const double expectedSec = 0.25 / speed;
+        const auto renderedAtStart = eng.GetRenderedMediaSeconds();
         AudioRenderStats st = RenderAudio(eng, cap, expectedSec + 0.45, 480, 6, true);
+        CHECK(std::fabs(eng.GetRenderedMediaSeconds() - renderedAtStart - 0.25) < 0.001);
         CHECK(st.finite);
         CHECK(cap.endCount == 1);
         CHECK(cap.lastEndValid);
@@ -1614,6 +1698,7 @@ void TestAudioPauseFadeSeekAndStale() {
     AudioRenderStats before = RenderAudio(eng, cap, 0.3, 480, 6, false);
     CHECK(before.peak > 0.1);
     double posBefore = eng.GetPosition();
+    const double heardBeforeSeek = eng.GetRenderedMediaSeconds();
     CHECK(posBefore > 0.15 && posBefore < 0.45);
 
     // 定位: 首次回调丢弃旧代次缓冲并输出静音, 随后从新位置继续
@@ -1625,7 +1710,9 @@ void TestAudioPauseFadeSeekAndStale() {
     double flushPeak = 0.0;
     for (float v : flushBuf) flushPeak = std::max(flushPeak, (double)std::fabs(v));
     CHECK(flushPeak == 0.0);
+    CHECK(eng.GetRenderedMediaSeconds() == heardBeforeSeek);
     AudioRenderStats afterSeek = RenderAudio(eng, cap, 0.25, 480, 6, false);
+    CHECK(std::fabs(eng.GetRenderedMediaSeconds() - heardBeforeSeek - (eng.GetPosition() - 0.5)) < 0.001);
     CHECK(afterSeek.peak > 0.1);
     CHECK(eng.GetPosition() > 0.62 && eng.GetPosition() < 0.95);
 
@@ -1646,7 +1733,9 @@ void TestAudioPauseFadeSeekAndStale() {
     CHECK(fadeEnd - fadeStart > 0.12 && fadeEnd - fadeStart < 0.35);
 
     // 暂停期间完全静音且位置不推进
+    const double heardAtPause = eng.GetRenderedMediaSeconds();
     AudioRenderStats paused = RenderAudio(eng, cap, 0.15, 480, 6, false);
+    CHECK(eng.GetRenderedMediaSeconds() == heardAtPause);
     CHECK(paused.peak == 0.0);
     CHECK(std::fabs(eng.GetPosition() - fadeEnd) < 1e-9);
 
@@ -2145,6 +2234,8 @@ int main() {
     TestAudioBalanceAndReplay();
     TestAudioResamplerHeadroomAndFinite();
     TestAudioFinalClampAfterGain();
+    TestValidPlays();
+    TestWeeklySummaries();
     TestStatsExport();
     TestMarquee();
 

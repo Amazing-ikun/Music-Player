@@ -1,11 +1,86 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "ListeningHistory.h"
 #include "TextFile.h"
+#include <chrono>
+#include <charconv>
+#include <cmath>
+#include <climits>
 #include <ctime>
 #include <cstdio>
 #include <vector>
 #include <algorithm>
 #include <windows.h>
+
+void PlayHistory::Load(const std::wstring& file, Counts legacy) {
+    m_file = file;
+    m_legacy = std::move(legacy);
+    m_daily.clear();
+    m_current.clear();
+    m_dirty = false;
+    for (const auto& line : ReadLinesAuto(file)) {
+        // YYYY-MM-DD<TAB>count<TAB>path. Windows paths may contain '='.
+        if (line.size() < 14 || line[10] != L'\t') continue;
+        auto sep = line.find(L'\t', 11);
+        if (sep == std::wstring::npos || sep + 1 == line.size()) continue;
+        auto date = WideToUtf8(line.substr(0, 10));
+        int y, m, d;
+        if (sscanf(date.c_str(), "%4d-%2d-%2d", &y, &m, &d) != 3 ||
+            !(std::chrono::year{y}/m/d).ok()) continue;
+        auto digits = WideToUtf8(line.substr(11, sep - 11));
+        int count = 0;
+        auto end = digits.data() + digits.size();
+        auto parsed = std::from_chars(digits.data(), end, count);
+        if (parsed.ec == std::errc{} && parsed.ptr == end && count > 0)
+            m_daily[date][line.substr(sep + 1)] = count;
+    }
+}
+
+bool PlayHistory::Save() {
+    if (!m_dirty) return true;
+    std::string bytes;
+    for (const auto& [date, songs] : m_daily)
+        for (const auto& [path, count] : songs)
+            bytes += date + "\t" + std::to_string(count) + "\t" + WideToUtf8(path) + "\n";
+    if (!WriteAtomicFile(m_file, bytes)) return false;
+    m_dirty = false;
+    return true;
+}
+
+void PlayHistory::Begin(const std::wstring& path, double length, double rendered) {
+    m_current = length > 0 && std::isfinite(length) ? path : L"";
+    m_threshold = rendered + length * 0.55;
+}
+
+bool PlayHistory::Update(double rendered, time_t now) {
+    // Tolerate sub-microsecond rounding of successive audio buffers.
+    if (m_current.empty() || !(rendered + 1e-7 >= m_threshold)) return false;
+    auto& count = m_daily[ListeningHistory::DateOfTime(now)][m_current];
+    if (count < INT_MAX) ++count;
+    m_current.clear(); // One credit per load, including each repeat.
+    m_dirty = true;
+    return true;
+}
+
+std::vector<std::pair<std::wstring, int>> PlayHistory::TopSongs(
+    const std::string& from, const std::string& to, bool all) const {
+    Counts totals;
+    if (all) totals = m_legacy;
+    for (auto it = all ? m_daily.begin() : m_daily.lower_bound(from);
+         it != m_daily.end() && (all || it->first <= to); ++it) {
+        for (const auto& [path, count] : it->second) {
+            auto& total = totals[path];
+            total += (std::min)(count, INT_MAX - total);
+        }
+    }
+    std::vector<std::pair<std::wstring, int>> result(totals.begin(), totals.end());
+    const auto limit = (std::min)(result.size(), size_t{20});
+    std::partial_sort(result.begin(), result.begin() + limit, result.end(),
+        [](const auto& a, const auto& b) {
+            return a.second != b.second ? a.second > b.second : a.first < b.first;
+        });
+    result.resize(limit);
+    return result;
+}
 
 // ---- helpers ----
 
@@ -257,16 +332,13 @@ std::wstring ListeningHistory::GetWeekday(int year, int month, int day) {
     return names[t.tm_wday % 7];
 }
 
-int ListeningHistory::GetISOWeek(int year, int month, int day) {
-    struct tm t = {};
-    t.tm_year = year - 1900;
-    t.tm_mon = month - 1;
-    t.tm_mday = day;
-    t.tm_isdst = -1;
-    mktime(&t);
-    char buf[8];
-    strftime(buf, sizeof(buf), "%V", &t);
-    return atoi(buf);
+int ListeningHistory::GetISOWeek(int y, int m, int d) {
+    using namespace std::chrono;
+    // ISO weeks belong to the year of their Thursday, including at New Year.
+    const sys_days date{year{y} / m / d};
+    const auto thursday = date + days{4 - static_cast<int>(weekday{date}.iso_encoding())};
+    const sys_days jan1{year_month_day{thursday}.year() / January / 1};
+    return 1 + static_cast<int>((thursday - jan1).count() / 7);
 }
 
 std::string ListeningHistory::GetMonday(const std::string& date) {

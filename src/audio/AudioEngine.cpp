@@ -118,6 +118,7 @@ struct AudioEngine::Impl {
     std::atomic<float> m_songGain{1.0f};
     std::atomic<double> m_speed{1.0};
     std::atomic<double> m_positionSec{0.0};
+    std::atomic<double> m_renderedMediaSec{0.0};
     std::atomic<double> m_lengthSec{0.0};
     std::atomic<uint32_t> m_srcRate{44100};
     std::atomic<uint64_t> m_totalSourceFrames{0};
@@ -322,6 +323,7 @@ struct AudioEngine::Impl {
         uint64_t consumed = 0;
         bool hasPosition = false;
         double pos = m_lastConsumedPos;
+        double rendered = 0.0;
 
         while (outIndex < frameCount) {
             if (m_fadeLocalMode == FadeOutDone) break;
@@ -361,6 +363,7 @@ struct AudioEngine::Impl {
             n = (uint32_t)std::min<uint64_t>(n, avail);
             if (n == 0) break;
 
+            const auto remainingBefore = m_curRemain;
             for (uint32_t i = 0; i < n; ++i) {
                 if (m_fadeLocalMode == FadeOutDone) break;
 
@@ -414,6 +417,9 @@ struct AudioEngine::Impl {
                 if (m_fadeLocalMode == FadeOutDone) break;
             }
 
+            // Each buffer describes its source timeline even across speed changes.
+            rendered += (m_curMeta.mediaEnd - m_curMeta.mediaStart) *
+                        (remainingBefore - m_curRemain) / m_curTotal;
             if (m_curRemain == 0) {
                 m_lastConsumedPos = m_curMeta.mediaEnd;
                 pos = m_curMeta.mediaEnd;
@@ -430,6 +436,9 @@ struct AudioEngine::Impl {
 
         m_readPos.store(m_consumerRead, std::memory_order_release);
         if (consumed > 0) {
+            // Single writer (audio callback), UI reads a snapshot.
+            m_renderedMediaSec.store(m_renderedMediaSec.load(std::memory_order_relaxed) + rendered,
+                                     std::memory_order_relaxed);
             if (hasPosition) {
                 m_lastConsumedPos = pos;
                 m_positionSec.store(pos, std::memory_order_release);
@@ -1682,6 +1691,10 @@ double AudioEngine::GetPosition() const {
     if (!std::isfinite(pos) || pos < 0.0) pos = 0.0;
     if (len > 0.0 && pos > len) pos = len;
     return pos;
+}
+
+double AudioEngine::GetRenderedMediaSeconds() const {
+    return m_impl->m_renderedMediaSec.load(std::memory_order_relaxed);
 }
 
 double AudioEngine::GetLength() const {

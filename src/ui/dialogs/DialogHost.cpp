@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "DialogHost.h"
 #include "DialogUi.h"
+#include "Resource.h"
 #include <algorithm>
 #include <commctrl.h>
 #include <vector>
@@ -104,7 +105,8 @@ HWND CreateDialogWindow(const DialogWindowSpec& spec) {
     wc.style         = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc   = spec.proc;
     wc.hInstance     = spec.hInst;
-    wc.hIcon         = spec.icon ? spec.icon : LoadIcon(NULL, IDI_APPLICATION);
+    wc.hIcon         = spec.icon ? spec.icon : LoadIconW(spec.hInst, MAKEINTRESOURCEW(IDI_APP_ICON));
+    if (!wc.hIcon) wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
     wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
     wc.hbrBackground = nullptr;   // 各对话框自绘主题背景, 避免白色闪烁
     wc.lpszClassName = spec.className;

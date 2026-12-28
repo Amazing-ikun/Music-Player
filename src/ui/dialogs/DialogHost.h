@@ -31,5 +31,6 @@ void UnregisterDialogClass(HINSTANCE hInst, const wchar_t* className);
 // 模态消息循环: 禁用 owner(和可选 alsoDisable), 直到对话框销毁, 然后恢复。
 // filter 返回 true 表示该消息已被消费, 不再 Translate/Dispatch。
 using DialogMsgFilter = bool (*)(HWND hDlg, const MSG& msg);
+void CloseModalDialog(HWND hDlg);
 void RunModalDialog(HWND hDlg, HWND owner, HWND alsoDisable = nullptr,
                     DialogMsgFilter filter = nullptr);

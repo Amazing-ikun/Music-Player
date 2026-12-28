@@ -614,11 +614,6 @@ static LRESULT CALLBACK StatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) 
     }
     if (!c) return DefWindowProcW(hDlg, msg, wp, lp);
     if (msg == WM_CLOSE) { DestroyWindow(hDlg); return 0; }
-    if (msg == WM_DESTROY) {
-        HWND hOwner = GetWindow(hDlg, GW_OWNER);
-        if (hOwner && IsWindow(hOwner)) PostMessage(hOwner, WM_APP_BRING_TO_TOP, 0, 0);
-        return 0;
-    }
     if (msg == WM_NCDESTROY) {
         auto* ctx = (StatsDlgCtx*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
         if (ctx) {

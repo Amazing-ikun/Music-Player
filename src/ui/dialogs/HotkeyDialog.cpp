@@ -212,7 +212,7 @@ LRESULT CALLBACK HotkeyDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
-    if (msg == WM_CLOSE) { DestroyWindow(hDlg); return 0; }
+    if (msg == WM_CLOSE) { CloseModalDialog(hDlg); return 0; }
     if (msg == WM_NCDESTROY) {
         DialogUi::DestroyFont(ctx->hFont);
         DialogUi::DestroyFont(ctx->hTitleFont);
@@ -243,12 +243,12 @@ LRESULT CALLBACK HotkeyDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
             if (ctx->out && ctx->count > 0)
                 std::copy(ctx->work.begin(), ctx->work.end(), ctx->out);
             ctx->result = 1;
-            DestroyWindow(hDlg);
+            CloseModalDialog(hDlg);
             return 0;
         }
         if (ctrlId == IDCANCEL) {
             if (ctx->recording >= 0) CancelRecording(ctx);
-            DestroyWindow(hDlg);
+            CloseModalDialog(hDlg);
             return 0;
         }
         return 0;

@@ -1142,16 +1142,22 @@ void TestValidPlays() {
     auto second = std::mktime(&local);
     CHECK(plays.TopSongs("2026-01-01", "2026-01-02", false).empty());
     plays.Begin(path, 100, 0);
-    CHECK(!plays.Update(54.999, first));
-    plays.Begin(path, 100, 54.999);
-    CHECK(!plays.Update(55, first)); // previous load does not carry over
-    CHECK(plays.Update(109.999, first));
+    CHECK(!plays.Update(59.999, first));
+    plays.Begin(path, 100, 59.999);
+    CHECK(!plays.Update(60, first)); // previous load does not carry over
+    CHECK(plays.Update(119.999, first));
     CHECK(!plays.Update(220, first));
     plays.Begin(path, 200, 220);
-    CHECK(!plays.Update(329, first));
-    CHECK(plays.Update(330, second));
-    plays.Begin(path, 0, 330);
+    CHECK(!plays.Update(339.999, first));
+    CHECK(plays.Update(340, second));
+    plays.Begin(path, 0, 340);
     CHECK(!plays.Update(400, second));
+
+    PlayHistory longTrack;
+    longTrack.Begin(path, 2400, 100);
+    CHECK(!longTrack.Update(399.999, first));
+    CHECK(longTrack.Update(400, first));
+    CHECK(!longTrack.Update(1540, first));
     CHECK(plays.Save());
     CHECK(store.LoadPlayCount() == legacy);
     plays.Load(file, store.LoadPlayCount());
@@ -2115,6 +2121,22 @@ void TestAudioFinalClampAfterGain() {
 }  // namespace
 
 static void TestLyricLayout() {
+    struct Row { float height; float top = 0; };
+    std::vector<Row> rows{{48}, {72}, {96}};
+    for (float view : {180.0f, 401.0f, 720.0f}) {
+        const float maxScroll = LyricLayout::PositionRows(rows, view, true) - view;
+        CHECK(rows[0].top + 24 == view / 2);
+        CHECK(rows[1].top == rows[0].top + 48);
+        CHECK(rows[2].top == rows[1].top + 72);
+        CHECK(rows[2].top + 48 - maxScroll == view / 2);
+        std::vector<Row> single{{48}};
+        CHECK(LyricLayout::PositionRows(single, view, true) == view);
+        CHECK(single[0].top + 24 == view / 2);
+    }
+    CHECK(LyricLayout::PositionRows(rows, 401, false) == 234);
+    CHECK(rows[0].top == 8 && rows[1].top == 56 && rows[2].top == 128);
+    CHECK(LyricLayout::EdgePadding(80, 100) == 0);
+
     using namespace Gdiplus;
     GdiplusStartupInput input;
     ULONG_PTR token{};

@@ -148,6 +148,13 @@ void UnregisterDialogClass(HINSTANCE hInst, const wchar_t* className) {
     UnregisterClassW(className, hInst);
 }
 
+void CloseModalDialog(HWND hDlg) {
+    // Let Windows activate the owner directly when the active dialog disappears.
+    if (HWND owner = GetWindow(hDlg, GW_OWNER))
+        EnableWindow(owner, TRUE);
+    DestroyWindow(hDlg);
+}
+
 void RunModalDialog(HWND hDlg, HWND owner, HWND alsoDisable,
                     DialogMsgFilter filter) {
     if (owner) EnableWindow(owner, FALSE);
@@ -162,6 +169,8 @@ void RunModalDialog(HWND hDlg, HWND owner, HWND alsoDisable,
     }
 
     if (alsoDisable) EnableWindow(alsoDisable, TRUE);
-    if (owner) EnableWindow(owner, TRUE);
-    if (owner) SetForegroundWindow(owner);
+    if (owner && IsWindow(owner) && !IsWindowEnabled(owner)) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
 }

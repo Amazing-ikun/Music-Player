@@ -7,6 +7,10 @@ const wchar_t* APP_VERSION = APP_VERSION_STRING_W;
 
 // Changelog — shown in the About dialog
 const wchar_t* CHANGELOG =
+    L"v2.8.1\r\n"
+    L"  - 优化关闭个性化、配置快捷键和统计窗口时的主页重绘，减少图标白块和闪烁。\r\n"
+    L"  - 唱片页根据首尾歌词高度动态留白，让第一句和最后一句也能居中高亮。\r\n"
+    L"  - 单次累计播放达到歌曲时长的 60% 或 5 分钟即计一次有效播放，跳过的部分不计。\r\n\r\n"
     L"v2.8.0\r\n"
     L"  - 优化主页收起和展开侧栏时的局部重绘，减少矩形色块闪现。\r\n"
     L"  - 从统计窗口打开年度报告，按年份查看听歌日历、日均时长、连续天数和月度趋势。\r\n"

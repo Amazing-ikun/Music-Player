@@ -539,7 +539,6 @@ struct NowPlayingView::Impl {
         GP::StringFormat fmt;
         LyricLayout::Configure(g, fmt);
 
-        float y = 8.0f;
         for (auto& u : units) {
             std::wstring shown = u.text.empty() ? L"···" : u.text;
             // Reserve both weights so changing the active line cannot shift the list.
@@ -547,13 +546,11 @@ struct NowPlayingView::Impl {
             float th = 0.0f;
             if (showTranslation && !u.translation.empty())
                 th = LyricLayout::MeasureTextHeight(g, u.translation, transFont, width, fmt);
-            u.top = y;
             u.mainH = mh;
             u.transH = th;
             u.height = mh + (th > 0.0f ? (px(5) + th) : 0.0f) + px(18);
-            y += u.height;
         }
-        contentHeight = y + 10.0f;
+        contentHeight = LyricLayout::PositionRows(units, LyricViewportHeight(), synced);
         scroll = std::clamp(scroll, 0.0f, MaxScroll());
         scrollTarget = std::clamp(scrollTarget, 0.0f, MaxScroll());
         if (!synced) {
@@ -584,7 +581,7 @@ struct NowPlayingView::Impl {
         if (contentHeight <= view) return 0.0f;
         const auto& u = units[unitIndex];
         float center = u.top + u.height * 0.5f;
-        float target = center - view * 0.45f;
+        float target = center - view * 0.5f;
         return std::clamp(target, 0.0f, MaxScroll());
     }
 
@@ -1114,7 +1111,7 @@ struct NowPlayingView::Impl {
             bool active = synced && i == currentUnit;
             if (active && !hc) {
                 GP::SolidBrush glow(GP::Color(26, 255, 255, 255));
-                g.FillRectangle(&glow, (GP::REAL)lyricsRect.left + 2.0f, (GP::REAL)y + px(4),
+                g.FillRectangle(&glow, (GP::REAL)lyricsRect.left + 2.0f, (GP::REAL)y + px(10) * 0.5f,
                                 (GP::REAL)(lyricsRect.right - lyricsRect.left) - 4.0f,
                                 u.height - px(10));
                 GP::SolidBrush accent(ToColor(accentColor));

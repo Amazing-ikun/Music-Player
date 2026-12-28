@@ -5,8 +5,24 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <vector>
 
 namespace LyricLayout {
+inline float EdgePadding(float viewport, float rowHeight) {
+    return (std::max)(0.0f, (viewport - rowHeight) * 0.5f);
+}
+
+template<class Row>
+inline float PositionRows(std::vector<Row>& rows, float viewport, bool synced) {
+    if (rows.empty()) return 0.0f;
+    float y = synced ? EdgePadding(viewport, rows.front().height) : 8.0f;
+    for (auto& row : rows) {
+        row.top = y;
+        y += row.height;
+    }
+    return y + (synced ? EdgePadding(viewport, rows.back().height) : 10.0f);
+}
+
 inline void Configure(Gdiplus::Graphics& g, Gdiplus::StringFormat& fmt) {
     g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
     fmt.SetAlignment(Gdiplus::StringAlignmentNear);

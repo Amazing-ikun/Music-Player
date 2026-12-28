@@ -864,6 +864,9 @@ private:
                 return DefWindowProcW(m_hwnd, msg, wp, lp);
             }
             case WM_CTLCOLORBTN: {
+                // DrawControl paints the wallpaper or bar beneath each icon.
+                if ((GetWindowLongPtrW((HWND)lp, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW)
+                    return (LRESULT)GetStockObject(HOLLOW_BRUSH);
                 return DefWindowProcW(m_hwnd, msg, wp, lp);
             }
             default:
@@ -3181,9 +3184,14 @@ private:
         m_settings = candidate;
         m_appliedPrefs = draft;
         if (m_appliedPrefs.wallpaperFile.empty()) m_appliedPrefs.wallpaperEnabled = false;
-        ApplyRuntimePrefs(m_appliedPrefs, L"", false);
+        RestoreAppliedAppearance();
         Wallpaper::CleanupUnused(dataDir, keep);
         return true;
+    }
+
+    void RestoreAppliedAppearance() {
+        if (m_runtimePrefs != m_appliedPrefs || !m_previewSourceAbs.empty())
+            ApplyRuntimePrefs(m_appliedPrefs, L"", false);
     }
 
     void ShowPersonalization() {
@@ -3195,7 +3203,7 @@ private:
             return CommitPersonalization(draft, req);
         };
         cb.onCancel = [this]() {
-            ApplyRuntimePrefs(m_appliedPrefs, L"", false);
+            RestoreAppliedAppearance();
             Wallpaper::CleanupUnused(GetDataDirectory(), m_appliedPrefs.wallpaperFile);
         };
         cb.getTarget = [this](int& cw, int& ch, int& bh) -> bool {

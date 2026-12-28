@@ -533,7 +533,7 @@ void CancelAndClose(PersonalizeCtx* c, HWND hDlg) {
         c->stagedDisplayName.clear();
         c->stagedCommitted = false;
     }
-    DestroyWindow(hDlg);
+    CloseModalDialog(hDlg);
 }
 
 void ChooseWallpaper(PersonalizeCtx* c) {
@@ -722,7 +722,7 @@ LRESULT CALLBACK PersonalizeDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_COMMAND) {
         int id = LOWORD(wp);
         if (id == IDOK) {
-            if (ApplyDraft(c)) DestroyWindow(hDlg);
+            if (ApplyDraft(c)) CloseModalDialog(hDlg);
             return 0;
         }
         if (id == IDCANCEL) { CancelAndClose(c, hDlg); return 0; }

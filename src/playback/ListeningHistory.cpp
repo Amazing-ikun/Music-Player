@@ -49,7 +49,7 @@ bool PlayHistory::Save() {
 
 void PlayHistory::Begin(const std::wstring& path, double length, double rendered) {
     m_current = length > 0 && std::isfinite(length) ? path : L"";
-    m_threshold = rendered + length * 0.55;
+    m_threshold = rendered + (std::min)(length * 0.60, 300.0);
 }
 
 bool PlayHistory::Update(double rendered, time_t now) {

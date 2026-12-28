@@ -49,6 +49,7 @@
 #include "PlaylistSidebar.h"
 #include "Theme.h"
 #include "Wallpaper.h"
+#include "WallpaperEffects.h"
 #include "WallpaperCrop.h"
 #include "DialogUi.h"
 #include "PlaylistActions.h"
@@ -290,6 +291,7 @@ private:
     Theme::Prefs m_runtimePrefs;
     Theme::Palette m_palette;
     bool m_themeReady = false;
+    int m_listLeft = 0, m_listTop = 0, m_sidebarWidth = 0;
     bool m_systemDark = false;
     bool m_hc = false;
     std::wstring m_previewSourceAbs;
@@ -536,8 +538,8 @@ private:
         if (owner && owner->m_nowPlayingActive) {
             color = pal.highContrast ? GetSysColor(COLOR_WINDOWTEXT) : RGB(234, 240, 250);
         }
-        SetTextColor(dc, color);
-        DrawTextW(dc, text.c_str(), (int)text.size(), &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SetTextColor(dc, owner ? owner->LocalForeground(hwnd, rc, color) : color);
+        Theme::DrawLabel(owner ? owner->BarTextStyle() : 0, dc, text.c_str(), (int)text.size(), &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         if (old) SelectObject(dc, old);
         RestoreDC(dc, saved);
     }
@@ -614,8 +616,16 @@ private:
         HFONT font = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
         HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, (owner && hwnd == owner->m_heading) ? pal.text : pal.textSecondary);
-        DrawTextW(dc, text.c_str(), (int)text.size(), &rc,
+        COLORREF color = (owner && hwnd == owner->m_heading) ? pal.text : pal.textSecondary;
+        if (painted) {
+            RECT ink = rc;
+            SIZE size{};
+            GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &size);
+            ink.right = std::min(rc.right, rc.left + size.cx);
+            color = owner->LocalForeground(hwnd, ink, color);
+        }
+        SetTextColor(dc, color);
+        Theme::DrawLabel(pal.textStyle, dc, text.c_str(), (int)text.size(), &rc,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         if (old) SelectObject(dc, old);
         RestoreDC(dc, saved);
@@ -693,6 +703,11 @@ private:
                             ? line->owner->m_palette.barText : line->owner->m_palette.barSubText;
                     }
                 }
+                if (line->owner) {
+                    RECT ink = rc;
+                    ink.right = std::min(rc.right, rc.left + line->textWidth);
+                    textColor = line->owner->LocalForeground(hwnd, ink, textColor);
+                }
                 SetTextColor(dc, textColor);
                 HFONT font = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
                 HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
@@ -700,7 +715,7 @@ private:
                 int x = line->overflow ? line->x : 0;
                 draw.left = rc.left + x;
                 draw.right = draw.left + std::max(line->textWidth + 8, (int)(rc.right - rc.left) + 8);
-                DrawTextW(dc, line->text.c_str(), (int)line->text.size(), &draw,
+                Theme::DrawLabel(line->owner ? line->owner->BarTextStyle() : 0, dc, line->text.c_str(), (int)line->text.size(), &draw,
                           DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
                 if (old) SelectObject(dc, old);
             }
@@ -746,7 +761,12 @@ private:
             case WM_CREATE:            OnCreate();                  return 0;
             case LyricsController::ScanDone: m_lyricsCtl.FinishScan(); return 0;
             case WM_APP+245: m_headingPending=false; Heading(); return 0;
-            case WM_DRAWITEM: DrawControl(*reinterpret_cast<DRAWITEMSTRUCT*>(lp)); return TRUE;
+            case WM_DRAWITEM: {
+                const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+                if (item.hwndItem == m_cover) DrawCoverButton(item);
+                else DrawControl(item);
+                return TRUE;
+            }
             case WM_CTLCOLORLISTBOX:
                 if ((HWND)lp==m_sidebar.hwnd) {
                     SetBkMode((HDC)wp, TRANSPARENT);
@@ -775,15 +795,16 @@ private:
             case WM_CLOSE:             OnCloseRequest();            return 0;
             case WM_DPICHANGED: ChangeDpi(HIWORD(wp), *reinterpret_cast<RECT*>(lp)); return 0;
             case WM_SIZE:              OnSize(LOWORD(lp), HIWORD(lp)); return 0;
+            case WM_WINDOWPOSCHANGED: {
+                const bool showing = (reinterpret_cast<WINDOWPOS*>(lp)->flags & SWP_SHOWWINDOW) != 0;
+                LRESULT result = DefWindowProcW(m_hwnd, msg, wp, lp);
+                // WM_SHOWWINDOW precedes visibility. The list overlay and bar compositor
+                // both require a visible parent, including when restoring without a resize.
+                if (showing && IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd))
+                    LayoutControls(false, true);
+                return result;
+            }
             case WM_SHOWWINDOW:
-                if (m_heading && wp != FALSE && !IsIconic(m_hwnd)) {
-                    // 显示窗口后客户区尺寸可能与创建时不同, 重新布局并同步壁纸配置
-                    LayoutControls();
-                    if (m_themeReady) {
-                        ConfigureWallpaper(false);
-                        InvalidateAllThemed();
-                    }
-                }
                 if (m_nowPlaying.Hwnd())
                     m_nowPlaying.OnHostVisibilityChanged(wp != FALSE && !IsIconic(m_hwnd));
                 SyncLyricClock(wp == FALSE);
@@ -1290,7 +1311,7 @@ private:
         }
     }
 
-    void LayoutControls(bool sidebarOnly = false) {
+    void LayoutControls(bool sidebarOnly = false, bool showing = false) {
         if (!m_heading || !m_btnPlay) return;
         RECT rc{};
         GetClientRect(m_hwnd,&rc);
@@ -1302,6 +1323,9 @@ private:
         int left=sidebarDocked?std::max(175,w*193/1000):0;
         int top=compact?62:80, panel=compact?72:84, y=h-panel;
         m_barTop = m_px(y); m_barHeight = rc.bottom - m_barTop;
+        m_listLeft = m_px(left);
+        m_listTop = m_px(top);
+        m_sidebarWidth = narrow ? m_px(215) : m_listLeft;
         const bool switching = m_lastPageActive != m_nowPlayingActive;
         sidebarOnly = sidebarOnly && !switching && !m_nowPlayingActive && m_themeReady;
         if (sidebarOnly && narrow) {
@@ -1322,7 +1346,7 @@ private:
         auto position = [&](HWND item, int x, int y, int width, int height, UINT flags) {
             if (!item) return;
             flags |= SWP_NOACTIVATE | SWP_NOREDRAW;
-            if (sidebarOnly) flags |= SWP_NOCOPYBITS;
+            if (switching || sidebarOnly) flags |= SWP_NOCOPYBITS;
             if (switching || sidebarOnly) moves.push_back({item,x,y,width,height,flags});
             else SetWindowPos(item, nullptr, x,y,width,height,flags);
         };
@@ -1402,6 +1426,7 @@ private:
                 if (freezeList) m_playlistView.SetLayoutRedraw(false);
                 applyMoves();
                 if (freezeList) m_playlistView.SetLayoutRedraw(true);
+                SyncWallpaperColors();
                 // Wallpaper coordinates and playback controls did not change.
                 // The owner-drawn list box alone needs its background erased.
                 RECT page{0,0,rc.right,m_barTop};
@@ -1440,24 +1465,24 @@ private:
         place(m_btnMute,w-volume,mid-18,34,36);
         place(m_sliderVol,w-volume+34,mid-15,volume-45,30);
         position(m_staticVolPct,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_HIDEWINDOW);
-        if (switching) {
-            applyMoves();
-            if (!m_nowPlayingActive) m_nowPlaying.SetPageActive(false);
-        }
+        if (switching) applyMoves();
+        const bool returningHome = switching && !m_nowPlayingActive;
         if (!m_themeReady && (m_nowPlayingActive || m_lastPageActive)) InvalidateBottomBar();
         m_lastPageActive = m_nowPlayingActive;
-        InvalidateRect(m_hwnd,nullptr,!switching);
+        InvalidateRect(m_hwnd,nullptr,!switching && !showing);
         if (m_themeReady) {
-            if (!switching || m_nowPlayingActive) ConfigureWallpaper(true);
+            if (!switching || m_nowPlayingActive) ConfigureWallpaper(!showing);
             // Present the new layout once, without erasing its children first.
-            if (m_playlistView.Hwnd()) m_playlistView.RefreshAppearance();
-            if (m_sidebar.hwnd) m_sidebar.RefreshAppearance();
+            SyncWallpaperColors();
             RECT page{0, 0, rc.right, m_barTop};
-            bool composed = switching && PresentBottomBar(rc);
+            bool composed = (switching || showing) && PresentBottomBar(rc, returningHome);
             if (!composed) InvalidateBottomBar();
             RedrawWindow(m_hwnd,composed ? &page : nullptr,nullptr,
-                         RDW_INVALIDATE|(switching ? RDW_NOERASE : RDW_ERASE)|RDW_ALLCHILDREN|RDW_UPDATENOW);
+                         RDW_INVALIDATE|(returningHome || (!switching && !showing) ? RDW_ERASE : RDW_NOERASE)|
+                         RDW_ALLCHILDREN|RDW_UPDATENOW);
         }
+        // Release the record buffers after the synchronous home repaint.
+        if (returningHome) m_nowPlaying.SetPageActive(false);
     }
 
     bool WallpaperShown() const {
@@ -1483,6 +1508,8 @@ private:
         cfg.sourcePath = ResolveWallpaperSource(m_runtimePrefs, m_previewSourceAbs);
         cfg.visible = m_runtimePrefs.wallpaperVisible;
         cfg.blur = m_runtimePrefs.wallpaperBlur;
+        cfg.barBlur = m_runtimePrefs.barBlur;
+        cfg.barVisible = m_runtimePrefs.barVisible;
         cfg.coverBar = m_runtimePrefs.wallpaperBar;
         cfg.dark = m_palette.dark;
         cfg.highContrast = m_palette.highContrast;
@@ -1517,6 +1544,7 @@ private:
     void OnWallpaperTimer() {
         if (m_nowPlayingActive) return;
         m_wallpaper.Rebuild();
+        SyncWallpaperColors();
         InvalidateAllThemed();
     }
 
@@ -1607,8 +1635,63 @@ private:
             RECT top{0, 0, w, std::min(topH, barTop)};
             FillSolid(dc, top, m_palette.topBg);
         }
-        RECT line{0, barTop, w, barTop + 1};
-        FillSolid(dc, line, m_palette.barBorder);
+        if (!(painted && m_runtimePrefs.wallpaperBar)) {
+            RECT line{0, barTop, w, barTop + 1};
+            FillSolid(dc, line, m_palette.barBorder);
+        }
+    }
+
+    int BarTextStyle() const {
+        return m_runtimePrefs.wallpaperBar && !m_nowPlayingActive ? m_palette.textStyle : 0;
+    }
+
+    COLORREF LocalForeground(HWND child, RECT area, COLORREF fallback) const {
+        if (!WallpaperShown() || m_runtimePrefs.wallpaperForeground != 4) return fallback;
+        MapWindowPoints(child, m_hwnd, reinterpret_cast<POINT*>(&area), 2);
+        if (area.top >= m_barTop && !m_runtimePrefs.wallpaperBar) return fallback;
+        COLORREF color = m_wallpaper.Foreground(area, m_runtimePrefs);
+        return color == CLR_INVALID ? fallback : color;
+    }
+
+    // Only home controls receive wallpaper overrides. Leave the global theme intact.
+    void SyncWallpaperColors() {
+        m_palette = Theme::Current();
+        Theme::Palette list = m_palette;
+        if (WallpaperShown() && !m_wallpaper.NeedsRebuild()) {
+            const auto& cfg = m_wallpaper.ConfigRef();
+            const int w = cfg.clientW, h = cfg.clientH, bottom = h - cfg.barHeight;
+            auto secondary = [](COLORREF fg) {
+                return Theme::Blend(fg, Theme::ContrastText(fg), 0.14);
+            };
+            auto apply = [&](RECT r, COLORREF& primary, COLORREF& sub) {
+                COLORREF fg = m_wallpaper.Foreground(r, m_runtimePrefs);
+                if (fg != CLR_INVALID) {
+                    primary = fg;
+                    sub = secondary(fg);
+                }
+            };
+            apply({m_listLeft, 0, w, m_listTop}, m_palette.text, m_palette.textSecondary);
+            apply({m_listLeft, m_listTop, w, bottom}, list.text, list.textSecondary);
+            list.headerText = list.text;
+            m_palette.textStyle = list.textStyle = m_runtimePrefs.wallpaperTextStyle;
+            COLORREF side = m_wallpaper.Foreground(
+                {0, m_listLeft ? 0 : m_listTop, m_sidebarWidth, bottom}, m_runtimePrefs);
+            if (side != CLR_INVALID) m_palette.sidebarText = side;
+            if (cfg.coverBar)
+                apply({0, bottom, w, h}, m_palette.barText, m_palette.barSubText);
+        }
+        bool wp = WallpaperShown();
+        auto painter = [this](HDC dc, int dx, int dy, int w, int h, int cx, int cy) -> bool {
+            if (!WallpaperShown()) return false;
+            return m_wallpaper.PaintRegion(dc, dx, dy, w, h, cx, cy);
+        };
+        Theme::LocalForeground local;
+        if (wp && m_runtimePrefs.wallpaperForeground == 4)
+            local = [this](HWND h, RECT area, COLORREF fallback) {
+                return LocalForeground(h, area, fallback);
+            };
+        if (m_playlistView.Hwnd()) m_playlistView.SetAppearance(list, wp, painter, local);
+        if (m_sidebar.hwnd) m_sidebar.SetAppearance(m_palette, wp, painter, local);
     }
 
     void ApplyRuntimePrefs(const Theme::Prefs& prefs, const std::wstring& sourceOverride,
@@ -1621,13 +1704,7 @@ private:
         m_palette = Theme::Current();
         m_themeReady = true;
         ConfigureWallpaper(debounceWallpaper);
-        bool wp = WallpaperShown();
-        auto painter = [this](HDC dc, int dx, int dy, int w, int h, int cx, int cy) -> bool {
-            if (!WallpaperShown()) return false;
-            return m_wallpaper.PaintRegion(dc, dx, dy, w, h, cx, cy);
-        };
-        if (m_playlistView.Hwnd()) m_playlistView.SetAppearance(m_palette, wp, painter);
-        if (m_sidebar.hwnd) m_sidebar.SetAppearance(m_palette, wp, painter);
+        SyncWallpaperColors();
         m_nowPlaying.SetAccent(Theme::Blend(m_palette.accent, RGB(255, 255, 255), 0.35));
         InvalidateAllThemed();
         Theme::NotifyDialogs();
@@ -1642,8 +1719,12 @@ private:
 
     // For page or artwork changes. The normal parent DC excludes child windows, so
     // painting it and then each child exposes a mix of the two page palettes.
-    bool PresentBottomBar(const RECT& client) {
-        const int width = client.right, height = client.bottom - m_barTop;
+    bool PresentBottomBar(const RECT& client, bool includeHome = false) {
+        // On return, replace the entire record surface (including areas behind
+        // child windows) in the same blit as the new bar. Only validate the bar:
+        // the list, header and sidebar still need their normal foreground paint.
+        const int top = includeHome ? 0 : m_barTop;
+        const int width = client.right, height = client.bottom - top;
         if (width <= 0 || height <= 0 || !IsWindowVisible(m_hwnd) || IsIconic(m_hwnd)) return false;
         HDC target = GetDCEx(m_hwnd, nullptr, DCX_CACHE);
         if (!target) return false;
@@ -1653,7 +1734,7 @@ private:
         bool ok = old != nullptr;
         if (ok) {
             RECT bar{0, m_barTop, width, client.bottom};
-            SetViewportOrgEx(dc, 0, -m_barTop, nullptr);
+            SetViewportOrgEx(dc, 0, -top, nullptr);
             PaintMainBackground(dc);
             SetViewportOrgEx(dc, 0, 0, nullptr);
             for (HWND child : BarControls()) {
@@ -1665,7 +1746,7 @@ private:
                 MapWindowPoints(child, m_hwnd, &origin, 1);
                 int saved = SaveDC(dc);
                 if (!saved) { ok = false; break; }
-                SetViewportOrgEx(dc, origin.x, origin.y - m_barTop, nullptr);
+                SetViewportOrgEx(dc, origin.x, origin.y - top, nullptr);
                 IntersectClipRect(dc, 0, 0, r.right, r.bottom);
                 if (child == m_trackSeek || child == m_sliderVol || child == m_staticTime ||
                     child == m_endTime || child == m_staticSong || child == m_staticArtist) {
@@ -1681,7 +1762,7 @@ private:
                 }
                 RestoreDC(dc, saved);
             }
-            if (ok) ok = BitBlt(target, 0, m_barTop, width, height, dc, 0, 0, SRCCOPY) != FALSE;
+            if (ok) ok = BitBlt(target, 0, top, width, height, dc, 0, 0, SRCCOPY) != FALSE;
             if (ok) RedrawWindow(m_hwnd, &bar, nullptr, RDW_VALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
             SelectObject(dc, old);
         }
@@ -1698,6 +1779,29 @@ private:
             RECT bar{0,rc.bottom-m_barHeight,rc.right,rc.bottom};
             InvalidateRect(m_hwnd,&bar,TRUE);
         }
+    }
+
+    // Native button press/release and focus notifications bypass PresentBottomBar.
+    // Compose the corners and circular artwork together before touching the window.
+    void DrawCoverButton(const DRAWITEMSTRUCT& item) {
+        if (item.itemAction == ODA_FOCUS || IsRectEmpty(&item.rcItem)) return;
+        const RECT& r = item.rcItem;
+        const int w = r.right - r.left, h = r.bottom - r.top;
+        HDC buffer = CreateCompatibleDC(item.hDC);
+        HBITMAP image = buffer ? CreateCompatibleBitmap(item.hDC, w, h) : nullptr;
+        HGDIOBJ old = image ? SelectObject(buffer, image) : nullptr;
+        bool presented = false;
+        if (old) {
+            DRAWITEMSTRUCT copy = item;
+            copy.hDC = buffer;
+            copy.rcItem = {0, 0, w, h};
+            DrawControl(copy);
+            presented = BitBlt(item.hDC, r.left, r.top, w, h, buffer, 0, 0, SRCCOPY) != FALSE;
+            SelectObject(buffer, old);
+        }
+        if (image) DeleteObject(image);
+        if (buffer) DeleteDC(buffer);
+        if (!presented) DrawControl(item);
     }
 
     void DrawControl(const DRAWITEMSTRUCT& d) {
@@ -1743,7 +1847,7 @@ private:
         } else {
             bool bgPainted = DrawBarBackground(dc, b, rc.right - rc.left, rc.bottom - rc.top);
             if (!bgPainted) FillSolid(dc, rc, m_palette.barBg);
-            if (selected) {
+            if (selected && b != m_cover) {
                 if (m_nowPlayingActive) Theme::AlphaFillRect(dc, rc, RGB(255, 255, 255), 40);
                 else Theme::AlphaFillRect(dc, rc, m_palette.barSelBg, 90);
             }
@@ -1757,9 +1861,10 @@ private:
         else if (isTop) fg = m_palette.text;
         else if (m_nowPlayingActive) fg = m_palette.highContrast ? GetSysColor(COLOR_WINDOWTEXT) : RGB(236,242,252);
         else fg = m_palette.barText;
+        if (!disabled) fg = LocalForeground(b, rc, fg);
         SetTextColor(dc,fg);
         if (b==m_find) {
-            COLORREF penCol = disabled ? m_palette.textDisabled : m_palette.text;
+            COLORREF penCol = fg;
             SelectObject(dc, GetStockObject(NULL_BRUSH));
             HPEN pen=CreatePen(PS_SOLID,2,penCol);
             SelectObject(dc,pen);
@@ -1770,7 +1875,9 @@ private:
             DeleteObject(pen);
             label.clear();
         } else if (b==m_btnPlay || b==m_cover) {
-            InflateRect(&rc,-2,-2);
+            // Keep press feedback inside the round cover, including its fallback icon.
+            const int inset = 2 + (b == m_cover && selected ? m_px(1) : 0);
+            InflateRect(&rc, -inset, -inset);
             COLORREF circleColor = b==m_cover ? m_palette.accentSoft : m_palette.accent;
             bool artDrawn = b==m_cover && FillCoverArtAntiAliased(dc,rc,m_art);
             if (!artDrawn) FillCircleAntiAliased(dc,rc,circleColor);
@@ -3088,6 +3195,11 @@ private:
         p.wallpaperVisible = std::clamp(m_settings.wallpaperVisible, 0, 100);
         p.wallpaperBlur = std::clamp(m_settings.wallpaperBlur, 0, 100);
         p.wallpaperBar = m_settings.wallpaperBar;
+        p.barVisible = m_settings.barVisible;
+        p.barBlur = m_settings.barBlur;
+        p.wallpaperTextStyle = m_settings.wallpaperTextStyle;
+        p.wallpaperForeground = m_settings.wallpaperForeground;
+        p.wallpaperColor = m_settings.wallpaperColor;
         p.wallpaperZoomPermille = std::clamp(m_settings.wallpaperZoomPermille,
                                              WallpaperCrop::kZoomMinPermille,
                                              WallpaperCrop::kZoomMaxPermille);
@@ -3109,6 +3221,11 @@ private:
         m_settings.wallpaperVisible = p.wallpaperVisible;
         m_settings.wallpaperBlur = p.wallpaperBlur;
         m_settings.wallpaperBar = p.wallpaperBar;
+        m_settings.barVisible = p.barVisible;
+        m_settings.barBlur = p.barBlur;
+        m_settings.wallpaperTextStyle = p.wallpaperTextStyle;
+        m_settings.wallpaperForeground = p.wallpaperForeground;
+        m_settings.wallpaperColor = p.wallpaperColor;
         m_settings.wallpaperZoomPermille = p.wallpaperZoomPermille;
         m_settings.wallpaperCenterXPpm = p.wallpaperCenterXPpm;
         m_settings.wallpaperCenterYPpm = p.wallpaperCenterYPpm;
@@ -3169,6 +3286,11 @@ private:
         candidate.wallpaperVisible = draft.wallpaperVisible;
         candidate.wallpaperBlur = draft.wallpaperBlur;
         candidate.wallpaperBar = draft.wallpaperBar;
+        candidate.barVisible = draft.barVisible;
+        candidate.barBlur = draft.barBlur;
+        candidate.wallpaperTextStyle = draft.wallpaperTextStyle;
+        candidate.wallpaperForeground = draft.wallpaperForeground;
+        candidate.wallpaperColor = draft.wallpaperColor;
         candidate.wallpaperZoomPermille = draft.wallpaperZoomPermille;
         candidate.wallpaperCenterXPpm = draft.wallpaperCenterXPpm;
         candidate.wallpaperCenterYPpm = draft.wallpaperCenterYPpm;

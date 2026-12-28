@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "Wallpaper.h"
+#include "WallpaperEffects.h"
 #include "WallpaperCrop.h"
 #include "TextFile.h"
 #include <algorithm>
@@ -462,54 +463,6 @@ bool LoadOrientedThumbnailImpl(const std::wstring& path, int maxSide, Thumbnail&
     return false;
 }
 
-void BoxBlurLine(const BYTE* src, BYTE* dst, int count, int stride, int radius) {
-    if (radius <= 0) {
-        for (int i = 0; i < count; ++i)
-            memcpy(dst + (size_t)i * stride, src + (size_t)i * stride, 3);
-        return;
-    }
-    const int window = radius * 2 + 1;
-    long long sum[3] = {0, 0, 0};
-    auto add = [&](int idx, int sign) {
-        idx = std::clamp(idx, 0, count - 1);
-        const BYTE* p = src + (size_t)idx * stride;
-        sum[0] += sign * p[0]; sum[1] += sign * p[1]; sum[2] += sign * p[2];
-    };
-    for (int k = -radius; k <= radius; ++k) add(k, 1);
-    for (int i = 0; i < count; ++i) {
-        BYTE* d = dst + (size_t)i * stride;
-        d[0] = (BYTE)((sum[0] + window / 2) / window);
-        d[1] = (BYTE)((sum[1] + window / 2) / window);
-        d[2] = (BYTE)((sum[2] + window / 2) / window);
-        add(i + radius + 1, 1);
-        add(i - radius, -1);
-    }
-}
-
-void BoxBlurBgr(std::vector<BYTE>& px, int w, int h, int radius, int passes) {
-    if (radius <= 0 || w <= 0 || h <= 0) return;
-    // 就地模糊, 仅使用单行/单列临时缓冲, 避免占用整幅图像的额外副本
-    const int lineMax = std::max(w, h);
-    std::vector<BYTE> lineIn((size_t)lineMax * 4), lineOut((size_t)lineMax * 4);
-    for (int pass = 0; pass < passes; ++pass) {
-        // 横向
-        for (int y = 0; y < h; ++y) {
-            BYTE* row = px.data() + (size_t)y * w * 4;
-            memcpy(lineIn.data(), row, (size_t)w * 4);
-            BoxBlurLine(lineIn.data(), lineOut.data(), w, 4, radius);
-            memcpy(row, lineOut.data(), (size_t)w * 4);
-        }
-        // 纵向
-        for (int x = 0; x < w; ++x) {
-            for (int y = 0; y < h; ++y)
-                memcpy(lineIn.data() + (size_t)y * 4, px.data() + ((size_t)y * w + x) * 4, 4);
-            BoxBlurLine(lineIn.data(), lineOut.data(), h, 4, radius);
-            for (int y = 0; y < h; ++y)
-                memcpy(px.data() + ((size_t)y * w + x) * 4, lineOut.data() + (size_t)y * 4, 4);
-        }
-    }
-}
-
 }  // namespace
 
 bool LoadOrientedThumbnail(const std::wstring& path, int maxSide, Thumbnail& out,
@@ -586,11 +539,12 @@ void Renderer::Configure(const Config& cfg) {
     if (baseChanged) {
         m_baseDirty = m_blurDirty = m_finalDirty = true;
         m_built = false;
-    } else if (old.blur != cfg.blur) {
+    } else if (old.blur != cfg.blur || old.coverBar != cfg.coverBar ||
+               (cfg.coverBar && (old.barBlur != cfg.barBlur || old.barHeight != cfg.barHeight))) {
         if (m_impl->basePixels.empty()) m_baseDirty = true;
         m_blurDirty = m_finalDirty = true;
         m_built = false;
-    } else if (old.visible != cfg.visible || old.coverBar != cfg.coverBar ||
+    } else if (old.visible != cfg.visible || old.barVisible != cfg.barVisible ||
                old.dark != cfg.dark || old.baseBg != cfg.baseBg || old.barBg != cfg.barBg ||
                old.barHeight != cfg.barHeight) {
         m_finalDirty = true;
@@ -675,18 +629,17 @@ void Renderer::Rebuild() {
         }
     }
 
+    const bool blurred = m_cfg.blur > 0 || (m_cfg.coverBar && m_cfg.barBlur > 0);
+    const int barTop = m_cfg.coverBar
+        ? std::clamp((int)std::floor((m_logicalH - m_cfg.barHeight) *
+                                   (double)m_cacheH / m_logicalH), 0, m_cacheH) : m_cacheH;
     if (m_blurDirty) {
         m_blurDirty = false;
         m_finalDirty = true;
         m_impl->effectPixels.clear();
-        if (m_cfg.blur > 0) {
+        if (blurred) {
             m_impl->effectPixels = m_impl->basePixels;
-            int minSide = std::min(m_cacheW, m_cacheH);
-            int radius = (int)std::lround(minSide * (m_cfg.blur / 100.0) * 0.06);
-            radius = std::clamp(radius, 1, 80);
-            BoxBlurBgr(m_impl->effectPixels, m_cacheW, m_cacheH, radius, 3);
-            for (size_t i = 3; i < m_impl->effectPixels.size(); i += 4)
-                m_impl->effectPixels[i] = 255;
+            BlurRegions(m_impl->effectPixels.data(), m_cacheW, m_cacheH, barTop, m_cfg.blur, m_cfg.barBlur);
             // 已有模糊结果后不再同时保留未模糊的原图副本, 控制常驻内存
             std::vector<BYTE>().swap(m_impl->basePixels);
         }
@@ -694,7 +647,7 @@ void Renderer::Rebuild() {
 
     if (m_finalDirty) {
         m_finalDirty = false;
-        const std::vector<BYTE>& img = m_cfg.blur > 0 ? m_impl->effectPixels : m_impl->basePixels;
+        const std::vector<BYTE>& img = blurred ? m_impl->effectPixels : m_impl->basePixels;
         if (img.empty()) { m_failed = true; return; }
         if (!m_impl->dib || m_impl->dibW != m_cacheW || m_impl->dibH != m_cacheH) {
             m_impl->FreeDib();
@@ -718,57 +671,22 @@ void Renderer::Rebuild() {
         }
         BYTE* out = (BYTE*)m_impl->dibBits;
         if (!out) { m_failed = true; return; }
-        const double vis = std::clamp(m_cfg.visible / 100.0, 0.0, 1.0);
-        const double eff = vis * 0.94;
-        const COLORREF base = m_cfg.baseBg;
-        const COLORREF bar = m_cfg.barBg;
-        const double br = GetRValue(base), bg = GetGValue(base), bb = GetBValue(base);
-        const double barR = GetRValue(bar), barG = GetGValue(bar), barB = GetBValue(bar);
-        const bool dark = m_cfg.dark;
-        const double scaleY = (double)m_cacheH / std::max(1, m_logicalH);
-        const int barTopCache = m_cfg.coverBar
-            ? std::max(0, (int)std::floor((m_logicalH - m_cfg.barHeight) * scaleY))
-            : m_cacheH;
-        const double barScrim = dark ? 0.68 : 0.56;
-
-        for (int y = 0; y < m_cacheH; ++y) {
-            const BYTE* irow = img.data() + (size_t)y * m_cacheW * 4;
-            BYTE* orow = out + (size_t)y * m_cacheW * 4;
-            bool inBar = m_cfg.coverBar && y >= barTopCache;
-            for (int x = 0; x < m_cacheW; ++x) {
-                double b = bb + (irow[x * 4 + 0] - bb) * eff;
-                double g = bg + (irow[x * 4 + 1] - bg) * eff;
-                double r = br + (irow[x * 4 + 2] - br) * eff;
-                // 可读性保护: 浅色主题保持足够亮度, 深色主题压低亮度
-                double luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-                if (dark) {
-                    constexpr double kMaxLuma = 0.30;
-                    if (luma > kMaxLuma) {
-                        double k = kMaxLuma / std::max(luma, 1e-6);
-                        r *= k; g *= k; b *= k;
-                    }
-                } else {
-                    constexpr double kMinLuma = 0.62;
-                    if (luma < kMinLuma) {
-                        double t = (kMinLuma - luma) / std::max(1.0 - luma, 1e-6);
-                        r += (255.0 - r) * t;
-                        g += (255.0 - g) * t;
-                        b += (255.0 - b) * t;
-                    }
-                }
-                if (inBar) {
-                    r = r * (1.0 - barScrim) + barR * barScrim;
-                    g = g * (1.0 - barScrim) + barG * barScrim;
-                    b = b * (1.0 - barScrim) + barB * barScrim;
-                }
-                orow[x * 4 + 0] = (BYTE)std::clamp((int)std::lround(b), 0, 255);
-                orow[x * 4 + 1] = (BYTE)std::clamp((int)std::lround(g), 0, 255);
-                orow[x * 4 + 2] = (BYTE)std::clamp((int)std::lround(r), 0, 255);
-                orow[x * 4 + 3] = 255;
-            }
-        }
+        Composite(img.data(), out, m_cacheW, m_cacheH, barTop, m_cfg.visible,
+                  m_cfg.dark, m_cfg.baseBg, m_cfg.barBg, m_cfg.barVisible);
     }
     m_built = true;
+}
+
+COLORREF Renderer::Foreground(RECT region, const Theme::Prefs& prefs,
+                              COLORREF tint, BYTE alpha) const {
+    if (!Active() || !m_built || !m_impl->dibBits) return CLR_INVALID;
+    auto scale = [](int v, int logical, int cached) {
+        return MulDiv(std::clamp(v, 0, logical), cached, logical);
+    };
+    RECT area{scale(region.left, m_logicalW, m_cacheW), scale(region.top, m_logicalH, m_cacheH),
+              scale(region.right, m_logicalW, m_cacheW), scale(region.bottom, m_logicalH, m_cacheH)};
+    if (IsRectEmpty(&area)) return CLR_INVALID;
+    return ChooseForeground(static_cast<const BYTE*>(m_impl->dibBits), m_cacheW, area, prefs, tint, alpha);
 }
 
 bool Renderer::PaintRegion(HDC dc, int dstX, int dstY, int w, int h, int clientX, int clientY) {

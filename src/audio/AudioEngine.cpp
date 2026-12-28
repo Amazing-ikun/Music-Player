@@ -34,7 +34,7 @@ namespace {
 
 constexpr uint32_t kDeviceRate = 48000;
 constexpr uint32_t kOutChannels = 2;
-constexpr uint32_t kRingFrames = 12000;      // ~250ms @48kHz stereo
+constexpr uint32_t kRingFrames = kDeviceRate * 3 / 4;  // 750 ms of decoded audio
 constexpr uint32_t kMetaSlots = 256;
 constexpr uint32_t kMaxEmitChunk = 4096;
 constexpr uint32_t kDecodeChunkFrames = 2048;
@@ -977,6 +977,7 @@ struct AudioEngine::Impl {
         cfg.playback.channels = kOutChannels;
         cfg.sampleRate = kDeviceRate;
         cfg.periodSizeInMilliseconds = 10;
+        cfg.periods = 5;  // Keep callback granularity, request more device headroom.
         cfg.dataCallback = &Impl::DataCallbackProc;
         cfg.notificationCallback = &Impl::NotificationProc;
         cfg.pUserData = this;

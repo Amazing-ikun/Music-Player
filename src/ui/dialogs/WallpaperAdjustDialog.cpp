@@ -4,6 +4,7 @@
 #include "DialogHost.h"
 #include "DialogUi.h"
 #include "Wallpaper.h"
+#include "WallpaperEffects.h"
 
 #include <commctrl.h>
 #include <windowsx.h>
@@ -105,107 +106,17 @@ bool EnsureBackBuffer(AdjustCtx* c, HDC winDc, int w, int h) {
     return true;
 }
 
-void BlurLine(const BYTE* src, BYTE* dst, int count, int stride, int radius) {
-    if (radius <= 0) {
-        for (int i = 0; i < count; ++i)
-            memcpy(dst + (size_t)i * stride, src + (size_t)i * stride, 3);
-        return;
-    }
-    const int window = radius * 2 + 1;
-    long long sum[3] = {0, 0, 0};
-    auto add = [&](int idx, int sign) {
-        idx = std::clamp(idx, 0, count - 1);
-        const BYTE* p = src + (size_t)idx * stride;
-        sum[0] += sign * p[0]; sum[1] += sign * p[1]; sum[2] += sign * p[2];
-    };
-    for (int k = -radius; k <= radius; ++k) add(k, 1);
-    for (int i = 0; i < count; ++i) {
-        BYTE* d = dst + (size_t)i * stride;
-        d[0] = (BYTE)((sum[0] + window / 2) / window);
-        d[1] = (BYTE)((sum[1] + window / 2) / window);
-        d[2] = (BYTE)((sum[2] + window / 2) / window);
-        add(i + radius + 1, 1);
-        add(i - radius, -1);
-    }
-}
-
-void BlurBgra(BYTE* bits, int w, int h, int radius, int passes) {
-    if (!bits || radius <= 0 || w <= 0 || h <= 0) return;
-    const int lineMax = std::max(w, h);
-    std::vector<BYTE> lineIn((size_t)lineMax * 4), lineOut((size_t)lineMax * 4);
-    for (int pass = 0; pass < passes; ++pass) {
-        for (int y = 0; y < h; ++y) {
-            BYTE* row = bits + (size_t)y * w * 4;
-            memcpy(lineIn.data(), row, (size_t)w * 4);
-            BlurLine(lineIn.data(), lineOut.data(), w, 4, radius);
-            memcpy(row, lineOut.data(), (size_t)w * 4);
-        }
-        for (int x = 0; x < w; ++x) {
-            for (int y = 0; y < h; ++y)
-                memcpy(lineIn.data() + (size_t)y * 4, bits + ((size_t)y * w + x) * 4, 4);
-            BlurLine(lineIn.data(), lineOut.data(), h, 4, radius);
-            for (int y = 0; y < h; ++y)
-                memcpy(bits + ((size_t)y * w + x) * 4, lineOut.data() + (size_t)y * 4, 4);
-        }
-    }
-}
-
 void ApplyPreviewEffects(AdjustCtx* c, int w, int h) {
     if (!c || !c->previewEffects || !c->dibBits) return;
     BYTE* bits = (BYTE*)c->dibBits;
-    if (c->draft.wallpaperBlur > 0) {
-        int minSide = std::min(w, h);
-        int radius = (int)std::lround(minSide * (c->draft.wallpaperBlur / 100.0) * 0.06);
-        radius = std::clamp(radius, 1, 80);
-        BlurBgra(bits, w, h, radius, 3);
-    }
     Theme::Palette pal = Theme::Build(c->draft, Theme::SystemDarkMode() != 0,
                                       Theme::HighContrastActive());
-    const double vis = std::clamp(c->draft.wallpaperVisible / 100.0, 0.0, 1.0);
-    const double eff = vis * 0.94;
-    const COLORREF base = pal.windowBg;
-    const COLORREF bar = pal.barBg;
-    const double br = GetRValue(base), bg = GetGValue(base), bb = GetBValue(base);
-    const double barR = GetRValue(bar), barG = GetGValue(bar), barB = GetBValue(bar);
-    const bool dark = pal.dark;
     const int barTop = (c->draft.wallpaperBar && c->clientH > 0 && c->barHeight > 0)
-        ? std::max(0, (int)std::floor((double)(c->clientH - c->barHeight) * h / c->clientH))
+        ? std::clamp((int)std::floor((double)(c->clientH - c->barHeight) * h / c->clientH), 0, h)
         : h;
-    const double barScrim = dark ? 0.68 : 0.56;
-    for (int y = 0; y < h; ++y) {
-        BYTE* row = bits + (size_t)y * w * 4;
-        bool inBar = c->draft.wallpaperBar && y >= barTop;
-        for (int x = 0; x < w; ++x) {
-            BYTE* p = row + (size_t)x * 4;
-            double b = bb + (p[0] - bb) * eff;
-            double g = bg + (p[1] - bg) * eff;
-            double r = br + (p[2] - br) * eff;
-            double luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-            if (dark) {
-                constexpr double kMaxLuma = 0.30;
-                if (luma > kMaxLuma) {
-                    double k = kMaxLuma / std::max(luma, 1e-6);
-                    r *= k; g *= k; b *= k;
-                }
-            } else {
-                constexpr double kMinLuma = 0.62;
-                if (luma < kMinLuma) {
-                    double t = (kMinLuma - luma) / std::max(1.0 - luma, 1e-6);
-                    r += (255.0 - r) * t;
-                    g += (255.0 - g) * t;
-                    b += (255.0 - b) * t;
-                }
-            }
-            if (inBar) {
-                r = r * (1.0 - barScrim) + barR * barScrim;
-                g = g * (1.0 - barScrim) + barG * barScrim;
-                b = b * (1.0 - barScrim) + barB * barScrim;
-            }
-            p[0] = (BYTE)std::clamp((int)std::lround(b), 0, 255);
-            p[1] = (BYTE)std::clamp((int)std::lround(g), 0, 255);
-            p[2] = (BYTE)std::clamp((int)std::lround(r), 0, 255);
-        }
-    }
+    Wallpaper::BlurRegions(bits, w, h, barTop, c->draft.wallpaperBlur, c->draft.barBlur);
+    Wallpaper::Composite(bits, bits, w, h, barTop, c->draft.wallpaperVisible,
+                         pal.dark, pal.windowBg, pal.barBg, c->draft.barVisible);
 }
 
 void DrawPreviewMarkers(AdjustCtx* c, int w, int h) {

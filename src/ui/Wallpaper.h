@@ -15,8 +15,9 @@ namespace Wallpaper {
 
 struct Config {
     std::wstring sourcePath;      // 已解析的绝对路径; 空 = 无壁纸
-    int visible = 40;             // 0..100
+    int visible = 80;             // 0..100
     int blur = 0;                 // 0..100
+    int barVisible = 80, barBlur = 0;
     bool coverBar = false;        // 同时覆盖底部播放栏
     bool dark = false;
     bool highContrast = false;
@@ -45,6 +46,8 @@ public:
     void ReleaseCaches();           // 释放像素缓存, 保留配置
     void Reset();                   // 清空配置与缓存
     bool PaintRegion(HDC dc, int dstX, int dstY, int w, int h, int clientX, int clientY);
+    COLORREF Foreground(RECT region, const Theme::Prefs& prefs,
+                        COLORREF tint = 0, BYTE alpha = 0) const;
     int LogicalWidth() const { return m_logicalW; }
     int LogicalHeight() const { return m_logicalH; }
 

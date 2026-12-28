@@ -34,6 +34,8 @@ constexpr int IDC_WP_BLUR             = 724;
 constexpr int IDC_WP_BAR              = 725;
 constexpr int IDC_WP_ADJUST           = 726;
 constexpr int IDC_RESTORE_DEFAULTS    = 730;
+constexpr int IDC_EFFECT_BASE = 750, IDC_REGION_BASE = 760;
+constexpr int IDC_FOREGROUND_BASE     = 740;
 constexpr int IDC_APPLY               = 731;
 
 namespace GP = Gdiplus;
@@ -76,13 +78,37 @@ GP::Color GpColor(COLORREF c, BYTE a = 255) {
 
 // ============ 自绘颜色选择器 ============
 
+constexpr wchar_t kPickerClass[] = L"MPColorPickerDlg";
+constexpr UINT kColorPicked = WM_APP + 451;
+
+// Restore the immediate owner before destroying its active popup. In particular,
+// dismissing the picker must leave the player disabled until Personalize closes.
+void CloseAppearanceWindow(HWND dialog) {
+    HWND owner = GetWindow(dialog, GW_OWNER);
+    if (owner && GetActiveWindow() == dialog) {
+        EnableWindow(owner, TRUE);
+        SetActiveWindow(owner);
+    }
+    CloseModalDialog(dialog);
+}
+
 struct ColorPickerCtx {
     HWND hDlg = nullptr;
     HFONT font = nullptr, smallFont = nullptr, titleFont = nullptr;
     double h = 0, s = 0, v = 1;
     COLORREF color = RGB(7, 90, 255);
-    RECT svRect{24, 20, 284, 280};
-    RECT hueRect{24, 296, 284, 314};
+    RECT svRect{}, hueRect{};
+    void UpdateGeometry() {
+        const auto px = UiDpi::For(hDlg);
+        svRect = px.rect({24, 20, 284, 280});
+        hueRect = px.rect({24, 296, 284, 314});
+    }
+    void InvalidatePicker(bool hue) const {
+        RECT area = svRect;
+        if (hue) area.bottom = hueRect.bottom;
+        InflateRect(&area, 9, 9);
+        InvalidateRect(hDlg, &area, FALSE);
+    }
     bool dragSv = false, dragHue = false;
     bool updating = false;
     HWND hPreview = nullptr;
@@ -90,8 +116,7 @@ struct ColorPickerCtx {
     HWND hErr = nullptr;
     HWND hRgbLabel = nullptr;
     HWND hOk = nullptr, hCancel = nullptr;
-    COLORREF result = 0;
-    bool accepted = false;
+    bool foreground = false;
 };
 
 void CpHsvToColor(ColorPickerCtx* c) {
@@ -179,7 +204,7 @@ void CpPickSv(ColorPickerCtx* c, POINT pt) {
     c->v = std::clamp(1.0 - (double)(pt.y - c->svRect.top) / (h - 1), 0.0, 1.0);
     CpHsvToColor(c);
     CpUpdateUI(c, true);
-    InvalidateRect(c->hDlg, &c->svRect, FALSE);
+    c->InvalidatePicker(false);
 }
 
 void CpPickHue(ColorPickerCtx* c, POINT pt) {
@@ -187,8 +212,7 @@ void CpPickHue(ColorPickerCtx* c, POINT pt) {
     c->h = std::clamp((double)(pt.x - c->hueRect.left) / (w - 1), 0.0, 1.0) * 360.0;
     CpHsvToColor(c);
     CpUpdateUI(c, true);
-    InvalidateRect(c->hDlg, &c->svRect, FALSE);
-    InvalidateRect(c->hDlg, &c->hueRect, FALSE);
+    c->InvalidatePicker(true);
 }
 
 LRESULT CALLBACK ColorPickerProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
@@ -197,7 +221,25 @@ LRESULT CALLBACK ColorPickerProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(hDlg, &ps);
-        if (c) CpPaint(c, dc);
+        if (c && !IsRectEmpty(&ps.rcPaint)) {
+            // Compose the base hue, both gradients and the cursor before presenting.
+            RECT client{};
+            GetClientRect(hDlg, &client);
+            HDC mem = CreateCompatibleDC(dc);
+            HBITMAP image = mem ? CreateCompatibleBitmap(dc, client.right, client.bottom) : nullptr;
+            HGDIOBJ old = image ? SelectObject(mem, image) : nullptr;
+            if (old) {
+                const RECT& r = ps.rcPaint;
+                IntersectClipRect(mem, r.left, r.top, r.right, r.bottom);
+                CpPaint(c, mem);
+                BitBlt(dc, r.left, r.top, r.right-r.left, r.bottom-r.top, mem, r.left, r.top, SRCCOPY);
+                SelectObject(mem, old);
+            } else {
+                CpPaint(c, dc);
+            }
+            if (image) DeleteObject(image);
+            if (mem) DeleteDC(mem);
+        }
         EndPaint(hDlg, &ps);
         return 0;
     }
@@ -217,8 +259,11 @@ LRESULT CALLBACK ColorPickerProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
         }
     }
     if (!c) return DefWindowProcW(hDlg, msg, wp, lp);
-    if (msg == WM_CLOSE) { DestroyWindow(hDlg); return 0; }
+    if (msg == WM_SIZE) c->UpdateGeometry();
+    if (msg == WM_CLOSE) { CloseAppearanceWindow(hDlg); return 0; }
     if (msg == WM_NCDESTROY) {
+        SetWindowLongPtrW(hDlg, GWLP_USERDATA, 0);
+        c->hDlg = nullptr;
         DialogUi::DestroyFont(c->font);
         DialogUi::DestroyFont(c->smallFont);
         DialogUi::DestroyFont(c->titleFont);
@@ -246,12 +291,16 @@ LRESULT CALLBACK ColorPickerProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_LBUTTONUP && (c->dragSv || c->dragHue)) {
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (c->dragSv) CpPickSv(c, pt);
+        else CpPickHue(c, pt);
         c->dragSv = c->dragHue = false;
         if (GetCapture() == hDlg) ReleaseCapture();
         return 0;
     }
-    if (msg == WM_CAPTURECHANGED) {
+    if (msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE) {
         c->dragSv = c->dragHue = false;
+        if (msg == WM_CANCELMODE && GetCapture() == hDlg) ReleaseCapture();
         return 0;
     }
     if (msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT) {
@@ -276,13 +325,13 @@ LRESULT CALLBACK ColorPickerProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
                 SetFocus(c->hHexEdit);
                 return 0;
             }
-            c->color = parsed;
-            c->result = c->color;
-            c->accepted = true;
-            DestroyWindow(hDlg);
+            HWND owner = GetWindow(hDlg, GW_OWNER);
+            const bool foreground = c->foreground;
+            CloseAppearanceWindow(hDlg);
+            if (IsWindow(owner)) SendMessageW(owner, kColorPicked, foreground, parsed);
             return 0;
         }
-        if (id == IDCANCEL) { DestroyWindow(hDlg); return 0; }
+        if (id == IDCANCEL) { CloseAppearanceWindow(hDlg); return 0; }
         if (id == 800 && HIWORD(wp) == EN_CHANGE) {
             if (c->updating) return 0;
             wchar_t buf[64]{};
@@ -292,8 +341,7 @@ LRESULT CALLBACK ColorPickerProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
                 c->color = parsed;
                 RgbToHsv(c->color, c->h, c->s, c->v);
                 CpUpdateUI(c, false);
-                InvalidateRect(hDlg, &c->svRect, FALSE);
-                InvalidateRect(hDlg, &c->hueRect, FALSE);
+                c->InvalidatePicker(true);
             } else {
                 SetWindowTextW(c->hErr, L"格式: #RRGGBB 或 R,G,B");
                 DialogUi::SetTextRole(c->hErr, DialogUi::RoleDanger);
@@ -305,11 +353,12 @@ LRESULT CALLBACK ColorPickerProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hDlg, msg, wp, lp);
 }
 
-bool ShowColorPickerDialog(HINSTANCE hInst, HWND owner, COLORREF initial, COLORREF& out) {
-    const wchar_t DLG_CLASS[] = L"MPColorPickerDlg";
+void ShowColorPickerDialog(ColorPickerCtx& c, HINSTANCE hInst, HWND owner,
+                           COLORREF initial, bool foreground) {
+    if (c.hDlg) return;
     constexpr int clientW = 520, clientH = 430;
-
-    ColorPickerCtx c;
+    c = ColorPickerCtx{};
+    c.foreground = foreground;
     c.color = initial;
     RgbToHsv(initial, c.h, c.s, c.v);
     c.font = DialogUi::CreateFontPx(14);
@@ -319,15 +368,15 @@ bool ShowColorPickerDialog(HINSTANCE hInst, HWND owner, COLORREF initial, COLORR
     DialogWindowSpec spec;
     spec.hInst = hInst;
     spec.owner = owner;
-    spec.className = DLG_CLASS;
-    spec.title = L"自定义强调色";
+    spec.className = kPickerClass;
+    spec.title = foreground ? L"自定义壁纸前景色" : L"自定义强调色";
     spec.proc = ColorPickerProc;
     DWORD styleFlags = WS_CAPTION | WS_SYSMENU;
     RECT wr{0, 0, clientW, clientH};
     AdjustWindowRectEx(&wr, styleFlags, FALSE, 0);
     spec.width = wr.right - wr.left;
     spec.height = wr.bottom - wr.top;
-    spec.style = styleFlags | WS_VISIBLE;
+    spec.style = styleFlags | WS_CLIPCHILDREN;
     spec.context = &c;
 
     HWND hDlg = CreateDialogWindow(spec);
@@ -335,9 +384,10 @@ bool ShowColorPickerDialog(HINSTANCE hInst, HWND owner, COLORREF initial, COLORR
         DialogUi::DestroyFont(c.font);
         DialogUi::DestroyFont(c.smallFont);
         DialogUi::DestroyFont(c.titleFont);
-        return false;
+        return;
     }
     c.hDlg = hDlg;
+    c.UpdateGeometry();
 
     auto label = [&](const wchar_t* text, HFONT f, int x, int y, int w, int h, int role) {
         HWND s = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
@@ -367,15 +417,17 @@ bool ShowColorPickerDialog(HINSTANCE hInst, HWND owner, COLORREF initial, COLORR
     CpUpdateUI(&c, true);
 
     InitDialogDpi(hDlg);
-    RunModalDialog(hDlg, owner);
-    UnregisterDialogClass(hInst, DLG_CLASS);
-    if (c.accepted) out = c.result;
-    return c.accepted;
+    // Use the existing personalization message loop, not a nested dispatch
+    // inside the color button's WM_COMMAND.
+    EnableWindow(owner, FALSE);
+    ShowWindow(hDlg, SW_SHOW);
+    SetFocus(c.hHexEdit);
 }
 
 // ============ 个性化设置窗口 ============
 
 struct PersonalizeCtx {
+    ColorPickerCtx picker;
     HWND hDlg = nullptr;
     HINSTANCE hInst = nullptr;
     HFONT font = nullptr, smallFont = nullptr, titleFont = nullptr, sectionFont = nullptr;
@@ -396,6 +448,11 @@ struct PersonalizeCtx {
     HWND hWpChoose = nullptr, hWpRemove = nullptr, hWpEnable = nullptr, hWpAdjust = nullptr;
     HWND hWpHint = nullptr;
     HWND hLblVisible = nullptr, hLblBlur = nullptr;
+    HWND hFg[5]{}, hStyle[3]{}, hRegion[2]{};
+    bool editBar = false;
+    int& Visibility() { return editBar ? draft.barVisible : draft.wallpaperVisible; }
+    int& Blur() { return editBar ? draft.barBlur : draft.wallpaperBlur; }
+    HWND hVisibilityHint = nullptr;
     HWND hVisible = nullptr, hBlur = nullptr;
     HWND hValVisible = nullptr, hValBlur = nullptr;
     HWND hWpBar = nullptr;
@@ -407,6 +464,12 @@ std::wstring DraftSourceOverride(const PersonalizeCtx* c) {
     if (!c->stagedPath.empty() && c->draft.wallpaperFile == c->stagedRelName)
         return c->stagedPath;
     return L"";
+}
+
+void UpdateVisibilityHint(PersonalizeCtx* c) {
+    if (!c->hVisibilityHint) return;
+    SetWindowTextW(c->hVisibilityHint, c->Visibility() > 80
+        ? L"遮罩减弱，文字或图标可能较难辨认" : L"100% 时移除遮罩，保留模糊效果");
 }
 
 void UpdateControls(PersonalizeCtx* c) {
@@ -432,6 +495,26 @@ void UpdateControls(PersonalizeCtx* c) {
     }
 
     bool hasImage = !c->draft.wallpaperFile.empty();
+    if (!c->draft.wallpaperBar) c->editBar = false;
+    UpdateVisibilityHint(c);
+    for (int i = 0; i < 2; ++i) {
+        DialogUi::SetChecked(c->hRegion[i], i == (int)c->editBar);
+        EnableWindow(c->hRegion[i], hasImage && (!i || c->draft.wallpaperBar));
+    }
+    for (int i = 0; i < 3; ++i) {
+        DialogUi::SetChecked(c->hStyle[i], c->draft.wallpaperTextStyle == i);
+        EnableWindow(c->hStyle[i], hasImage);
+    }
+    for (int i = 1; i < 5; ++i) {
+        if (!c->hFg[i]) continue;
+        EnableWindow(c->hFg[i], hasImage);
+        if (i == 3) {
+            DialogUi::SetButtonColor(c->hFg[i], c->draft.wallpaperColor);
+            DialogUi::SetBadgeActive(c->hFg[i], c->draft.wallpaperForeground == i);
+        } else {
+            DialogUi::SetChecked(c->hFg[i], c->draft.wallpaperForeground == i);
+        }
+    }
     if (c->hWpStatus) {
         std::wstring st = L"未设置壁纸";
         if (hasImage) {
@@ -455,23 +538,23 @@ void UpdateControls(PersonalizeCtx* c) {
         EnableWindow(c->hWpEnable, hasImage);
     }
     if (c->hVisible) {
-        SendMessageW(c->hVisible, TBM_SETPOS, FALSE, c->draft.wallpaperVisible);
+        SendMessageW(c->hVisible, TBM_SETPOS, FALSE, c->Visibility());
         EnableWindow(c->hVisible, hasImage);
         InvalidateRect(c->hVisible, nullptr, FALSE);
     }
     if (c->hBlur) {
-        SendMessageW(c->hBlur, TBM_SETPOS, FALSE, c->draft.wallpaperBlur);
+        SendMessageW(c->hBlur, TBM_SETPOS, FALSE, c->Blur());
         EnableWindow(c->hBlur, hasImage);
         InvalidateRect(c->hBlur, nullptr, FALSE);
     }
     if (c->hValVisible) {
         wchar_t buf[16];
-        swprintf(buf, 16, L"%d%%", c->draft.wallpaperVisible);
+        swprintf(buf, 16, L"%d%%", c->Visibility());
         SetWindowTextW(c->hValVisible, buf);
     }
     if (c->hValBlur) {
         wchar_t buf[16];
-        swprintf(buf, 16, L"%d%%", c->draft.wallpaperBlur);
+        swprintf(buf, 16, L"%d%%", c->Blur());
         SetWindowTextW(c->hValBlur, buf);
     }
     if (c->hWpBar) {
@@ -494,6 +577,8 @@ void NotifyPreview(PersonalizeCtx* c) {
 
 bool ApplyDraft(PersonalizeCtx* c) {
     if (!c || !c->callbacks || !c->callbacks->onApply) return true;
+    if (c->draft == c->applied && c->stagedPath.empty()) return true;
+    const bool hadImport = !c->stagedPath.empty();
     PersonalizeApplyRequest req;
     req.relName = c->stagedRelName;
     if (c->draft.wallpaperFile.empty()) {
@@ -520,7 +605,7 @@ bool ApplyDraft(PersonalizeCtx* c) {
     c->stagedRelName.clear();
     c->stagedDisplayName.clear();
     c->stagedCommitted = false;
-    UpdateControls(c);
+    if (hadImport) UpdateControls(c);
     return true;
 }
 
@@ -533,7 +618,7 @@ void CancelAndClose(PersonalizeCtx* c, HWND hDlg) {
         c->stagedDisplayName.clear();
         c->stagedCommitted = false;
     }
-    CloseModalDialog(hDlg);
+    CloseAppearanceWindow(hDlg);
 }
 
 void ChooseWallpaper(PersonalizeCtx* c) {
@@ -570,8 +655,11 @@ void ChooseWallpaper(PersonalizeCtx* c) {
         c->draft.wallpaperCenterYPpm = WallpaperCrop::kDefaultCenterPpm;
     }
     if (firstImage) {
-        c->draft.wallpaperVisible = 40;
-        c->draft.wallpaperBlur = 0;
+        c->editBar = false;
+        c->draft.barVisible = 80;
+        c->draft.barBlur = 0;
+        c->Visibility() = 80;
+        c->Blur() = 0;
         c->draft.wallpaperBar = false;
     }
     UpdateControls(c);
@@ -655,7 +743,7 @@ LRESULT CALLBACK PersonalizeDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
             {px(24), px(72) - sy, cr.right - px(24), px(73) - sy},
             {px(24), px(286) - sy, cr.right - px(24), px(287) - sy},
             {px(24), px(398) - sy, cr.right - px(24), px(399) - sy},
-            {px(24), px(562) - sy, cr.right - px(24), px(563) - sy},
+            {px(24), px(630) - sy, cr.right - px(24), px(631) - sy},
         };
         for (auto& r : lines) FillRect(dc, &r, br);
         DeleteObject(br);
@@ -678,6 +766,19 @@ LRESULT CALLBACK PersonalizeDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
         }
     }
     if (!c) return DefWindowProcW(hDlg, msg, wp, lp);
+    if (c->picker.hDlg && (msg == WM_COMMAND || msg == WM_CLOSE)) return 0;
+    if (msg == kColorPicked) {
+        if (wp) {
+            c->draft.wallpaperForeground = 3;
+            c->draft.wallpaperColor = static_cast<COLORREF>(lp);
+        } else {
+            c->draft.accentPreset = 4;
+            c->draft.accentCustom = static_cast<COLORREF>(lp);
+        }
+        UpdateControls(c);
+        NotifyPreview(c);
+        return 0;
+    }
     if (msg == WM_VSCROLL) {
         DialogUi::HandleDialogScroll(hDlg, msg, wp, lp);
         return 0;
@@ -687,16 +788,17 @@ LRESULT CALLBACK PersonalizeDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
         HWND ctrl = (HWND)lp;
         int pos = (int)SendMessageW(ctrl, TBM_GETPOS, 0, 0);
         if (ctrl == c->hVisible) {
-            c->draft.wallpaperVisible = std::clamp(pos, 0, 100);
+            c->Visibility() = std::clamp(pos, 0, 100);
+            UpdateVisibilityHint(c);
             if (c->hValVisible) {
-                wchar_t buf[16]; swprintf(buf, 16, L"%d%%", c->draft.wallpaperVisible);
+                wchar_t buf[16]; swprintf(buf, 16, L"%d%%", c->Visibility());
                 SetWindowTextW(c->hValVisible, buf);
             }
             NotifyPreview(c);
         } else if (ctrl == c->hBlur) {
-            c->draft.wallpaperBlur = std::clamp(pos, 0, 100);
+            c->Blur() = std::clamp(pos, 0, 100);
             if (c->hValBlur) {
-                wchar_t buf[16]; swprintf(buf, 16, L"%d%%", c->draft.wallpaperBlur);
+                wchar_t buf[16]; swprintf(buf, 16, L"%d%%", c->Blur());
                 SetWindowTextW(c->hValBlur, buf);
             }
             NotifyPreview(c);
@@ -713,6 +815,8 @@ LRESULT CALLBACK PersonalizeDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_NCDESTROY) {
+        SetWindowLongPtrW(hDlg, GWLP_USERDATA, 0);
+        c->hDlg = nullptr;
         DialogUi::DestroyFont(c->font);
         DialogUi::DestroyFont(c->smallFont);
         DialogUi::DestroyFont(c->titleFont);
@@ -722,7 +826,7 @@ LRESULT CALLBACK PersonalizeDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_COMMAND) {
         int id = LOWORD(wp);
         if (id == IDOK) {
-            if (ApplyDraft(c)) CloseModalDialog(hDlg);
+            if (ApplyDraft(c)) CloseAppearanceWindow(hDlg);
             return 0;
         }
         if (id == IDCANCEL) { CancelAndClose(c, hDlg); return 0; }
@@ -743,13 +847,29 @@ LRESULT CALLBACK PersonalizeDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == IDC_CUSTOM_COLOR) {
             COLORREF picked = c->draft.accentPreset == 4 ? c->draft.accentCustom
                                                           : Theme::PresetColor(c->draft.accentPreset);
-            COLORREF out = picked;
-            if (ShowColorPickerDialog(c->hInst, hDlg, picked, out)) {
-                c->draft.accentPreset = 4;
-                c->draft.accentCustom = out;
-                UpdateControls(c);
-                NotifyPreview(c);
+            ShowColorPickerDialog(c->picker, c->hInst, hDlg, picked, false);
+            return 0;
+        }
+        if (id == IDC_REGION_BASE || id == IDC_REGION_BASE + 1) {
+            c->editBar = id == IDC_REGION_BASE + 1;
+            UpdateControls(c);
+            return 0;
+        }
+        if (id >= IDC_EFFECT_BASE && id < IDC_EFFECT_BASE + 3) {
+            c->draft.wallpaperTextStyle = id - IDC_EFFECT_BASE;
+            UpdateControls(c);
+            NotifyPreview(c);
+            return 0;
+        }
+        if (id > IDC_FOREGROUND_BASE && id < IDC_FOREGROUND_BASE + 5) {
+            const int mode = id - IDC_FOREGROUND_BASE;
+            if (mode == 3) {
+                ShowColorPickerDialog(c->picker, c->hInst, hDlg, c->draft.wallpaperColor, true);
+                return 0;
             }
+            c->draft.wallpaperForeground = mode;
+            UpdateControls(c);
+            NotifyPreview(c);
             return 0;
         }
         if (id == IDC_WP_CHOOSE) { ChooseWallpaper(c); return 0; }
@@ -776,7 +896,7 @@ LRESULT CALLBACK PersonalizeDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
 void ShowPersonalizationDialog(HINSTANCE hInst, HWND owner, const Theme::Prefs& applied,
                                const PersonalizeCallbacks& callbacks) {
     const wchar_t DLG_CLASS[] = L"PersonalizeDlg";
-    constexpr int clientW = 620, clientH = 640;
+    constexpr int clientW = 620, clientH = 708;
 
     auto* c = new PersonalizeCtx();
     c->hInst = hInst;
@@ -859,42 +979,68 @@ void ShowPersonalizationDialog(HINSTANCE hInst, HWND owner, const Theme::Prefs& 
     c->hWpAdjust = DialogUi::CreateButton(hDlg, hInst, L"调整壁纸…", IDC_WP_ADJUST,
                                           488, 370, 108, 30, DialogUi::KindPush, c->font);
 
-    label(L"壁纸效果", c->sectionFont, 24, 410, 200, 24, DialogUi::RolePrimary);
+    label(L"壁纸效果", c->sectionFont, 24, 410, 100, 24, DialogUi::RolePrimary);
+    c->hRegion[0] = DialogUi::CreateButton(hDlg, hInst, L"主页", IDC_REGION_BASE,
+        128, 404, 94, 28, DialogUi::KindRadio, c->font);
+    c->hRegion[1] = DialogUi::CreateButton(hDlg, hInst, L"播放栏", IDC_REGION_BASE + 1,
+        224, 404, 102, 28, DialogUi::KindRadio, c->font);
     c->hLblVisible = label(L"壁纸可见度", c->font, 24, 442, 100, 26, DialogUi::RolePrimary);
     c->hVisible = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_FIXEDLENGTH | TBS_NOTICKS,
                                   128, 440, 380, 30, hDlg, (HMENU)(INT_PTR)IDC_WP_VISIBLE, hInst, nullptr);
     SendMessageW(c->hVisible, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
-    SendMessageW(c->hVisible, TBM_SETPOS, TRUE, c->draft.wallpaperVisible);
+    SendMessageW(c->hVisible, TBM_SETPOS, TRUE, c->Visibility());
     SendMessageW(c->hVisible, TBM_SETPAGESIZE, 0, 10);
     DialogUi::AttachTrackbar(c->hVisible);
-    c->hValVisible = label(L"40%", c->font, 516, 442, 60, 26, DialogUi::RolePrimary);
+    c->hValVisible = label(L"80%", c->font, 516, 442, 60, 26, DialogUi::RolePrimary);
 
-    c->hLblBlur = label(L"模糊程度", c->font, 24, 480, 100, 26, DialogUi::RolePrimary);
+    c->hVisibilityHint = label(L"", c->smallFont, 132, 470, 250, 22, DialogUi::RoleSecondary);
+    label(L"▲ 推荐 80%", c->smallFont, 421, 470, 106, 22, DialogUi::RoleSecondary);
+
+    c->hLblBlur = label(L"模糊程度", c->font, 24, 506, 100, 26, DialogUi::RolePrimary);
     c->hBlur = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_FIXEDLENGTH | TBS_NOTICKS,
-                               128, 478, 380, 30, hDlg, (HMENU)(INT_PTR)IDC_WP_BLUR, hInst, nullptr);
+                               128, 504, 380, 30, hDlg, (HMENU)(INT_PTR)IDC_WP_BLUR, hInst, nullptr);
     SendMessageW(c->hBlur, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
-    SendMessageW(c->hBlur, TBM_SETPOS, TRUE, c->draft.wallpaperBlur);
+    SendMessageW(c->hBlur, TBM_SETPOS, TRUE, c->Blur());
     SendMessageW(c->hBlur, TBM_SETPAGESIZE, 0, 10);
     DialogUi::AttachTrackbar(c->hBlur);
-    c->hValBlur = label(L"0%", c->font, 516, 480, 60, 26, DialogUi::RolePrimary);
+    c->hValBlur = label(L"0%", c->font, 516, 506, 60, 26, DialogUi::RolePrimary);
+
+    label(L"壁纸前景色", c->font, 24, 548, 100, 26, DialogUi::RolePrimary);
+    const wchar_t* modes[] = {L"", L"黑色", L"白色", L"自定义…", L"局部取色"};
+    const int starts[] = {0, 128, 224, 460, 320};
+    for (int i : {1, 2, 4, 3}) {
+        c->hFg[i] = DialogUi::CreateButton(hDlg, hInst, modes[i], IDC_FOREGROUND_BASE + i,
+            starts[i], 540, i >= 3 ? 136 : 92, 34,
+            i == 3 ? DialogUi::KindBadge : DialogUi::KindRadio, c->font);
+    }
+    label(L"文字效果", c->font, 24, 588, 100, 26, DialogUi::RolePrimary);
+    const wchar_t* styles[] = {L"无阴影", L"细描边", L"柔和阴影"};
+    for (int i = 0; i < 3; ++i)
+        c->hStyle[i] = DialogUi::CreateButton(hDlg, hInst, styles[i], IDC_EFFECT_BASE + i,
+            128 + 140*i, 580, 138, 34, DialogUi::KindRadio, c->font);
 
     c->hWpBar = DialogUi::CreateButton(hDlg, hInst, L"同时覆盖底部播放栏", IDC_WP_BAR,
-                                       24, 516, 240, 28, DialogUi::KindCheck, c->font);
+                                       360, 404, 236, 28, DialogUi::KindCheck, c->font);
 
     c->hRestore = DialogUi::CreateButton(hDlg, hInst, L"恢复默认", IDC_RESTORE_DEFAULTS,
-                                         24, 588, 120, 34, DialogUi::KindPush, c->font);
-    c->hOk = DialogUi::CreateButton(hDlg, hInst, L"确定", IDOK, 284, 588, 96, 34,
+                                         24, 656, 120, 34, DialogUi::KindPush, c->font);
+    c->hOk = DialogUi::CreateButton(hDlg, hInst, L"确定", IDOK, 284, 656, 96, 34,
                                     DialogUi::KindPush, c->font, DialogUi::kFlagPrimary);
-    c->hCancel = DialogUi::CreateButton(hDlg, hInst, L"取消", IDCANCEL, 392, 588, 96, 34,
+    c->hCancel = DialogUi::CreateButton(hDlg, hInst, L"取消", IDCANCEL, 392, 656, 96, 34,
                                         DialogUi::KindPush, c->font);
-    c->hApply = DialogUi::CreateButton(hDlg, hInst, L"应用", IDC_APPLY, 500, 588, 96, 34,
+    c->hApply = DialogUi::CreateButton(hDlg, hInst, L"应用", IDC_APPLY, 500, 656, 96, 34,
                                        DialogUi::KindPush, c->font);
 
     UpdateControls(c);
     InitDialogDpi(hDlg, false, clientH);
-    RunModalDialog(hDlg, owner);
+    RunModalDialog(hDlg, owner, nullptr, [](HWND dialog, const MSG& msg) {
+        auto* ctx = reinterpret_cast<PersonalizeCtx*>(GetWindowLongPtrW(dialog, GWLP_USERDATA));
+        if (!ctx || !ctx->picker.hDlg) return false;
+        return msg.message == WM_MOUSEWHEEL || DialogUi::FilterDialogKey(ctx->picker.hDlg, msg);
+    });
+    UnregisterDialogClass(hInst, kPickerClass);
     UnregisterDialogClass(hInst, DLG_CLASS);
     delete c;
 }

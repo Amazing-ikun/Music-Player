@@ -124,6 +124,10 @@ void Settings::Load(const std::wstring& path) {
 
     int iRemember = 0, iTray = 0, iSidebar = 0, iBalance = 0, iLyricsShow = 0, iLyricsLocked = 0, iLyricsTranslation = 0;
     int iThemeMode = 0, iAccentPreset = 0, iWallpaperEnabled = 0, iWallpaperBar = 0;
+    int visibilityVersion = 1, color = 0;
+    bool visibilitySeen = false;
+    int savedBarVisible = -1, savedBarBlur = -1, savedStyle = -1;
+    int savedForeground = 0;
     int accentSchemeVersion = 0;
     bool zoomSeen = false, centerXSeen = false, centerYSeen = false, cropInvalid = false;
     int cropZoom = WallpaperCrop::kDefaultZoomPermille;
@@ -197,8 +201,17 @@ void Settings::Load(const std::wstring& path) {
                 wallpaperFile.assign(raw.begin(), raw.end());
         }
         else if (sscanf(p, "wallpaper_visible=%d", &wallpaperVisible) == 1) {
+            visibilitySeen = true;
             if (wallpaperVisible < 0) wallpaperVisible = 0;
             if (wallpaperVisible > 100) wallpaperVisible = 100;
+        }
+        else if (sscanf(p, "wallpaper_visibility_version=%d", &visibilityVersion) == 1) {}
+        else if (sscanf(p, "wallpaper_foreground=%d", &savedForeground) == 1) {}
+        else if (sscanf(p, "wallpaper_text_style=%d", &savedStyle) == 1) {}
+        else if (sscanf(p, "bar_visible=%d", &savedBarVisible) == 1) {}
+        else if (sscanf(p, "bar_blur=%d", &savedBarBlur) == 1) {}
+        else if (sscanf(p, "wallpaper_color=%d", &color) == 1) {
+            if (color >= 0 && color <= 0xffffff) wallpaperColor = static_cast<COLORREF>(color);
         }
         else if (sscanf(p, "wallpaper_blur=%d", &wallpaperBlur) == 1) {
             if (wallpaperBlur < 0) wallpaperBlur = 0;
@@ -218,6 +231,14 @@ void Settings::Load(const std::wstring& path) {
                               cropCy, centerYSeen, cropInvalid)) {}
     }
 
+    // Read the version after parsing so file order cannot cause double conversion.
+    if (visibilitySeen && visibilityVersion < 2)
+        wallpaperVisible = (wallpaperVisible * 80 + 50) / 100;
+    barVisible = savedBarVisible < 0 ? wallpaperVisible : std::min(100, savedBarVisible);
+    barBlur = savedBarBlur < 0 ? wallpaperBlur : std::min(100, savedBarBlur);
+    // Early 2.9 builds used foreground 0 for white with a black outline.
+    wallpaperForeground = savedForeground >= 1 && savedForeground <= 4 ? savedForeground : 2;
+    wallpaperTextStyle = savedStyle >= 0 && savedStyle <= 2 ? savedStyle : (savedForeground == 0 ? 1 : 0);
     if (zoomSeen && centerXSeen && centerYSeen && !cropInvalid) {
         wallpaperZoomPermille = cropZoom;
         wallpaperCenterXPpm = cropCx;
@@ -286,6 +307,12 @@ bool Settings::Save(const std::wstring& path) const {
     }
     AppendInt(out, "wallpaper_enabled", wallpaperEnabled ? 1 : 0);
     AppendString(out, "wallpaper_file", wpFile);
+    AppendInt(out, "wallpaper_visibility_version", 2);
+    AppendInt(out, "wallpaper_text_style", wallpaperTextStyle);
+    AppendInt(out, "bar_visible", barVisible);
+    AppendInt(out, "bar_blur", barBlur);
+    AppendInt(out, "wallpaper_foreground", wallpaperForeground);
+    AppendInt(out, "wallpaper_color", wallpaperColor);
     AppendInt(out, "wallpaper_visible", wallpaperVisible);
     AppendInt(out, "wallpaper_blur", wallpaperBlur);
     AppendInt(out, "wallpaper_bar", wallpaperBar ? 1 : 0);

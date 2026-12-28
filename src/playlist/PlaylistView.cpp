@@ -339,10 +339,11 @@ LRESULT CALLBACK PlaylistView::LvProc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
 }
 
 void PlaylistView::SetAppearance(const Theme::Palette& palette, bool wallpaper,
-                                 WallpaperPainter painter) {
+                                 WallpaperPainter painter, Theme::LocalForeground foreground) {
     m_palette = palette;
     m_useWallpaper = wallpaper;
     m_wallpaperPainter = std::move(painter);
+    localForeground = std::move(foreground);
     RefreshAppearance();
 }
 
@@ -392,13 +393,25 @@ bool PlaylistView::PaintHeaderCustomDraw(NMCUSTOMDRAW* cd, LRESULT& result) {
         RECT rc{};
         GetClientRect(m_header, &rc);
         PaintHeaderBackdrop(cd->hdc, rc);
-        result = CDRF_NOTIFYITEMDRAW;
+        result = CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+        return true;
+    }
+    if (stage == CDDS_POSTPAINT) {
+        // The native header fills the unused strip after drawing the last item.
+        RECT tail{}, last{};
+        GetClientRect(m_header, &tail);
+        int index = Header_OrderToIndex(m_header, Header_GetItemCount(m_header) - 1);
+        if (index >= 0 && Header_GetItemRect(m_header, index, &last)) {
+            tail.left = last.right;
+            PaintHeaderBackdrop(cd->hdc, tail);
+        }
+        result = CDRF_DODEFAULT;
         return true;
     }
     if ((stage & CDDS_ITEMPREPAINT) == CDDS_ITEMPREPAINT) {
         RECT rc = cd->rc;
         PaintHeaderBackdrop(cd->hdc, rc);
-        if (rc.right > rc.left) {
+        if (rc.right > rc.left && Header_OrderToIndex(m_header, Header_GetItemCount(m_header) - 1) != (int)cd->dwItemSpec) {
             RECT line{rc.right - 1, rc.top + 6, rc.right, rc.bottom - 6};
             Theme::AlphaFillRect(cd->hdc, line, m_palette.headerBorder, 170);
         }
@@ -420,7 +433,15 @@ bool PlaylistView::PaintHeaderCustomDraw(NMCUSTOMDRAW* cd, LRESULT& result) {
         if (hdi.fmt & HDF_RIGHT) fmt |= DT_RIGHT;
         else if (hdi.fmt & HDF_CENTER) fmt |= DT_CENTER;
         else fmt |= DT_LEFT;
-        DrawTextW(cd->hdc, buf, -1, &tr, fmt);
+        if (localForeground) {
+            RECT ink = tr;
+            SIZE size{};
+            GetTextExtentPoint32W(cd->hdc, buf, lstrlenW(buf), &size);
+            if (fmt & DT_RIGHT) ink.left = std::max(tr.left, tr.right - size.cx);
+            else if (!(fmt & DT_CENTER)) ink.right = std::min(tr.right, tr.left + size.cx);
+            SetTextColor(cd->hdc, localForeground(m_header, ink, m_palette.headerText));
+        }
+        Theme::DrawLabel(m_palette.textStyle, cd->hdc, buf, -1, &tr, fmt);
         RestoreDC(cd->hdc, saved);
         if (old) SelectObject(cd->hdc, old);
         result = CDRF_SKIPDEFAULT;
@@ -481,7 +502,8 @@ void PlaylistView::UpdateScrollOverlay(bool syncRepaint) {
     }
     m_sbInfo = si;
     m_sbHasInfo = true;
-    if (infoChanged || moved) InvalidateRect(m_vscroll, nullptr, FALSE);
+    // A drag already painted the thumb at the pointer position.
+    if (moved || (infoChanged && !m_sbDragging)) InvalidateRect(m_vscroll, nullptr, FALSE);
     // 滚动后让列表整窗重绘一次: 自定义绘制背景只在有行/整体重绘时覆盖空白区,
     // 系统滚动只更新局部时底部空白可能露出默认背景(尤其是壁纸/深色主题)。
     if (infoChanged) {
@@ -512,7 +534,8 @@ bool PlaylistView::ScrollThumbRect(RECT& thumb) const {
     const int travel = trackH - thumbH;
     const int y = trackTop + (maxPos > 0 && travel > 0
         ? (int)std::lround((double)pos / (double)maxPos * travel) : 0);
-    thumb = RECT{rc.left, y, rc.right, y + thumbH};
+    const int top = m_sbDragging ? std::clamp(m_sbDragTop, trackTop, trackTop + travel) : y;
+    thumb = RECT{rc.left, top, rc.right, top + thumbH};
     return true;
 }
 
@@ -554,8 +577,8 @@ void PlaylistView::ScrollToPos(int pos) {
     RECT item{};
     if (ListView_GetItemRect(m_lv, currentRow, &item, LVIR_BOUNDS) && item.bottom > item.top)
         rowH = item.bottom - item.top;
+    // LvProc synchronizes the range and repaints after LVM_SCROLL.
     SendMessageW(m_lv, LVM_SCROLL, 0, deltaRows * rowH);
-    UpdateScrollOverlay(true);
 }
 
 void PlaylistView::OnScrollMouseDown(POINT pt) {
@@ -563,6 +586,8 @@ void PlaylistView::OnScrollMouseDown(POINT pt) {
     RECT thumb{};
     if (!ScrollThumbRect(thumb)) return;
     if (PtInRect(&thumb, pt)) {
+        m_sbDragTop = thumb.top;
+        m_sbPendingPos = -1;
         m_sbDragging = true;
         m_sbDragOffset = pt.y - thumb.top;
         SetCapture(m_vscroll);
@@ -590,7 +615,15 @@ void PlaylistView::OnScrollMouseMove(POINT pt) {
         const int maxPos = std::max(0, m_sbInfo.nMax - (int)m_sbInfo.nPage + 1 - m_sbInfo.nMin);
         const int target = m_sbInfo.nMin +
             (travel > 0 ? (int)std::lround((double)(newTop - trackTop) / travel * maxPos) : 0);
-        ScrollToPos(target);
+        // Keep the thumb pixel-accurate even when one row spans many pixels.
+        // WM_PAINT consumes only the latest target after queued mouse moves.
+        if (newTop != m_sbDragTop) {
+            m_sbDragTop = newTop;
+            m_sbPendingPos = target;
+            InvalidateRect(m_vscroll, nullptr, FALSE);
+            // Continuous input can starve low-priority WM_PAINT messages.
+            if (GetTickCount64() - m_sbLastPaint >= 8) UpdateWindow(m_vscroll);
+        }
         return;
     }
     RECT thumb{};
@@ -606,8 +639,11 @@ void PlaylistView::OnScrollMouseMove(POINT pt) {
 }
 
 void PlaylistView::OnScrollMouseUp(POINT pt) {
-    (void)pt;
     if (!m_sbDragging) return;
+    OnScrollMouseMove(pt);
+    const int target = m_sbPendingPos;
+    m_sbPendingPos = -1;
+    if (target >= 0) ScrollToPos(target);
     m_sbDragging = false;
     if (GetCapture() == m_vscroll) ReleaseCapture();
     if (m_lv) SendMessageW(m_lv, WM_VSCROLL, MAKEWPARAM(SB_ENDSCROLL, 0), 0);
@@ -626,8 +662,29 @@ LRESULT CALLBACK PlaylistView::VScrollProc(HWND h, UINT msg, WPARAM wp, LPARAM l
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(h, &ps);
-        if (self) self->PaintScrollOverlay(dc);
+        if (self) {
+            RECT rc{};
+            GetClientRect(h, &rc);
+            HDC mem = CreateCompatibleDC(dc);
+            HBITMAP bmp = mem ? CreateCompatibleBitmap(dc, rc.right, rc.bottom) : nullptr;
+            HGDIOBJ old = bmp ? SelectObject(mem, bmp) : nullptr;
+            if (old) {
+                self->PaintScrollOverlay(mem);
+                BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old);
+            } else {
+                self->PaintScrollOverlay(dc);
+            }
+            if (bmp) DeleteObject(bmp);
+            if (mem) DeleteDC(mem);
+        }
         EndPaint(h, &ps);
+        if (self && self->m_sbDragging && self->m_sbPendingPos >= 0) {
+            const int target = self->m_sbPendingPos;
+            self->m_sbPendingPos = -1;
+            self->m_sbLastPaint = GetTickCount64();
+            self->ScrollToPos(target);
+        }
         return 0;
     }
     if (msg == WM_PRINTCLIENT) {
@@ -659,6 +716,7 @@ LRESULT CALLBACK PlaylistView::VScrollProc(HWND h, UINT msg, WPARAM wp, LPARAM l
         case WM_CAPTURECHANGED:
             if (self->m_sbDragging && (HWND)lp != h) {
                 self->m_sbDragging = false;
+                self->m_sbPendingPos = -1;
                 InvalidateRect(h, nullptr, FALSE);
             }
             return 0;
@@ -762,9 +820,18 @@ void PlaylistView::DrawThemedItem(NMLVCUSTOMDRAW* d, int row, int subItem) {
 
     SIZE sz{};
     GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
+    if (localForeground && !selected && !playing) {
+        RECT ink = tr;
+        if (fmt & DT_RIGHT) ink.left = std::max(tr.left, tr.right - sz.cx);
+        else ink.right = std::min(tr.right, tr.left + sz.cx);
+        ink.top += std::max(0L, (tr.bottom - tr.top - sz.cy) / 2);
+        ink.bottom = std::min(tr.bottom, ink.top + sz.cy);
+        SetTextColor(dc, localForeground(m_lv, ink, color));
+    }
     const int view = (int)(cell.right - cell.left) - pad * 2;
     const bool marqueeHover = subItem >= 1 && subItem <= 3 &&
         row == m_marqueeHoverRow && subItem == m_marqueeHoverSubItem;
+    const int style = selected || (playing && subItem == 0) ? 0 : m_palette.textStyle;
     if (marqueeHover && view > 0 && sz.cx > view) {
         int clipSaved = SaveDC(dc);
         IntersectClipRect(dc, cell.left, cell.top, cell.right, cell.bottom);
@@ -773,13 +840,13 @@ void PlaylistView::DrawThemedItem(NMLVCUSTOMDRAW* d, int row, int subItem) {
         RECT draw = cell;
         draw.left = cell.left + pad + x;
         draw.right = draw.left + sz.cx + 8;
-        DrawTextW(dc, text.c_str(), (int)text.size(), &draw,
-                  DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+        Theme::DrawLabel(style, dc, text.c_str(), (int)text.size(), &draw,
+                         DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
         RestoreDC(dc, clipSaved);
     } else {
         if (!(fmt & DT_RIGHT)) fmt |= DT_LEFT;
         fmt |= DT_END_ELLIPSIS;
-        DrawTextW(dc, text.c_str(), (int)text.size(), &tr, fmt);
+        Theme::DrawLabel(style, dc, text.c_str(), (int)text.size(), &tr, fmt);
     }
     if (oldFont) SelectObject(dc, oldFont);
     RestoreDC(dc, saved);

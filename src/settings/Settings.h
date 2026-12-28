@@ -40,7 +40,12 @@ struct Settings {
     COLORREF accentCustom = RGB(7, 90, 255);
     bool wallpaperEnabled = false;
     std::wstring wallpaperFile;                       // Data 目录下的相对资源文件名
-    int  wallpaperVisible = 40;                       // 0..100
+    int  wallpaperVisible = 80;
+    int wallpaperForeground = 2;     // 1 黑, 2 白, 3 自定义, 4 局部取色
+    int wallpaperTextStyle = 1;      // 0 无阴影, 1 细描边, 2 柔和阴影
+    int barVisible = 80;
+    int barBlur = 0;
+    COLORREF wallpaperColor = RGB(255, 255, 255);
     int  wallpaperBlur = 0;                           // 0..100
     bool wallpaperBar = false;                        // 同时覆盖底部播放栏
     int  wallpaperZoomPermille = 1000;                // 1000..5000 (100%..500%)

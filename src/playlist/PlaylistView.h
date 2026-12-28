@@ -47,7 +47,7 @@ public:
     // 主题与壁纸外观: 壁纸回调参数为 (dc, dstX, dstY, w, h, mainClientX, mainClientY)
     using WallpaperPainter = std::function<bool(HDC, int, int, int, int, int, int)>;
     void SetAppearance(const Theme::Palette& palette, bool wallpaper,
-                       WallpaperPainter painter);
+                       WallpaperPainter painter, Theme::LocalForeground foreground);
     void RefreshAppearance();
 
     // 处理 WM_NOTIFY; 返回应由父窗口返回的通知结果 (通常为 0)
@@ -133,6 +133,7 @@ private:
     Theme::Palette m_palette;
     bool m_useWallpaper = false;
     WallpaperPainter m_wallpaperPainter;
+    Theme::LocalForeground localForeground;
     double m_weight[COLUMN_COUNT] = {0.0, 461.0, 247.0, 292.0, 0.0};
     double m_marqueeSeconds = 0.0;
     ULONGLONG m_marqueeLastTick = 0;
@@ -151,6 +152,9 @@ private:
     bool m_sbShown = false;
     bool m_sbDragging = false;
     int m_sbDragOffset = 0;
+    int m_sbDragTop = 0;
+    int m_sbPendingPos = -1;
+    ULONGLONG m_sbLastPaint = 0;
     bool m_sbHover = false;
     bool m_sbMouseTracked = false;
 };

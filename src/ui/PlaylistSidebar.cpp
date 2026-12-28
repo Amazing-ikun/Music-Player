@@ -93,10 +93,11 @@ void PlaylistSidebar::Reload(PlaylistId source) {
     InvalidateRect(hwnd,nullptr,TRUE);
 }
 
-void PlaylistSidebar::SetAppearance(const Theme::Palette& p, bool wallpaper, WallpaperPainter painter) {
+void PlaylistSidebar::SetAppearance(const Theme::Palette& p, bool wallpaper, WallpaperPainter painter, Theme::LocalForeground foreground) {
     palette = p;
     useWallpaper = wallpaper;
     wallpaperPainter = std::move(painter);
+    localForeground = std::move(foreground);
     RefreshAppearance();
 }
 
@@ -109,8 +110,7 @@ void PlaylistSidebar::Draw(const DRAWITEMSTRUCT& d) {
     auto& r=rows[d.itemID];
     RECT rc=d.rcItem;
     SetBkMode(d.hDC,TRANSPARENT);
-    bool activeRow = r.id == active;
-    bool hoverRow = (int)d.itemID == hover && !activeRow;
+    bool hoverRow = (int)d.itemID == hover;
     bool painted = false;
     if (useWallpaper && wallpaperPainter && owner) {
         POINT origin{rc.left, rc.top};
@@ -118,20 +118,17 @@ void PlaylistSidebar::Draw(const DRAWITEMSTRUCT& d) {
         painted = wallpaperPainter(d.hDC, rc.left, rc.top, rc.right - rc.left,
                                    rc.bottom - rc.top, origin.x, origin.y);
     }
-    if (painted) {
-        Theme::AlphaFillRect(d.hDC, rc, palette.sidebarBg, Theme::IsDark() ? 96 : 64);
-    } else {
+    COLORREF textColor = palette.sidebarText;
+    if (!painted) {
         SetDCBrushColor(d.hDC, palette.sidebarBg);
-        FillRect(d.hDC,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
+        FillRect(d.hDC, &rc, (HBRUSH)GetStockObject(DC_BRUSH));
+    } else if (localForeground) {
+        textColor = localForeground(hwnd, rc, textColor);
     }
-    if (activeRow) {
-        SetDCBrushColor(d.hDC, palette.sidebarActiveBg);
-        FillRect(d.hDC,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
-    } else if (hoverRow) {
-        SetDCBrushColor(d.hDC, palette.sidebarHoverBg);
-        FillRect(d.hDC,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
+    if (hoverRow) {
+        Theme::AlphaFillRect(d.hDC, rc, palette.accent, pressed == hover ? 46 : 24);
     }
-    SetTextColor(d.hDC, activeRow ? palette.sidebarActiveText : palette.sidebarText);
+    SetTextColor(d.hDC, textColor);
     if (!r.parent) {
         RECT plus = rc;
         plus.left = plus.right-UiDpi::For(hwnd)(34);
@@ -140,8 +137,7 @@ void PlaylistSidebar::Draw(const DRAWITEMSTRUCT& d) {
     }
     rc.left += UiDpi::For(hwnd)(r.parent ? 30 : 12);
     auto text = r.folder ? (r.expanded ? L"⌄  " : L"›  ") + r.label : L"♫  "+r.label;
-    DrawTextW(d.hDC,text.c_str(),-1,&rc,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
-    if (d.itemState & ODS_FOCUS) DrawFocusRect(d.hDC,&d.rcItem);
+    Theme::DrawLabel(painted ? palette.textStyle : 0, d.hDC,text.c_str(),-1,&rc,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
     if (dragging && drop==(int)d.itemID) {
         RECT line=d.rcItem;
         if (drop>pressed) line.top=line.bottom-2;
@@ -294,9 +290,7 @@ LRESULT CALLBACK PlaylistSidebar::Proc(HWND h,UINT msg,WPARAM w,LPARAM l,UINT_PT
             MapWindowPoints(h, self.owner, &org, 1);
             painted = self.wallpaperPainter(dc, 0, 0, cr.right, cr.bottom, org.x, org.y);
         }
-        if (painted) {
-            Theme::AlphaFillRect(dc, cr, self.palette.sidebarBg, Theme::IsDark() ? 96 : 64);
-        } else {
+        if (!painted) {
             HBRUSH br = CreateSolidBrush(self.palette.sidebarBg);
             FillRect(dc, &cr, br);
             DeleteObject(br);
@@ -317,6 +311,10 @@ LRESULT CALLBACK PlaylistSidebar::Proc(HWND h,UINT msg,WPARAM w,LPARAM l,UINT_PT
         }
         self.start=pt;
         self.pressed=i;
+        self.hover=i;
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, h, 0};
+        self.hoverTrack = TrackMouseEvent(&track) != FALSE;
+        InvalidateRect(h, nullptr, FALSE);
         SetCapture(h);
         if (i) SetTimer(h,1,400,nullptr);
         return 0;

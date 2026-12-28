@@ -2,6 +2,7 @@
 #pragma once
 #include <windows.h>
 #include <string>
+#include <functional>
 
 // ============================================
 // 主题与配色 (界面模式 / 强调色 / 运行时色板)
@@ -19,7 +20,12 @@ struct Prefs {
     COLORREF accentCustom = RGB(7, 90, 255);
     std::wstring wallpaperFile;       // Data 目录下的资源文件名 (相对路径), 空=未设置
     bool wallpaperEnabled = false;
-    int wallpaperVisible = 40;        // 0..100
+    int wallpaperVisible = 80;
+    int wallpaperForeground = 2;     // 1 黑, 2 白, 3 自定义, 4 局部取色
+    int wallpaperTextStyle = 1;      // 0 无阴影, 1 细描边, 2 柔和阴影
+    int barVisible = 80;
+    int barBlur = 0;
+    COLORREF wallpaperColor = RGB(255, 255, 255);
     int wallpaperBlur = 0;            // 0..100
     bool wallpaperBar = false;        // 同时覆盖底部播放栏
     int wallpaperZoomPermille = 1000; // 1000..5000 (100%..500%)
@@ -32,12 +38,19 @@ struct Prefs {
                wallpaperEnabled == o.wallpaperEnabled &&
                wallpaperVisible == o.wallpaperVisible && wallpaperBlur == o.wallpaperBlur &&
                wallpaperBar == o.wallpaperBar &&
+               barVisible == o.barVisible && barBlur == o.barBlur &&
+               wallpaperTextStyle == o.wallpaperTextStyle &&
+               wallpaperForeground == o.wallpaperForeground && wallpaperColor == o.wallpaperColor &&
                wallpaperZoomPermille == o.wallpaperZoomPermille &&
                wallpaperCenterXPpm == o.wallpaperCenterXPpm &&
                wallpaperCenterYPpm == o.wallpaperCenterYPpm;
     }
     bool operator!=(const Prefs& o) const { return !(*this == o); }
 };
+
+// Sample a client rectangle in the given child window. Return the supplied
+// fallback when the wallpaper is unavailable or automatic contrast is off.
+using LocalForeground = std::function<COLORREF(HWND, RECT, COLORREF)>;
 
 struct Palette {
     bool dark = false;
@@ -54,6 +67,7 @@ struct Palette {
     // 主界面表面
     COLORREF windowBg = RGB(255, 255, 255);
     COLORREF topBg = RGB(255, 255, 255);
+    int textStyle = 0;
     COLORREF sidebarBg = RGB(238, 243, 250);
     COLORREF sidebarActiveBg = RGB(199, 222, 255);
     COLORREF sidebarHoverBg = RGB(230, 238, 249);
@@ -130,6 +144,8 @@ bool IsHighContrast();
 
 // 通知所有已登记的主题对话框刷新外观
 void NotifyDialogs();
+
+void DrawLabel(int style, HDC dc, const wchar_t* text, int count, RECT* rect, UINT format);
 
 // 以指定不透明度叠加纯色遮罩 (AlphaBlend)
 void AlphaFillRect(HDC dc, const RECT& rc, COLORREF color, BYTE alpha);

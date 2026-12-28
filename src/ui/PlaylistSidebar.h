@@ -15,12 +15,13 @@ public:
     void Reload(PlaylistId source);
     void Draw(const DRAWITEMSTRUCT& d);
     void AddTo(POINT pt, const SongPaths& songs, PlaylistId source);
-    void SetAppearance(const Theme::Palette& palette, bool wallpaper, WallpaperPainter painter);
+    void SetAppearance(const Theme::Palette& palette, bool wallpaper, WallpaperPainter painter, Theme::LocalForeground foreground);
     void RefreshAppearance();
 private:
     Theme::Palette palette;
     bool useWallpaper = false;
     WallpaperPainter wallpaperPainter;
+    Theme::LocalForeground localForeground;
     int hover = -1;
     bool hoverTrack = false;
     struct Row {

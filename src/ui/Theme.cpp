@@ -2,6 +2,7 @@
 #include "Theme.h"
 #include <algorithm>
 #include <cmath>
+#include <vector>
 #include <cstdio>
 #include <gdiplus.h>
 
@@ -320,6 +321,68 @@ void NotifyDialogs() {
             PostMessageW(h, kMsgThemeChanged, 0, 0);
         return TRUE;
     }, 0);
+}
+
+static void DrawShadow(HDC dc, const wchar_t* text, int count, RECT rect, UINT format) {
+    // Rasterize only the visible portion, including for long scrolling titles.
+    RECT clip{}, area{};
+    if (!GetClipBox(dc, &clip) || !IntersectRect(&area, &rect, &clip)) return;
+    InflateRect(&area, 3, 3);
+    const int w = area.right - area.left, h = area.bottom - area.top;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC mask = CreateCompatibleDC(dc);
+    if (!mask) return;
+    HBITMAP bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (bmp && bits) {
+        auto old = SelectObject(mask, bmp);
+        auto font = SelectObject(mask, GetCurrentObject(dc, OBJ_FONT));
+        PatBlt(mask, 0, 0, w, h, BLACKNESS);
+        SetBkMode(mask, TRANSPARENT);
+        SetTextColor(mask, RGB(255,255,255));
+        OffsetRect(&rect, -area.left, -area.top);
+        DrawTextW(mask, text, count, &rect, format);
+        GdiFlush();
+        // Separable 5-tap Gaussian approximation, black premultiplied BGRA.
+        auto pixels = static_cast<DWORD*>(bits);
+        std::vector<BYTE> tmp(w * h);
+        for (int y = 0; y < h; ++y) {
+            for (int i = y*w + 2; i < (y+1)*w - 2; ++i)
+                tmp[i] = (GetGValue(pixels[i-2]) + 4*GetGValue(pixels[i-1]) +
+                          6*GetGValue(pixels[i]) + 4*GetGValue(pixels[i+1]) + GetGValue(pixels[i+2])) / 16;
+        }
+        std::fill_n(pixels, w*h, 0);
+        for (int i = 2*w; i < (h-2)*w; ++i) {
+            DWORD alpha = (tmp[i-2*w] + 4*tmp[i-w] + 6*tmp[i] + 4*tmp[i+w] + tmp[i+2*w]) / 16;
+            pixels[i] = alpha << 24;
+        }
+        AlphaBlend(dc, area.left, area.top + 1, w, h, mask, 0, 0, w, h, {AC_SRC_OVER,0,210,AC_SRC_ALPHA});
+        SelectObject(mask, font);
+        SelectObject(mask, old);
+    }
+    if (bmp) DeleteObject(bmp);
+    DeleteDC(mask);
+}
+
+void DrawLabel(int style, HDC dc, const wchar_t* text, int count, RECT* rect, UINT format) {
+    if (style == 2 && count && text && *text) DrawShadow(dc, text, count, *rect, format);
+    if (style == 1 && count && text && *text) {
+        // Offset identical layouts so ellipses and scrolling stay aligned.
+        static constexpr POINT offsets[] = {{-1,0},{1,0},{0,-1},{0,1}};
+        COLORREF original = SetTextColor(dc, RGB(0,0,0));
+        for (POINT offset : offsets) {
+            RECT edge = *rect;
+            OffsetRect(&edge, offset.x, offset.y);
+            DrawTextW(dc, text, count, &edge, format);
+        }
+        SetTextColor(dc, original);
+    }
+    DrawTextW(dc, text, count, rect, format);
 }
 
 void AlphaFillRect(HDC dc, const RECT& rc, COLORREF color, BYTE alpha) {

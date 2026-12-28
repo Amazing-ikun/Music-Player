@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 # 版本号唯一来源: 升级版本只改这里的 VERSION
-project(MusicPlayer VERSION 2.8.1 LANGUAGES C CXX)
+project(MusicPlayer VERSION 2.9.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -75,6 +75,7 @@ set(SOURCES
     src/ui/NowPlayingView.cpp
     src/ui/Theme.h
     src/ui/Theme.cpp
+    src/ui/WallpaperEffects.h
     src/ui/Wallpaper.h
     src/ui/Wallpaper.cpp
     src/ui/WallpaperCrop.h

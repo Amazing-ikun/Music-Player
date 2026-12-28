@@ -27,6 +27,7 @@
 #include "Marquee.h"
 #include "Theme.h"
 #include "WallpaperCrop.h"
+#include "WallpaperEffects.h"
 #include "UiDpi.h"
 #include "LyricLayout.h"
 #include "LyricMatch.h"
@@ -537,6 +538,88 @@ void TestThemePalette() {
     CHECK(ph.accent == GetSysColor(COLOR_HIGHLIGHT));
 }
 
+void TestWallpaperOutline() {
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bitmap = CreateBitmap(96, 40, 1, 32, nullptr);
+    CHECK(dc && bitmap);
+    if (dc && bitmap) {
+        auto old = SelectObject(dc, bitmap);
+        RECT rect{0,0,96,40};
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255,255,255));
+        for (int style : {0, 1, 2}) {
+            SetDCBrushColor(dc, RGB(128,128,128));
+            FillRect(dc, &rect, (HBRUSH)GetStockObject(DC_BRUSH));
+            Theme::DrawLabel(style, dc, L"Music", -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            CHECK(GetTextColor(dc) == RGB(255,255,255));
+            int dark = 0, bright = 0, shaded = 0;
+            for (int y = 0; y < 40; ++y) {
+                for (int x = 0; x < 96; ++x) {
+                    BYTE value = GetGValue(GetPixel(dc, x, y));
+                    dark += value < 64;
+                    shaded += value < 126;
+                    bright += value > 224;
+                }
+            }
+            CHECK(bright > 0);
+            if (style == 2) CHECK(shaded > 0);
+            else CHECK((dark > 0) == (style == 1));
+        }
+        SelectObject(dc, old);
+    }
+    if (bitmap) DeleteObject(bitmap);
+    if (dc) DeleteDC(dc);
+}
+
+void TestWallpaperEffects() {
+    constexpr COLORREF black = RGB(0,0,0), white = RGB(255,255,255);
+    const BYTE source[] = {0,0,0,255, 0,0,0,255};
+    BYTE out[8]{};
+    auto render = [&](int visibility) {
+        Wallpaper::Composite(source, out, 1, 2, 1, visibility, false, white, white);
+    };
+    render(0);
+    CHECK(out[0] == 255 && out[4] == 255);
+    render(80);
+    CHECK(out[0] == 158 && out[4] == 212);
+    render(90);
+    CHECK(out[0] == 79 && out[4] == 106);
+    Wallpaper::Composite(source, out, 1, 2, 1, 100, false, white, white, 0);
+    CHECK(out[0] == 0 && out[4] == 255);
+    Wallpaper::Composite(source, out, 1, 2, 1, 0, false, white, white, 100);
+    CHECK(out[0] == 255 && out[4] == 0);
+    for (int page : {0,100}) {
+        BYTE pattern[8*8*4]{};
+        pattern[4*8] = pattern[4*8*6] = 255;
+        Wallpaper::BlurRegions(pattern, 8, 8, 4, page, 100-page);
+        CHECK((pattern[4*8] == 255) == (page == 0));
+        CHECK((pattern[4*8*6] == 255) == (page != 0));
+    }
+    render(100);
+    CHECK(std::equal(out, out + 8, source));
+    BYTE preview[] = {255,255,255,255, 3,20,91,255};
+    Wallpaper::Composite(preview, preview, 1, 2, 1, 100, true, black, black);
+    CHECK(preview[0] == 255 && preview[4] == 3 && preview[5] == 20 && preview[6] == 91);
+    Theme::Prefs prefs;
+    auto pick = [&](int y) {
+        return Wallpaper::ChooseForeground(preview, 1, {0,y,1,y+1}, prefs);
+    };
+    CHECK(pick(0) == white && pick(1) == white);
+    prefs.wallpaperForeground = 4;
+    CHECK(pick(0) == black && pick(1) == white);
+    // Dark title and pale artist on the same row need opposite foregrounds.
+    const BYTE row[] = {80,35,10,255, 100,45,18,255, 255,245,210,255, 252,244,201,255};
+    CHECK(Wallpaper::ChooseForeground(row, 4, {0,0,2,1}, prefs) == white);
+    CHECK(Wallpaper::ChooseForeground(row, 4, {2,0,4,1}, prefs) == black);
+    prefs.wallpaperForeground = 1;
+    CHECK(pick(1) == black);
+    prefs.wallpaperForeground = 2;
+    CHECK(pick(0) == white);
+    prefs.wallpaperForeground = 3;
+    prefs.wallpaperColor = RGB(1,2,3);
+    CHECK(pick(0) == prefs.wallpaperColor && pick(1) == prefs.wallpaperColor);
+}
+
 void TestThemeSettings() {
     std::wstring dir = MakeTempDir();
     CHECK(!dir.empty());
@@ -549,6 +632,11 @@ void TestThemeSettings() {
     s.wallpaperEnabled = true;
     s.wallpaperFile = L"wallpaper_0123456789ab.png";
     s.wallpaperVisible = 77;
+    s.barVisible = 97;
+    s.barBlur = 56;
+    s.wallpaperTextStyle = 2;
+    s.wallpaperForeground = 3;
+    s.wallpaperColor = RGB(12, 65, 240);
     s.wallpaperBlur = 33;
     s.wallpaperBar = true;
     s.wallpaperZoomPermille = 2500;
@@ -563,13 +651,28 @@ void TestThemeSettings() {
     CHECK(loaded.wallpaperEnabled);
     CHECK_W_EQ(loaded.wallpaperFile, L"wallpaper_0123456789ab.png");
     CHECK(loaded.wallpaperVisible == 77);
+    CHECK(loaded.barVisible == 97 && loaded.barBlur == 56 && loaded.wallpaperTextStyle == 2);
+    CHECK(loaded.wallpaperForeground == 3 && loaded.wallpaperColor == s.wallpaperColor);
     CHECK(loaded.wallpaperBlur == 33);
     CHECK(loaded.wallpaperBar);
     CHECK(loaded.wallpaperZoomPermille == 2500);
     CHECK(loaded.wallpaperCenterXPpm == 750000);
     CHECK(loaded.wallpaperCenterYPpm == 123456);
 
-    // v2.5.0 旧配置没有取景字段: 默认居中铺满, 其他字段保持
+    CHECK(WriteTextUtf8(file, L"wallpaper_visible=100\n"));
+    Settings migrated;
+    migrated.Load(file);
+    CHECK(migrated.wallpaperVisible == 80 && migrated.wallpaperForeground == 2);
+    CHECK(migrated.barVisible == 80 && migrated.wallpaperTextStyle == 1);
+    CHECK(migrated.Save(file));
+    Settings reread;
+    reread.Load(file);
+    CHECK(reread.wallpaperVisible == 80);
+    CHECK(WriteTextUtf8(file, L"wallpaper_visible=100\nwallpaper_visibility_version=2\n"));
+    reread.Load(file);
+    CHECK(reread.wallpaperVisible == 100);
+
+    // 旧配置默认居中铺满，可见度按 80% 比例迁移。
     CHECK(WriteTextUtf8(file,
         L"theme_mode=1\naccent_preset=2\nwallpaper_enabled=1\n"
         L"wallpaper_file=wallpaper_0123456789ab.png\nwallpaper_visible=66\n"));
@@ -577,7 +680,7 @@ void TestThemeSettings() {
     legacyWallpaper.Load(file);
     CHECK(legacyWallpaper.themeMode == 1);
     CHECK(legacyWallpaper.accentPreset == 2);
-    CHECK(legacyWallpaper.wallpaperVisible == 66);
+    CHECK(legacyWallpaper.wallpaperVisible == 53);
     CHECK(legacyWallpaper.wallpaperZoomPermille == 1000);
     CHECK(legacyWallpaper.wallpaperCenterXPpm == 500000);
     CHECK(legacyWallpaper.wallpaperCenterYPpm == 500000);
@@ -615,7 +718,7 @@ void TestThemeSettings() {
         CHECK(bigLoaded.wallpaperZoomPermille == 1750);
         CHECK(bigLoaded.wallpaperCenterXPpm == 250000);
         CHECK(bigLoaded.wallpaperCenterYPpm == 750000);
-        CHECK(bigLoaded.wallpaperVisible == 55);
+        CHECK(bigLoaded.wallpaperVisible == 44);
     }
 
     // 不可写路径返回失败
@@ -634,7 +737,7 @@ void TestThemeSettings() {
     bad.Load(file);
     CHECK(bad.themeMode == 0);
     CHECK(bad.accentPreset == 1);
-    CHECK(bad.wallpaperVisible == 100);
+    CHECK(bad.wallpaperVisible == 80);
     CHECK(bad.wallpaperBlur == 0);
     CHECK(bad.wallpaperFile.empty());
 
@@ -2314,6 +2417,8 @@ int main() {
     TestStateStore();
     TestMetadataParser();
     TestThemePalette();
+    TestWallpaperOutline();
+    TestWallpaperEffects();
     TestThemeSettings();
     TestWallpaperCrop();
     TestTrayTip();

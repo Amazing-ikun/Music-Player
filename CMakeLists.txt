@@ -1,7 +1,12 @@
 cmake_minimum_required(VERSION 3.16)
-# 版本号唯一来源: 升级版本只改这里的 VERSION
-project(MusicPlayer VERSION 2.9.0 LANGUAGES C CXX)
+# 版本号唯一来源: 正式版清空 MUSICPLAYER_PRERELEASE，预发布版同时更新后缀
+project(MusicPlayer VERSION 3.0.0 LANGUAGES C CXX)
 
+set(MUSICPLAYER_PRERELEASE "")
+option(MUSICPLAYER_DIAGNOSTICS "Allow local performance diagnostics and experiment markers" OFF)
+if(MUSICPLAYER_DIAGNOSTICS)
+    add_compile_definitions(MUSICPLAYER_DIAGNOSTICS=1)
+endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -39,6 +44,8 @@ set(MUSICPLAYER_INCLUDE_DIRS
 # Sources
 set(SOURCES
     src/main.cpp
+    src/audio/AudioFormats.h
+    src/playlist/SongImport.h
 
     src/app/AppInfo.h
     src/app/AppInfo.cpp
@@ -47,16 +54,23 @@ set(SOURCES
 
     src/audio/AudioEngine.h
     src/audio/AudioEngine.cpp
+    src/audio/Decoder.cpp
     src/audio/AudioResampler.h
     src/audio/AudioResampler.cpp
     src/audio/MetadataParser.h
     src/audio/MetadataParser.cpp
+    src/ui/EmbeddedCover.cpp
+    src/ui/ArtworkLoader.cpp
     src/audio/LoudnessCache.h
     src/audio/LoudnessCache.cpp
     src/audio/LoudnessAnalyzer.h
     src/audio/LoudnessAnalyzer.cpp
 
     src/playback/PlaybackController.h
+    src/playback/SleepTimer.h
+    src/playlist/StatusBadges.h
+    src/playlist/PlaylistOrder.h
+    src/ui/SleepMenu.h
     src/playback/PlaybackController.cpp
     src/playback/PlayMode.h
     src/playback/ListeningHistory.h
@@ -102,6 +116,7 @@ set(SOURCES
     src/settings/Hotkey.cpp
 
     src/infra/Logger.h
+    src/infra/RecordTiming.h
     src/infra/Logger.cpp
     src/infra/PathUtil.h
     src/infra/PathUtil.cpp
@@ -177,6 +192,8 @@ target_link_options(MusicPlayer PRIVATE $<$<CONFIG:Release>:-s>)
 # Link Libraries
 target_link_libraries(MusicPlayer
     miniaudio
+    mfuuid uuid
+    psapi.lib
     winmm.lib
     comctl32.lib
     ole32.lib
@@ -210,8 +227,11 @@ if (MUSICPLAYER_BUILD_TESTS)
         src/playback/AnnualReport.cpp
         src/playback/PlaybackController.cpp
         src/audio/AudioEngine.cpp
+        src/audio/Decoder.cpp
         src/audio/AudioResampler.cpp
         src/audio/MetadataParser.cpp
+        src/ui/EmbeddedCover.cpp
+        src/ui/ArtworkLoader.cpp
         src/audio/LoudnessCache.cpp
         src/audio/LoudnessAnalyzer.cpp
         src/infra/TextFile.cpp
@@ -231,7 +251,7 @@ if (MUSICPLAYER_BUILD_TESTS)
         MUSICPLAYER_TEST_HOOKS
         MUSICPLAYER_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     target_link_libraries(MusicPlayerTests PRIVATE
-        miniaudio winmm comctl32 ole32 shell32 user32 gdi32 gdiplus msimg32 oleaut32)
+        miniaudio mfuuid uuid windowscodecs psapi winmm comctl32 ole32 shell32 user32 gdi32 gdiplus msimg32 oleaut32)
     if (MINGW)
         target_link_options(MusicPlayerTests PRIVATE -static-libgcc -static-libstdc++)
     endif()

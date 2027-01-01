@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "PathUtil.h"
+#include "AudioFormats.h"
 
 #include <cwctype>
 
@@ -15,15 +16,11 @@ std::wstring ToLower(std::wstring s) {
 namespace PathUtil {
 
 std::wstring DisplayName(const std::wstring& path) {
-    size_t pos = path.rfind(L'\\');
-    if (pos == std::wstring::npos) pos = path.rfind(L'/');
-    std::wstring file = (pos == std::wstring::npos) ? path : path.substr(pos + 1);
-    size_t dot = file.rfind(L'.');
-    if (dot != std::wstring::npos) {
-        std::wstring ext = ToLower(file.substr(dot));
-        if (ext == L".mp3" || ext == L".flac" || ext == L".wav")
-            file = file.substr(0, dot);
-    }
+    const auto pos = path.find_last_of(L"\\/");
+    std::wstring file = path.substr(pos + 1);
+    const auto dot = file.rfind(L'.');
+    if (dot != file.npos && AudioFormats::Supports(std::wstring_view(file).substr(dot)))
+        file.resize(dot);
     return file;
 }
 

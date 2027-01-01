@@ -1,6 +1,6 @@
 # Audio test fixtures
 
-These small audio files are deterministic test signals generated specifically
+Except for the embedded project icon in tagged.m4a, these small audio files are deterministic test signals generated specifically
 for MusicPlayer's automated tests. They contain no third-party music,
 recordings, artwork or personal data and are released under CC0 1.0
 (public domain dedication).
@@ -40,3 +40,7 @@ the tags listed above (`-c:a flac`, `-c:a libmp3lame -b:a 128k`,
 MP3 is a lossy codec, so its decoded sample values are approximate; tests
 allow small amplitude/padding tolerances for MP3 and check exact frame counts
 for WAV/FLAC.
+
+The M4A fixtures are 8-second 44.1 kHz stereo test tones generated with FFmpeg (lavfi sine at 440 Hz, stereo PCM, then encoded with aac or alac). They exercise the Windows Media Foundation backend.
+
+tagged.m4a uses the tone_aac audio with Unicode iTunes metadata and the unmodified 256px PNG entry of src/app/icon.ico under the project license.

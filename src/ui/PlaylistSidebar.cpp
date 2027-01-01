@@ -213,7 +213,8 @@ void PlaylistSidebar::Menu(int index, POINT pt) {
         if (r.folder) AppendMenuW(menu,MF_STRING,NewList,L"新建歌单…");
         else AppendMenuW(menu,MF_STRING,PlayAll,L"播放全部");
         if (!r.id) {
-            AppendMenuW(menu,MF_STRING,ID_FILE_OPENFOLDER,L"打开文件夹…");
+            AppendMenuW(menu,MF_STRING,ID_FILE_ADD_FOLDER,L"添加文件夹…");
+            AppendMenuW(menu,MF_STRING,ID_FILE_REPLACE_LIBRARY,L"替换音乐库…");
             AppendMenuW(menu,MF_STRING,ID_FILE_ADDFILES,L"添加歌曲…");
         }
         AppendMenuW(menu,MF_STRING,Rename,L"重命名\tF2");
@@ -222,7 +223,7 @@ void PlaylistSidebar::Menu(int index, POINT pt) {
     }
     AppendMenuW(menu,MF_STRING,NewFolder,L"新建文件夹…");
     int cmd=Choose(owner,menu,pt);
-    if (cmd==ID_FILE_OPENFOLDER || cmd==ID_FILE_ADDFILES) PostMessageW(owner,WM_COMMAND,cmd,0);
+    if (cmd==ID_FILE_ADD_FOLDER || cmd==ID_FILE_REPLACE_LIBRARY || cmd==ID_FILE_ADDFILES) PostMessageW(owner,WM_COMMAND,cmd,0);
     else Action(index,cmd);
 }
 

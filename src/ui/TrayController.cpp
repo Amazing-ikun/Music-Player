@@ -2,6 +2,7 @@
 #include "TrayController.h"
 #include "Logger.h"
 #include "Resource.h"
+#include "SleepMenu.h"
 
 #include <windows.h>
 
@@ -126,6 +127,7 @@ void TrayController::ShowMenu(const TrayMenuState& state) {
         MF_STRING | (state.mode == PlayMode::Shuffle ? MF_CHECKED : MF_UNCHECKED),
         ID_PLAY_SHUFFLE, L"随机播放");
     AppendMenuW(popup, MF_POPUP, (UINT_PTR)modeSub, L"播放模式");
+    AppendSleepMenu(popup);
 
     AppendMenuW(popup, MF_SEPARATOR, 0, NULL);
     AppendMenuW(popup, MF_STRING, ID_TRAY_RESTORE, L"显示窗口");

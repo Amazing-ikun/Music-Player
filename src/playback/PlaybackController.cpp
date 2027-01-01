@@ -16,6 +16,7 @@ void PlaybackController::SetQueue(PlaylistId origin, SongPaths paths) {
     m_paths = std::move(paths);
     ++m_generation;
     m_currentIndex = m_nextScheduled = -1;
+    m_stopReservation = false;
     m_insert.clear();
     m_interlude.clear();
     ClearHistory();
@@ -39,6 +40,7 @@ bool PlaybackController::PlayQueue(PlaylistId origin, SongPaths paths, int index
 void PlaybackController::Started(int index, bool autoplay) {
     if (m_listener) m_listener->OnPlaybackLoadStarted(index);
     m_currentIndex = index;
+    if (m_stopReservation && SamePath(CurrentPath(), ScheduledPath())) ClearStopReservation();
     if (m_listener) m_listener->OnSongLoaded(index);
     if (m_audio.IsBalanceEnabled()) m_audio.ApplyBalance();
     if (autoplay) {
@@ -48,6 +50,28 @@ void PlaybackController::Started(int index, bool autoplay) {
 }
 
 void PlaybackController::SchedulePath(const std::wstring& path) {
+    SetReservation(path, false);
+}
+
+bool PlaybackController::TryScheduleStop(const std::wstring& path, bool replace) {
+    const auto current = CurrentPath();
+    if (m_mode == PlayMode::Sequential || current.empty() || SamePath(path, current) || path.empty()) {
+        ClearStopReservation();
+        return true;
+    }
+    const auto next = ScheduledPath();
+    if (SamePath(next, path)) return true; // Preserve manual ownership.
+    if (!next.empty() && !replace) return false;
+    SetReservation(path, true);
+    return true;
+}
+
+void PlaybackController::ClearStopReservation() {
+    if (m_stopReservation) SetReservation(L"", false);
+}
+
+void PlaybackController::SetReservation(const std::wstring& path, bool automatic) {
+    m_stopReservation = automatic && !path.empty();
     m_insert.clear();
     m_nextScheduled = IndexOfPath(path);
     if (m_nextScheduled < 0) m_insert = path;
@@ -60,6 +84,7 @@ std::wstring PlaybackController::ScheduledPath() const {
 bool PlaybackController::PlayScheduled(bool autoplay) {
     auto path = ScheduledPath();
     int target = m_nextScheduled;
+    m_stopReservation = false;
     m_nextScheduled = -1;
     m_insert.clear();
     if (path.empty() || !m_audio.Load(path)) return false;
@@ -81,7 +106,7 @@ void PlaybackController::RestoreQueueOrder(SongPaths paths) {
     auto scheduled = ScheduledPath();
     m_paths = std::move(paths);
     m_currentIndex = IndexOfPath(current);
-    SchedulePath(scheduled);
+    SetReservation(scheduled, m_stopReservation);
     if (m_mode == PlayMode::Shuffle) Reshuffle();
 }
 
@@ -96,7 +121,7 @@ void PlaybackController::RemovePaths(const SongPaths& removed) {
     std::erase_if(m_playHistory, drop);
     std::erase_if(m_forwardHistory, drop);
     std::erase_if(m_paths, drop);
-    SchedulePath(gone.contains(scheduled) ? L"" : scheduled);
+    SetReservation(gone.contains(scheduled) ? L"" : scheduled, m_stopReservation);
     if (!gone.contains(path)) {
         if (m_currentIndex >= 0) m_currentIndex = m_interlude.empty() ? IndexOfPath(path) : next - int(anchorRemoved);
         if (m_mode==PlayMode::Shuffle) Reshuffle();
@@ -293,12 +318,22 @@ void PlaybackController::Prev() {
     PlayAt(idx);
 }
 
-void PlaybackController::HandleSongEnded() {
+void PlaybackController::HandleSongEnded(bool stopAfterTrack) {
     if (m_listener) m_listener->OnPlaybackEnded();
+    if (stopAfterTrack && m_audio.IsLoaded()) {
+        m_audio.Pause();
+        m_audio.SetPosition(0);
+        if (m_listener) {
+            m_listener->OnPlaybackStateChanged();
+            m_listener->OnFadeCompleted();
+        }
+        return;
+    }
     m_audio.NotifyEndOfSong();
 
+    // Leave any scheduled track intact. A sleep stop takes priority over all modes.
     int count = Count();
-    if (count == 0) {
+    if (stopAfterTrack || count == 0) {
         m_currentIndex=-1;
         m_interlude.clear();
         if (m_listener) m_listener->OnPlaybackStopped();

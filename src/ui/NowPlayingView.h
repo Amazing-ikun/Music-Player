@@ -24,6 +24,12 @@ public:
 
 class NowPlayingView {
 public:
+    struct WarmRequest {
+        std::wstring title, artist;
+        int dpi = 96, width = 0;
+    };
+    WarmRequest SnapshotHeading(int dpi, int width) const;
+    static bool WarmText(const WarmRequest& request);
     NowPlayingView();
     ~NowPlayingView();
     NowPlayingView(const NowPlayingView&) = delete;

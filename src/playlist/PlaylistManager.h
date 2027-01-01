@@ -2,6 +2,7 @@
 #pragma once
 #include <string>
 #include <vector>
+#include <functional>
 
 // SongInfo - 单曲信息 (列表初始化时从文件标签读取, 无标签回退到文件名)
 struct SongInfo {
@@ -18,7 +19,10 @@ class PlaylistManager {
 public:
     PlaylistManager();
 
-    void ScanFolder(const std::wstring& folderPath);
+    // 返回无法完整枚举的目录数。回调接收所有普通文件，调用方决定如何过滤。
+    using FileVisitor = std::function<void(const std::wstring&)>;
+    static size_t VisitFiles(const std::wstring& folder, const FileVisitor& visit);
+    size_t ScanFolder(const std::wstring& folderPath);
     void AddFile(const std::wstring& filePath);
     void Clear();
     void RemoveAt(int index);
@@ -45,13 +49,9 @@ public:
     static bool IsAudioExtension(const std::wstring& extension);
 
 private:
-    void ScanDirectory(const std::wstring& dirPath);
 
     // 读取文件标签 (MP3 ID3v2/ID3v1、FLAC Vorbis、WAV INFO/ID3), 标题为空时回退文件名
     static void ReadFileTags(const std::wstring& filePath, SongInfo& info);
-
-    // 从文件路径提取显示名 (无扩展名)
-    static std::wstring GetDisplayNameFromPath(const std::wstring& path);
 
     std::vector<SongInfo> m_songs;
 };

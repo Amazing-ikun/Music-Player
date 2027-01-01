@@ -130,6 +130,8 @@ COLORREF PresetColor(int preset);
 COLORREF Blend(COLORREF a, COLORREF b, double t);   // t=0 → a, t=1 → b
 double Luminance(COLORREF c);
 COLORREF ContrastText(COLORREF bg);
+struct HintColors { COLORREF background, text; };
+HintColors VolumeHintColors(const Palette& palette, bool nowPlaying);
 COLORREF AdjustAccent(COLORREF base, bool darkTheme);
 
 // 由偏好与系统状态生成完整色板

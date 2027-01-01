@@ -28,7 +28,9 @@
 #include "Resource.h"
 #include "AudioEngine.h"
 #include "MetadataParser.h"
+#include "ArtworkLoader.h"
 #include "PlaylistManager.h"
+#include "SongImport.h"
 #include "ListeningHistory.h"
 #include "AnnualReport.h"
 #include "LyricsController.h"
@@ -39,9 +41,15 @@
 #include "Hotkey.h"
 #include "TextFile.h"
 #include "Logger.h"
+#include "ResourceMonitor.h"
+#include "RecordTiming.h"
+#include <thread>
+#include <atomic>
 #include "PathUtil.h"
 #include "StateStore.h"
 #include "PlaybackController.h"
+#include "SleepTimer.h"
+#include "SleepMenu.h"
 #include "TrayController.h"
 #include "DurationScanService.h"
 #include "PlaylistView.h"
@@ -224,7 +232,8 @@ public:
         InitDefaultHotkeys();
     }
 
-    bool Create(HINSTANCE hInst, int nCmdShow) {
+    bool Create(HINSTANCE hInst, int nCmdShow, ResourceMonitor::Clock::time_point launch) {
+        m_launch = launch;
         m_hInst = hInst;
 
         WNDCLASSEXW wc = {};
@@ -254,6 +263,12 @@ public:
         CenterWindow();
         ShowWindow(m_hwnd, nCmdShow);
         UpdateWindow(m_hwnd);
+        RecordTiming::Lifecycle(L"window_ready", LaunchMs());
+        if (m_firstPaintMs >= 0) RecordTiming::Lifecycle(L"first_paint", m_firstPaintMs);
+        m_windowReady = true;
+        if (RecordTiming::WarmEnabled() && m_nowPlaying.Hwnd() &&
+            !SetTimer(m_hwnd, TIMER_ID_FONT_WARMUP, 15000, nullptr))
+            RecordTiming::Lifecycle(L"warm_timer_failed", LaunchMs());
         return true;
     }
 
@@ -307,6 +322,7 @@ private:
     // ---- Menu handles (for nested submenus) ----
     HMENU m_settingsMenu;
     HMENU m_playSubMenu;
+    SleepTimer m_sleep;
     HMENU m_speedSubMenu;
     HMENU m_startupSubMenu;
 
@@ -357,7 +373,67 @@ private:
     bool m_nowPlayingActive = false;
     bool m_desktopClock = false;
     HWND m_returnFocus = nullptr;
+    ArtworkLoader m_artwork;
     HBITMAP m_art{};
+    ResourceMonitor m_monitor;
+    ResourceMonitor::Clock::time_point m_launch{};
+    double m_firstPaintMs = -1;
+    bool m_windowReady = false, m_warmClosed = false;
+    ULONGLONG m_lastPlayerInput = 0;
+    unsigned m_warmCount = 0;
+    std::wstring m_warmTitle, m_warmArtist;
+    std::atomic<bool> m_warmBusy{false};
+    std::jthread m_fontWorker;
+
+    double LaunchMs() const {
+        return std::chrono::duration<double, std::milli>(ResourceMonitor::Clock::now() - m_launch).count();
+    }
+    void TryWarmText() {
+        if (m_warmClosed || !RecordTiming::WarmEnabled()) return;
+        if (GetTickCount64() - m_lastPlayerInput < 2000) return;
+        if (m_warmBusy.load()) return;
+        RECT client{};
+        if (!GetClientRect(m_hwnd, &client) || client.right <= 0) return;
+        auto request = m_nowPlaying.SnapshotHeading(m_px.value, client.right);
+        if (request.title.empty() && request.artist.empty()) return;
+        if (request.title == m_warmTitle && request.artist == m_warmArtist) return;
+        const bool second = m_warmCount != 0;
+        m_warmTitle = request.title;
+        m_warmArtist = request.artist;
+        if (++m_warmCount >= 2) {
+            KillTimer(m_hwnd, TIMER_ID_FONT_WARMUP);
+            m_warmClosed = true;
+            m_warmTitle.clear();
+            m_warmArtist.clear();
+        }
+        RecordTiming::Lifecycle(second ? L"track_warm_start" : L"warm_start", LaunchMs());
+        m_warmBusy.store(true);
+        try {
+            m_fontWorker = std::jthread([busy = &m_warmBusy, request = std::move(request), second](std::stop_token stop) {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                const auto started = ResourceMonitor::Clock::now();
+                bool ok = false;
+                try {
+                    if (!stop.stop_requested()) ok = NowPlayingView::WarmText(request);
+                } catch (...) { /* optional warmup must not interrupt playback */ }
+                const double ms = std::chrono::duration<double, std::milli>(
+                    ResourceMonitor::Clock::now() - started).count();
+                RecordTiming::Lifecycle(second ? (ok ? L"track_warm_done" : L"track_warm_failed")
+                                               : (ok ? L"warm_done" : L"warm_failed"), ms);
+                busy->store(false);
+            });
+        } catch (...) {
+            m_warmBusy.store(false);
+            RecordTiming::Lifecycle(L"warm_thread_failed", LaunchMs());
+        }
+    }
+
+    void SampleResources(const wchar_t* event) {
+        if (!m_monitor.Enabled()) return;
+        m_monitor.Sample(event, Library().GetCount(),
+                         PathUtil::HasExtension(m_playback.CurrentPath(), AudioFormats::M4A.data()),
+                         m_nowPlayingActive, m_art);
+    }
     HMENU m_mainMenu{};
     bool m_headingPending=false, m_searchOpen=false, m_openSide=false;
     int m_barTop = 0, m_barHeight = 0;
@@ -751,6 +827,10 @@ private:
                 HDC dc = BeginPaint(m_hwnd, &ps);
                 PaintMainBackground(dc);
                 EndPaint(m_hwnd, &ps);
+                if (m_firstPaintMs < 0 && IsWindowVisible(m_hwnd) && !IsIconic(m_hwnd)) {
+                    m_firstPaintMs = LaunchMs();
+                    if (m_windowReady) RecordTiming::Lifecycle(L"first_paint", m_firstPaintMs);
+                }
                 return 0;
             }
             case WM_SETTINGCHANGE:
@@ -760,6 +840,7 @@ private:
                 return 0;
             case WM_CREATE:            OnCreate();                  return 0;
             case LyricsController::ScanDone: m_lyricsCtl.FinishScan(); return 0;
+            case ArtworkLoader::Ready: ArtworkReady(); return 0;
             case WM_APP+245: m_headingPending=false; Heading(); return 0;
             case WM_DRAWITEM: {
                 const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
@@ -785,6 +866,9 @@ private:
                 return DefWindowProcW(m_hwnd, msg, wp, lp);
             }
             case WM_DESTROY:
+                KillTimer(m_hwnd, TIMER_ID_FONT_WARMUP);
+                m_fontWorker.request_stop();
+                m_artwork.Stop();
                 if (m_marqueeTimerOn) KillTimer(m_hwnd, TIMER_ID_MARQUEE);
                 if (m_art) DeleteObject(m_art);
                 DeleteObject(m_hFont);
@@ -817,10 +901,16 @@ private:
                     return 0;
                 }
                 return DefWindowProcW(m_hwnd,msg,wp,lp);
+            case WM_INITMENUPOPUP:
+                if (GetMenuItemID(reinterpret_cast<HMENU>(wp), 0) == ID_SLEEP_STATUS)
+                    RefreshSleepMenu(reinterpret_cast<HMENU>(wp));
+                return DefWindowProcW(m_hwnd, msg, wp, lp);
             case WM_COMMAND:           OnCommand(wp, lp);            return 0;
             case WM_HSCROLL:           OnHScroll(wp, lp);            return 0;
             case WM_MOUSEWHEEL:        OnMouseWheel(wp);             return 0;
             case WM_TIMER:
+                if (wp == TIMER_ID_SLEEP) { CheckSleepDeadline(); return 0; }
+                if (wp == TIMER_ID_FONT_WARMUP) { TryWarmText(); return 0; }
                 if (wp == TIMER_ID_LYRIC_SAVE) {
                     KillTimer(m_hwnd, TIMER_ID_LYRIC_SAVE);
                     if (!m_lyricsCtl.SaveOffsets()) Log(L"歌词时间偏移保存失败，稍后重试");
@@ -831,6 +921,11 @@ private:
                 else if (wp == TIMER_ID_DURATION_SCAN) OnTimerDurationScan();
                 else if (wp == TIMER_ID_MARQUEE) OnMarqueeTimer();
                 else if (wp == TIMER_ID_WALLPAPER) { KillTimer(m_hwnd, TIMER_ID_WALLPAPER); OnWallpaperTimer(); }
+                else if (wp == TIMER_ID_RESOURCE_SAMPLE) SampleResources(L"sample");
+                else if (wp == TIMER_ID_RELEASE_WALLPAPER) {
+                    KillTimer(m_hwnd, TIMER_ID_RELEASE_WALLPAPER);
+                    if (m_nowPlayingActive) m_wallpaper.ReleaseCaches();
+                }
                 else m_tray.HandleTimer(wp);
                 return 0;
             case WM_HOTKEY:            OnGlobalHotkey((int)wp);     return 0;
@@ -845,6 +940,7 @@ private:
                     StopListening();
                     SaveStats();
                 } else if (wp == PBT_APMRESUMESUSPEND || wp == PBT_APMRESUMEAUTOMATIC) {
+                    CheckSleepDeadline();
                     m_audio.ResumeAfterSuspend();
                     if (m_audio.IsPlaying())
                         StartListening();
@@ -866,10 +962,18 @@ private:
             case WM_CTLCOLORSTATIC: {
                 HWND hCtrl = (HWND)lp;
                 HDC hdc = (HDC)wp;
+                if (hCtrl == m_staticVolPct) {
+                    const auto colors = Theme::VolumeHintColors(m_palette, m_nowPlayingActive);
+                    SetDCBrushColor(hdc, colors.background);
+                    SetBkColor(hdc, colors.background);
+                    SetBkMode(hdc, OPAQUE);
+                    SetTextColor(hdc, colors.text);
+                    return (LRESULT)GetStockObject(DC_BRUSH);
+                }
                 if (hCtrl == m_staticTime || hCtrl == m_endTime ||
-                    hCtrl == m_staticSong || hCtrl == m_staticArtist || hCtrl == m_staticVolPct) {
+                    hCtrl == m_staticSong || hCtrl == m_staticArtist) {
                     if (m_nowPlayingActive) {
-                        COLORREF bg = (hCtrl == m_staticVolPct) ? RGB(44, 49, 64) : RGB(40, 45, 60);
+                        COLORREF bg = RGB(40, 45, 60);
                         SetDCBrushColor(hdc, bg);
                         SetBkColor(hdc, bg);
                         SetTextColor(hdc, m_palette.highContrast ? GetSysColor(COLOR_WINDOWTEXT)
@@ -891,7 +995,17 @@ private:
                 return DefWindowProcW(m_hwnd, msg, wp, lp);
             }
             default:
-                if (msg == WM_USER_SONG_END) { if (m_audio.MatchesStream(wp, lp)) m_playback.HandleSongEnded(); return 0; }
+                if (msg == WM_USER_SONG_END) {
+                    if (m_audio.MatchesStream(wp, lp)) {
+                        const bool stop = m_sleep.Consume(GetTickCount64(), m_playback.CurrentPath());
+                        if (stop) {
+                            KillTimer(m_hwnd, TIMER_ID_SLEEP);
+                            m_playback.ClearStopReservation();
+                        }
+                        m_playback.HandleSongEnded(stop);
+                    }
+                    return 0;
+                }
                 if (msg == WM_APP_TRAY) { OnTrayMessage(lp); return 0; }
                 if (msg == WM_APP_FADE_DONE) { if (m_audio.MatchesStream(wp, lp)) m_playback.HandleFadeComplete(); return 0; }
                 if (msg == WM_APP_BRING_TO_TOP) {
@@ -979,7 +1093,7 @@ private:
 
         bool startPlay = (m_settings.autoplay == 1);
         SongPaths initial;
-        for (int i:m_playlistView.Visible()) initial.push_back(m_playlist.GetFile(i));
+        for (int i:m_playlistView.PlaybackOrder()) initial.push_back(m_playlist.GetFile(i));
         m_playback.SetQueue(0, std::move(initial));
         if (!(m_settings.rememberProgress && LoadLastSong()) && startPlay)
             m_playback.PlayAt(0);
@@ -997,6 +1111,10 @@ private:
             m_lyricsCtl.SetVisible(true);
         }
         UpdateUI();
+        if (m_monitor.Enabled()) {
+            SampleResources(L"start");
+            SetTimer(m_hwnd, TIMER_ID_RESOURCE_SAMPLE, 1000, nullptr);
+        }
     }
 
     void OnCloseRequest() {
@@ -1008,6 +1126,8 @@ private:
     }
 
     void OnRealClose() {
+        CancelSleep();
+        TracePlayback(L"exit");
         StopListening();
         SaveStats();
         if (m_settings.rememberProgress) SaveLastSong();
@@ -1023,7 +1143,10 @@ private:
             MessageBoxW(m_hwnd, L"无法保存歌词时间偏移，原记录已保留。", L"歌词时间偏移", MB_ICONWARNING);
         m_nowPlaying.Destroy();
         m_lyricsCtl.Destroy();
+        KillTimer(m_hwnd, TIMER_ID_RESOURCE_SAMPLE);
+        KillTimer(m_hwnd, TIMER_ID_RELEASE_WALLPAPER);
         m_audio.Cleanup();
+        SampleResources(L"exit");
         DestroyWindow(m_hwnd);
     }
 
@@ -1032,7 +1155,8 @@ private:
         HMENU bar = CreatePopupMenu();
 
         HMENU fileMenu = CreatePopupMenu();
-        AppendMenuW(fileMenu, MF_STRING, ID_FILE_OPENFOLDER, L"打开文件夹(&O)...");
+        AppendMenuW(fileMenu, MF_STRING, ID_FILE_ADD_FOLDER, L"添加文件夹(&O)...");
+        AppendMenuW(fileMenu, MF_STRING, ID_FILE_REPLACE_LIBRARY, L"替换音乐库(&R)...");
         AppendMenuW(fileMenu, MF_STRING, ID_FILE_ADDFILES, L"添加歌曲(&A)...");
         AppendMenuW(fileMenu, MF_STRING, ID_FILE_MATCH_LYRICS, L"扫描歌词(&M)");
         AppendMenuW(fileMenu, MF_STRING, ID_FILE_EXPORT_PLAYLIST, L"导出歌单(&E)...");
@@ -1064,6 +1188,8 @@ private:
         AppendMenuW(m_playSubMenu, MF_STRING, ID_PLAY_REPEATONE, L"单曲循环(&R)");
         AppendMenuW(m_playSubMenu, MF_STRING, ID_PLAY_SHUFFLE, L"随机播放(&H)");
         AppendMenuW(m_settingsMenu, MF_POPUP, (UINT_PTR)m_playSubMenu, L"播放模式");
+
+        AppendSleepMenu(m_settingsMenu);
 
         // 倍速 submenu inside 设置
         m_speedSubMenu = CreatePopupMenu();
@@ -1312,6 +1438,7 @@ private:
     }
 
     void LayoutControls(bool sidebarOnly = false, bool showing = false) {
+        RecordTiming::Scope layoutTime(RecordTiming::layout);
         if (!m_heading || !m_btnPlay) return;
         RECT rc{};
         GetClientRect(m_hwnd,&rc);
@@ -1351,6 +1478,7 @@ private:
             else SetWindowPos(item, nullptr, x,y,width,height,flags);
         };
         auto applyMoves = [&]() {
+            RecordTiming::Scope timing(RecordTiming::moves);
             HDWP batch = BeginDeferWindowPos((int)moves.size());
             for (auto& p : moves) {
                 if (!batch) break;
@@ -1378,8 +1506,12 @@ private:
             place(m_empty,0,0,0,0,false);
             position(m_playlistView.Hwnd(),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_HIDEWINDOW);
             bool fullPage = (w >= 900 && h >= 520);
-            m_nowPlaying.Layout(0,0,rc.right,m_barTop,fullPage,m_barHeight);
+            {
+                RecordTiming::Scope timing(RecordTiming::pageLayout);
+                m_nowPlaying.Layout(0,0,rc.right,m_barTop,fullPage,m_barHeight);
+            }
             if (switching) {
+                RecordTiming::Scope timing(RecordTiming::activate);
                 m_nowPlaying.SetPageActive(true);
                 position(m_nowPlaying.Hwnd(),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
             }
@@ -1471,12 +1603,16 @@ private:
         m_lastPageActive = m_nowPlayingActive;
         InvalidateRect(m_hwnd,nullptr,!switching && !showing);
         if (m_themeReady) {
-            if (!switching || m_nowPlayingActive) ConfigureWallpaper(!showing);
+            {
+                RecordTiming::Scope config(RecordTiming::wallpaper);
+                if (!switching || m_nowPlayingActive) ConfigureWallpaper(!showing);
+                SyncWallpaperColors();
+            }
             // Present the new layout once, without erasing its children first.
-            SyncWallpaperColors();
             RECT page{0, 0, rc.right, m_barTop};
             bool composed = (switching || showing) && PresentBottomBar(rc, returningHome);
             if (!composed) InvalidateBottomBar();
+            RecordTiming::Scope redrawTime(RecordTiming::redraw);
             RedrawWindow(m_hwnd,composed ? &page : nullptr,nullptr,
                          RDW_INVALIDATE|(returningHome || (!switching && !showing) ? RDW_ERASE : RDW_NOERASE)|
                          RDW_ALLCHILDREN|RDW_UPDATENOW);
@@ -1497,6 +1633,12 @@ private:
             return L"";
         if (!overrideAbs.empty()) return overrideAbs;
         return Wallpaper::ResourcePath(prefs.wallpaperFile);
+    }
+
+    void RebuildWallpaper() {
+        const auto start = ResourceMonitor::Clock::now();
+        m_wallpaper.Rebuild();
+        m_monitor.wallpaper.Add(start);
     }
 
     void ConfigureWallpaper(bool debounce) {
@@ -1529,13 +1671,17 @@ private:
                                     WallpaperCrop::kCenterMaxPpm);
         m_wallpaper.Configure(cfg);
         KillTimer(m_hwnd, TIMER_ID_WALLPAPER);
+        KillTimer(m_hwnd, TIMER_ID_RELEASE_WALLPAPER);
         if (m_nowPlayingActive) {
-            m_wallpaper.ReleaseCaches();
+            // Keep an already built wallpaper only across short round trips.
+            if (m_wallpaper.NeedsRebuild() ||
+                !SetTimer(m_hwnd, TIMER_ID_RELEASE_WALLPAPER, 1200, nullptr))
+                m_wallpaper.ReleaseCaches();
             return;
         }
         if (!m_wallpaper.Active() || !m_wallpaper.NeedsRebuild()) return;
         if (!debounce) {
-            m_wallpaper.Rebuild();
+            RebuildWallpaper();
         } else {
             SetTimer(m_hwnd, TIMER_ID_WALLPAPER, 80, nullptr);
         }
@@ -1543,7 +1689,7 @@ private:
 
     void OnWallpaperTimer() {
         if (m_nowPlayingActive) return;
-        m_wallpaper.Rebuild();
+        RebuildWallpaper();
         SyncWallpaperColors();
         InvalidateAllThemed();
     }
@@ -1657,6 +1803,7 @@ private:
     void SyncWallpaperColors() {
         m_palette = Theme::Current();
         Theme::Palette list = m_palette;
+        COLORREF background = CLR_INVALID;
         if (WallpaperShown() && !m_wallpaper.NeedsRebuild()) {
             const auto& cfg = m_wallpaper.ConfigRef();
             const int w = cfg.clientW, h = cfg.clientH, bottom = h - cfg.barHeight;
@@ -1672,6 +1819,7 @@ private:
             };
             apply({m_listLeft, 0, w, m_listTop}, m_palette.text, m_palette.textSecondary);
             apply({m_listLeft, m_listTop, w, bottom}, list.text, list.textSecondary);
+            background = m_wallpaper.AverageColor({m_listLeft, m_listTop, w, bottom});
             list.headerText = list.text;
             m_palette.textStyle = list.textStyle = m_runtimePrefs.wallpaperTextStyle;
             COLORREF side = m_wallpaper.Foreground(
@@ -1690,7 +1838,7 @@ private:
             local = [this](HWND h, RECT area, COLORREF fallback) {
                 return LocalForeground(h, area, fallback);
             };
-        if (m_playlistView.Hwnd()) m_playlistView.SetAppearance(list, wp, painter, local);
+        if (m_playlistView.Hwnd()) m_playlistView.SetAppearance(list, wp, painter, local, background);
         if (m_sidebar.hwnd) m_sidebar.SetAppearance(m_palette, wp, painter, local);
     }
 
@@ -1720,6 +1868,7 @@ private:
     // For page or artwork changes. The normal parent DC excludes child windows, so
     // painting it and then each child exposes a mix of the two page palettes.
     bool PresentBottomBar(const RECT& client, bool includeHome = false) {
+        RecordTiming::Scope barTime(RecordTiming::bottomBar);
         // On return, replace the entire record surface (including areas behind
         // child windows) in the same blit as the new bar. Only validate the bar:
         // the list, header and sidebar still need their normal foreground paint.
@@ -1907,20 +2056,21 @@ private:
         RestoreDC(dc,state);
     }
 
-    void LoadArtwork() {
-        HBITMAP newArt=nullptr;
-        IShellItemImageFactory* factory=nullptr;
-        auto path=m_playback.CurrentPath();
-        if (!path.empty() && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(),nullptr,IID_PPV_ARGS(&factory)))) {
-            const SIZE sizes[] = {{1024,1024},{256,256},{64,64}};
-            for (SIZE sz : sizes) {
-                if (SUCCEEDED(factory->GetImage(sz, SIIGBF_THUMBNAILONLY|SIIGBF_BIGGERSIZEOK, &newArt)) && newArt)
-                    break;
-            }
-            factory->Release();
-        }
+    void LoadArtwork(bool stopped = false) {
+        m_artwork.Request(m_hwnd, stopped ? std::wstring{} : m_playback.CurrentPath());
         if (m_art) DeleteObject(m_art);
-        m_art=newArt;
+        m_art = nullptr;
+    }
+
+    void ArtworkReady() {
+        auto result = m_artwork.Take();
+        if (!result) return;
+        ++m_monitor.artwork.count;
+        m_monitor.artwork.totalMs += result->elapsedMs;
+        if (!result->bitmap) return;
+        if (m_art) DeleteObject(m_art);
+        m_art = result->bitmap.release();
+        PresentTrackArtwork();
     }
 
     // UpdateUI can synchronously draw individual buttons via WM_SETTEXT.
@@ -1986,6 +2136,10 @@ private:
 
 public:
     bool FilterKey(const MSG& msg) {
+        if (!m_warmClosed && RecordTiming::WarmEnabled() &&
+            ((msg.message >= WM_MOUSEFIRST && msg.message <= WM_MOUSELAST) ||
+             (msg.message >= WM_KEYFIRST && msg.message <= WM_KEYLAST)))
+            m_lastPlayerInput = GetTickCount64();
         if (msg.message!=WM_KEYDOWN && msg.message!=WM_SYSKEYDOWN) return false;
         HWND h=msg.hwnd;
         if (h!=m_hwnd && GetParent(h)!=m_hwnd) return false;
@@ -2054,13 +2208,90 @@ public:
     }
 private:
 
+    void CancelSleep() {
+        KillTimer(m_hwnd, TIMER_ID_SLEEP);
+        m_sleep.Cancel();
+        m_playback.ClearStopReservation();
+        MarkPlaying();
+    }
+
+    void ClearStopAfter() {
+        m_sleep.ClearTrack();
+        m_playback.ClearStopReservation();
+    }
+
+    void ToggleStopAfter(const std::wstring& path) {
+        if (m_sleep.Matches(path)) {
+            ClearStopAfter();
+        } else {
+            if (!m_playback.TryScheduleStop(path)) {
+                const auto previous = m_playback.ScheduledPath();
+                const auto message = L"已预约下一首播放“" + previous.substr(previous.find_last_of(L"/\\") + 1)
+                    + L"”。\n要将下一首替换为“" + path.substr(path.find_last_of(L"/\\") + 1)
+                    + L"”并在播完后暂停吗？\n选择“否”将保留原设置。";
+                if (MessageBoxW(m_hwnd, message.c_str(), L"替换下一首预约",
+                                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+                // Playback can advance while the modal dialog is open.
+                if (!m_playback.TryScheduleStop(path, SamePath(previous, m_playback.ScheduledPath()))) return;
+            }
+            m_sleep.StopAfter(path);
+        }
+        MarkPlaying();
+    }
+
+    void SetSleepMinutes(unsigned minutes) {
+        if (!minutes || minutes > SleepTimer::MaxMinutes) return;
+        // WM_TIMER is just a wakeup. The monotonic deadline survives pauses and suspend.
+        if (!SetTimer(m_hwnd, TIMER_ID_SLEEP, 1000, nullptr)) {
+            CancelSleep();
+            MessageBoxW(m_hwnd, L"无法启动倒计时，请重试。", L"定时停止播放", MB_ICONWARNING);
+            return;
+        }
+        m_sleep.Start(minutes, GetTickCount64());
+    }
+
+    void CheckSleepDeadline() {
+        if (!m_sleep.Consume(GetTickCount64())) return;
+        m_playback.ClearStopReservation();
+        MarkPlaying();
+        KillTimer(m_hwnd, TIMER_ID_SLEEP);
+        if (!m_audio.IsLoaded() || m_audio.IsPaused()) return;
+        CheckValidPlay();
+        m_audio.Pause();
+        StopListening();
+        OnPlaybackStateChanged();
+        UpdateTrayTip();
+        if (m_settings.rememberProgress) SaveLastSong();
+    }
+
+    void RefreshSleepMenu(HMENU menu) {
+        CheckSleepDeadline();
+        std::wstring status = L"未设置定时";
+        if (m_sleep.Counting()) {
+            const auto seconds = (m_sleep.Remaining(GetTickCount64()) + 999) / 1000;
+            wchar_t text[64];
+            swprintf(text, 64, L"距暂停还剩 %02u:%02u:%02u", seconds / 3600, seconds / 60 % 60, seconds % 60);
+            status = text;
+            if (m_sleep.AfterTrack()) status += L" · 已设播完暂停";
+        } else if (m_sleep.AfterTrack()) {
+            status = L"已设播完暂停";
+        }
+        ModifyMenuW(menu, ID_SLEEP_STATUS, MF_BYCOMMAND | MF_STRING | MF_GRAYED,
+                    ID_SLEEP_STATUS, status.c_str());
+        CheckMenuItem(menu, ID_SLEEP_TRACK, m_sleep.Matches(m_playback.CurrentPath()) ? MF_CHECKED : MF_UNCHECKED);
+        EnableMenuItem(menu, ID_SLEEP_TRACK, m_audio.IsLoaded() ? MF_ENABLED : MF_GRAYED);
+        EnableMenuItem(menu, ID_SLEEP_CANCEL,
+                       m_sleep.Counting() || m_sleep.AfterTrack() ? MF_ENABLED : MF_GRAYED);
+    }
+
     void OnCommand(WPARAM wp, LPARAM lp) {
         WORD id = LOWORD(wp);
         HWND hCtrl = (HWND)lp;
 
         if (hCtrl == NULL) {
             switch (id) {
-                case ID_FILE_OPENFOLDER:      OpenFolder(); break;
+                case ID_FILE_ADD_FOLDER:      OpenFolder(true); break;
+                case ID_FILE_REPLACE_LIBRARY: OpenFolder(false); break;
                 case ID_FILE_ADDFILES:        AddFiles();   break;
                 case ID_FILE_MATCH_LYRICS:    m_lyricsCtl.MatchAll(); break;
                 case ID_FILE_EXPORT_PLAYLIST: ExportPlaylist(); break;
@@ -2111,6 +2342,21 @@ private:
                 case ID_SETTINGS_PERSONALIZE:
                     ShowPersonalization();
                     break;
+                case ID_SLEEP_15: SetSleepMinutes(15); break;
+                case ID_SLEEP_30: SetSleepMinutes(30); break;
+                case ID_SLEEP_60: SetSleepMinutes(60); break;
+                case ID_SLEEP_CUSTOM: {
+                    const auto left = (m_sleep.Remaining(GetTickCount64()) + 59999) / 60000;
+                    const auto minutes = ShowSleepMinutesDialog(m_hInst, m_hwnd, left ? left : 30);
+                    if (minutes && IsWindow(m_hwnd)) SetSleepMinutes(minutes);
+                    break;
+                }
+                case ID_SLEEP_TRACK:
+                    if (m_audio.IsLoaded() && !m_playback.CurrentPath().empty()) {
+                        ToggleStopAfter(m_playback.CurrentPath());
+                    }
+                    break;
+                case ID_SLEEP_CANCEL: CancelSleep(); break;
                 case ID_PLAY_SEQUENTIAL:
                     m_playback.SetMode(PlayMode::Sequential);
                     UpdateModeUI();
@@ -2256,7 +2502,8 @@ private:
 
     void MarkPlaying() {
         m_playlistView.Mark(FindInView(m_playback.CurrentPath()),
-            !m_audio.IsPlaying() || m_audio.IsFading(), FindInView(m_playback.ScheduledPath()));
+            !m_audio.IsPlaying() || m_audio.IsFading(), FindInView(m_playback.ScheduledPath()),
+            FindInView(m_sleep.Target()));
     }
 
     void Browse(PlaylistId id) {
@@ -2303,7 +2550,7 @@ private:
     void OnPlaylistItemActivated(int index) override {
         SongPaths paths;
         int at = -1;
-        for (int i : m_playlistView.Visible()) {
+        for (int i : m_playlistView.PlaybackOrder()) {
             if (index == i) at = (int)paths.size();
             paths.push_back(m_playlist.GetFile(i));
         }
@@ -2335,6 +2582,7 @@ private:
         if (songs.empty()) songs.push_back(path);
         const bool single = songs.size() == 1;
         bool scheduled = SamePath(path, m_playback.ScheduledPath());
+        bool marked = m_sleep.Matches(path);
         UINT playable = MF_STRING | (m_playlist.GetSong(index).missing ? MF_GRAYED : 0);
         HMENU menu = CreatePopupMenu();
         struct Speed { int id; const wchar_t* label; double value; };
@@ -2348,6 +2596,8 @@ private:
             AppendMenuW(menu, playable, 3101, L"播放(&P)");
             AppendMenuW(menu, scheduled ? MF_STRING : playable, 3102,
                         scheduled ? L"取消预约" : L"下一首播放(&N)");
+            AppendMenuW(menu, marked ? MF_STRING : playable, 3111,
+                        marked ? L"取消播完暂停" : L"播完暂停");
             HMENU speed = CreatePopupMenu();
             for (auto& v : speeds)
                 AppendMenuW(speed, MF_STRING | (m_audio.GetSpeed()==v.value ? MF_CHECKED : 0),v.id,v.label);
@@ -2383,10 +2633,12 @@ private:
         case 3107: m_sidebar.AddTo(pt,songs,m_source); break;
         case 3101: OnPlaylistItemActivated(index); break;
         case 3102:
-            if (!m_audio.IsLoaded()) OnPlaylistItemActivated(index);
-            else m_playback.SchedulePath(scheduled ? L"" : path);
+            if (scheduled) m_playback.SchedulePath(L"");
+            else if (!m_audio.IsLoaded()) OnPlaylistItemActivated(index);
+            else m_playback.SchedulePath(path);
             MarkPlaying();
             break;
+        case 3111: ToggleStopAfter(path); break;
         case 3103: {
             auto param=L"/select,\""+path+L"\"";
             ShellExecuteW(m_hwnd,L"open",L"explorer.exe",param.c_str(),nullptr,SW_SHOWNORMAL);
@@ -2518,18 +2770,34 @@ private:
 
     void EnterNowPlaying() {
         if (m_nowPlayingActive) return;
+        if (!m_warmClosed && RecordTiming::WarmEnabled()) {
+            m_warmClosed = true;
+            KillTimer(m_hwnd, TIMER_ID_FONT_WARMUP);
+            m_warmTitle.clear();
+            m_warmArtist.clear();
+            if (!m_warmCount) RecordTiming::Lifecycle(L"warm_skipped_early_entry", LaunchMs());
+        }
+        RecordTiming trace(true, m_runtimePrefs.wallpaperEnabled);
+        const auto start = ResourceMonitor::Clock::now();
         m_returnFocus = GetFocus();
         m_nowPlayingActive = true;
-        UpdateNowPlayingLyrics();
+        {
+            RecordTiming::Scope sync(RecordTiming::lyrics);
+            UpdateNowPlayingLyrics();
+        }
         LayoutControls();
+        RecordTiming::Scope focusTime(RecordTiming::focus);
         if (m_nowPlaying.Hwnd()) {
             m_nowPlaying.SetPlaybackState(m_audio.IsPlaying() && !m_audio.IsFading());
             SetFocus(m_nowPlaying.Hwnd());
         }
+        m_monitor.enter.Add(start);
     }
 
     void ExitNowPlaying(bool restoreFocus = true) {
         if (!m_nowPlayingActive) return;
+        RecordTiming trace(false, m_runtimePrefs.wallpaperEnabled);
+        const auto start = ResourceMonitor::Clock::now();
         m_nowPlayingActive = false;
         LayoutControls();
         SyncLyricClock();
@@ -2540,6 +2808,7 @@ private:
             if (target) SetFocus(target);
         }
         m_returnFocus = nullptr;
+        m_monitor.leave.Add(start);
     }
 
     // ---- PlaybackListener ----
@@ -2560,7 +2829,13 @@ private:
         m_lyricsCtl.LoadForCurrentSong();
     }
 
+    void TracePlayback(const wchar_t* event) {
+        if (m_monitor.Enabled())
+            LogPlaybackEvent(event, m_playback.CurrentPath(), m_audio.GetPosition(), m_audio.GetLength());
+    }
+
     void OnPlaybackStarted(int index) override {
+        TracePlayback(L"start");
         StartListening();
         auto path = m_playback.CurrentPath();
 
@@ -2600,6 +2875,7 @@ private:
     }
 
     void OnPlaybackStateChanged() override {
+        TracePlayback(m_audio.IsFading() || !m_audio.IsPlaying() ? L"pause" : L"resume");
         if (m_audio.IsFading() || !m_audio.IsPlaying()) {
             // 暂停淡出进行中: 状态先按"已暂停"显示, 托盘等淡出完成再刷
             UpdateNowPlayingStatus(m_playback.CurrentIndex());
@@ -2620,13 +2896,15 @@ private:
     }
 
     void OnPlaybackEnded() override {
+        TracePlayback(L"end");
         CheckValidPlay();
         KillTimer(m_hwnd, TIMER_ID_SEEK);
     }
 
     void OnPlaybackStopped() override {
+        TracePlayback(L"stop");
         KillTimer(m_hwnd,TIMER_ID_SEEK);
-        LoadArtwork();
+        LoadArtwork(true);
         StopListening();  // 播放完毕，关闭计时，避免空闲时间被计入
         SetSongLines(L"播放完毕", L"");
         if (m_nowPlaying.Hwnd()) {
@@ -2645,6 +2923,7 @@ private:
         std::wstring path;
         if (index >= 0 && index < m_playback.Count()) path = m_playback.Paths()[index];
         std::wstring displayName = PathUtil::DisplayName(path);
+        LogPlaybackEvent(L"failed", path, 0, 0);
         WriteLog(L"加载文件失败 [%ls]: %ls", error.c_str(), path.c_str());
         if (!m_audio.IsLoaded())
             SetSongLines(L"无法加载: " + displayName + L" (" + error + L")", L"");
@@ -2654,6 +2933,7 @@ private:
     }
 
     void OnPlaybackRestored(int index, bool playing) override {
+        TracePlayback(playing ? L"restore_playing" : L"restore_paused");
         UpdateUI();
         MarkPlaying();
         UpdateTimeDisplay();
@@ -2787,10 +3067,10 @@ private:
     }
 
     // Open folder
-    void OpenFolder() {
+    void OpenFolder(bool append) {
         BROWSEINFOW bi = {};
         bi.hwndOwner = m_hwnd;
-        bi.lpszTitle = L"选择音乐文件夹";
+        bi.lpszTitle = append ? L"添加文件夹（保留已有歌曲）" : L"选择用于替换音乐库的文件夹";
         bi.ulFlags   = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON;
 
         LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
@@ -2800,25 +3080,37 @@ private:
         bool valid = SHGetPathFromIDListW(pidl, path);
         CoTaskMemFree(pidl);
         if (!valid) return;
+        if (append) {
+            auto paths = SourcePaths(LibraryId);
+            SongImport batch(paths);
+            const auto errors = PlaylistManager::VisitFiles(path, [&](const auto& file) { batch.Append(file); });
+            CommitAdditions(paths, batch, true, errors);
+            return;
+        }
         if (!Library().IsEmpty() && MessageBoxW(m_hwnd, L"替换音乐库？个人歌单和音乐文件会保留。",
-            L"打开文件夹", MB_OKCANCEL|MB_DEFBUTTON2) != IDOK) return;
+            L"替换音乐库", MB_OKCANCEL|MB_DEFBUTTON2) != IDOK) return;
 
         PlaylistManager candidate;
-        candidate.ScanFolder(path);
+        if (candidate.ScanFolder(path)) {
+            MessageBoxW(m_hwnd, L"部分目录无法完整扫描，已保留原音乐库。", L"替换音乐库", MB_ICONWARNING);
+            return;
+        }
         if (candidate.IsEmpty()) {
-            MessageBoxW(m_hwnd,L"没有找到可播放的歌曲，保留原音乐库。",L"打开文件夹",MB_ICONINFORMATION);
+            const auto msg = L"没有找到支持的音频文件，保留原音乐库。\n支持的文件类型为 " + AudioFormats::Patterns();
+            MessageBoxW(m_hwnd,msg.c_str(),L"替换音乐库",MB_ICONINFORMATION);
             return;
         }
         SongPaths paths;
         for (auto& song:candidate.GetSongs()) paths.push_back(song.filePath);
         if (!m_stateStore.ReplacePlaylist(paths)) {
-            MessageBoxW(m_hwnd,L"无法写入音乐库，原数据已保留。",L"打开文件夹",MB_ICONWARNING);
+            MessageBoxW(m_hwnd,L"无法写入音乐库，原数据已保留。",L"替换音乐库",MB_ICONWARNING);
             return;
         }
         Browse(0);
         ClearUndo();
         SaveLastFolder(path);
         m_playlist=std::move(candidate);
+        if (!m_playback.Origin() && FindInView(m_sleep.Target()) < 0) ClearStopAfter();
         m_lyricsCtl.MatchAll(true);
         m_playlistView.SetSortState(1,true);
         m_playlistView.Refresh();
@@ -2835,7 +3127,8 @@ private:
         ofn.hwndOwner       = m_hwnd;
         ofn.lpstrFile       = buf;
         ofn.nMaxFile        = 65536;
-        ofn.lpstrFilter     = L"音频文件 (*.mp3;*.flac;*.wav)\0*.mp3;*.flac;*.wav\0所有文件 (*.*)\0*.*\0";
+        const auto filter = AudioFormats::FileFilter();
+        ofn.lpstrFilter     = filter.c_str();
         ofn.nFilterIndex    = 1;
         ofn.Flags           = OFN_ALLOWMULTISELECT | OFN_EXPLORER |
                               OFN_HIDEREADONLY | OFN_FILEMUSTEXIST |
@@ -2846,21 +3139,25 @@ private:
         std::wstring dir = buf;
         size_t offset = dir.size()+1;
         auto paths=SourcePaths(LibraryId);
-        size_t previous=paths.size();
-        std::set<std::wstring,PathLess> seen(paths.begin(),paths.end());
-        auto append=[&](const std::wstring& path) {
-            auto dot=path.find_last_of(L'.');
-            if (dot!=path.npos && PlaylistManager::IsAudioExtension(path.substr(dot)) &&
-                seen.insert(path).second) paths.push_back(path);
-        };
-        if (!buf[offset]) append(dir);
+        SongImport batch(paths);
+        if (!buf[offset]) batch.Append(dir);
         else while (buf[offset]) {
-            append(dir+L"\\"+(buf+offset));
+            batch.Append(dir+L"\\"+(buf+offset));
             offset+=wcslen(buf+offset)+1;
         }
-        if (paths.size()==previous) return;
+        CommitAdditions(paths, batch, false, 0);
+    }
+
+    void CommitAdditions(SongPaths& paths, const SongImport& batch, bool folder, size_t errors) {
+        const auto previous = paths.size() - batch.added;
+        const auto summary = batch.Summary(folder, errors);
+        const auto title = folder ? L"添加文件夹" : L"添加歌曲";
+        if (!batch.added) {
+            MessageBoxW(m_hwnd,summary.c_str(),title,MB_ICONINFORMATION);
+            return;
+        }
         if (!m_stateStore.ReplacePlaylist(paths)) {
-            MessageBoxW(m_hwnd,L"无法写入音乐库，原数据已保留。",L"添加歌曲",MB_ICONWARNING);
+            MessageBoxW(m_hwnd,L"无法写入音乐库，原数据已保留。",title,MB_ICONWARNING);
             return;
         }
         Browse(0);
@@ -2869,6 +3166,7 @@ private:
         m_playlistView.Refresh();
         if (previous==0 && !m_audio.IsLoaded()) m_playback.PlayQueue(0,std::move(paths),0);
         UpdateUI();
+        if (!summary.empty()) MessageBoxW(m_hwnd,summary.c_str(),title,MB_ICONINFORMATION);
     }
 
     // Export playlist to JSON file
@@ -3036,8 +3334,10 @@ private:
         if (affects && targets.contains(FindInView(m_playback.CurrentPath())))
             prompt += L"\n当前歌曲将被移除，有后继时切歌，否则停止。";
         if (MessageBoxW(m_hwnd, prompt.c_str(), L"确认移除", MB_OKCANCEL | MB_DEFBUTTON2) != IDOK) return;
+        const bool removeMark = affects && targets.contains(FindInView(m_sleep.Target()));
         if (!m_actions.Remove(m_source, m_playlist.GetSongs(), m_playback, targets,
             [this](const auto& songs){ return SaveSongs(songs); })) return;
+        if (removeMark) ClearStopAfter();
         m_playlistView.Refresh();
         if (m_playlistView.Visible().empty()) SetFocus(m_empty);
         UpdateUndoMenuState();
@@ -3719,6 +4019,7 @@ private:
 
 // WinMain
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
+    const auto launch = ResourceMonitor::Clock::now();
     // Single-instance check: a named mutex ensures only one process runs.
     const wchar_t MUTEX_NAME[] = L"Local\\MusicPlayer_SingleInstance";
     HANDLE hMutex = CreateMutexW(NULL, FALSE, MUTEX_NAME);
@@ -3736,7 +4037,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     InitCommonControls();
 
     MainWindow win;
-    if (!win.Create(hInst, nCmdShow)) {
+    if (!win.Create(hInst, nCmdShow, launch)) {
         CoUninitialize();
         return 1;
     }

@@ -677,6 +677,23 @@ void Renderer::Rebuild() {
     m_built = true;
 }
 
+COLORREF Renderer::AverageColor(RECT region) const {
+    if (!Active() || !m_built || !m_impl->dibBits || IsRectEmpty(&region)) return CLR_INVALID;
+    const auto* bits = static_cast<const BYTE*>(m_impl->dibBits);
+    int r = 0, g = 0, b = 0;
+    for (int j = 1; j < 16; j += 2) {
+        int y = region.top + (region.bottom - region.top) * j / 16;
+        y = std::clamp(MulDiv(y, m_cacheH, m_logicalH), 0, m_cacheH - 1);
+        for (int i = 1; i < 20; i += 2) {
+            int x = region.left + (region.right - region.left) * i / 20;
+            x = std::clamp(MulDiv(x, m_cacheW, m_logicalW), 0, m_cacheW - 1);
+            const auto* pixel = bits + 4 * (y * m_cacheW + x);
+            b += pixel[0]; g += pixel[1]; r += pixel[2];
+        }
+    }
+    return RGB(r / 80, g / 80, b / 80);
+}
+
 COLORREF Renderer::Foreground(RECT region, const Theme::Prefs& prefs,
                               COLORREF tint, BYTE alpha) const {
     if (!Active() || !m_built || !m_impl->dibBits) return CLR_INVALID;

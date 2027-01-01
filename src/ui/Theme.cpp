@@ -109,6 +109,14 @@ COLORREF ContrastText(COLORREF bg) {
            ContrastRatio(dark, bg) >= ContrastRatio(light, bg) ? dark : light;
 }
 
+HintColors VolumeHintColors(const Palette& palette, bool nowPlaying) {
+    if (palette.highContrast)
+        return {GetSysColor(COLOR_INFOBK), GetSysColor(COLOR_INFOTEXT)};
+    // The hint has an opaque background even when the bar shows a wallpaper.
+    const auto bg = nowPlaying ? RGB(44, 49, 64) : palette.barBg;
+    return {bg, ContrastText(bg)};
+}
+
 COLORREF AdjustAccent(COLORREF base, bool darkTheme) {
     COLORREF bg = darkTheme ? RGB(18, 20, 26) : RGB(255, 255, 255);
     COLORREF c = base;

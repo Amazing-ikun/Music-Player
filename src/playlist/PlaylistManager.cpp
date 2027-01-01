@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "PlaylistManager.h"
+#include "PlaylistOrder.h"
 #include "MetadataParser.h"
+#include "AudioFormats.h"
+#include "PathUtil.h"
 #include "TextFile.h"
 #include <windows.h>
 #include <cstring>
@@ -9,46 +12,46 @@
 PlaylistManager::PlaylistManager() {}
 
 bool PlaylistManager::IsAudioExtension(const std::wstring& ext) {
-    std::wstring lower = ext;
-    for (auto& c : lower) c = towlower(c);
-    return (lower == L".mp3" || lower == L".flac" || lower == L".wav");
+    return AudioFormats::Supports(ext);
 }
 
-void PlaylistManager::ScanFolder(const std::wstring& folderPath) {
+size_t PlaylistManager::ScanFolder(const std::wstring& folderPath) {
     m_songs.clear();
-    ScanDirectory(folderPath);
+    const auto errors = VisitFiles(folderPath, [this](const std::wstring& path) {
+        const auto dot = path.find_last_of(L'.');
+        if (dot != path.npos && AudioFormats::Supports(std::wstring_view(path).substr(dot)))
+            AddFile(path);
+    });
     Sort(1, true);
+    return errors;
 }
 
-void PlaylistManager::ScanDirectory(const std::wstring& dirPath) {
-    std::wstring searchPath = dirPath + L"\\*";
-    WIN32_FIND_DATAW findData;
-    HANDLE hFind = FindFirstFileExW(searchPath.c_str(), FindExInfoBasic,
-                                     &findData, FindExSearchNameMatch, NULL, 0);
-    if (hFind == INVALID_HANDLE_VALUE) return;
-
-    do {
-        if (wcscmp(findData.cFileName, L".") == 0 ||
-            wcscmp(findData.cFileName, L"..") == 0)
+size_t PlaylistManager::VisitFiles(const std::wstring& folder, const FileVisitor& visit) {
+    std::vector<std::wstring> pending{folder};
+    size_t errors = 0;
+    while (!pending.empty()) {
+        auto dir = std::move(pending.back());
+        pending.pop_back();
+        if (!dir.empty() && dir.back() != L'\\') dir += L'\\';
+        WIN32_FIND_DATAW entry{};
+        HANDLE search = FindFirstFileExW((dir + L"*").c_str(), FindExInfoBasic,
+                                         &entry, FindExSearchNameMatch, nullptr, 0);
+        if (search == INVALID_HANDLE_VALUE) {
+            if (GetLastError() != ERROR_FILE_NOT_FOUND) ++errors;
             continue;
-
-        std::wstring fullPath = dirPath + L"\\" + findData.cFileName;
-
-        if (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            ScanDirectory(fullPath);
-        } else {
-            const wchar_t* dot = wcsrchr(findData.cFileName, L'.');
-            std::wstring ext = dot ? dot : L"";
-            if (IsAudioExtension(ext)) {
-                SongInfo info;
-                info.filePath = fullPath;
-                info.duration = 0;
-                ReadFileTags(fullPath, info);
-                m_songs.push_back(info);
-            }
         }
-    } while (FindNextFileW(hFind, &findData));
-    FindClose(hFind);
+        do {
+            if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                visit(dir + entry.cFileName);
+            } else if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+                       wcscmp(entry.cFileName, L".") && wcscmp(entry.cFileName, L"..")) {
+                pending.push_back(dir + entry.cFileName);
+            }
+        } while (FindNextFileW(search, &entry));
+        if (GetLastError() != ERROR_NO_MORE_FILES) ++errors;
+        FindClose(search);
+    }
+    return errors;
 }
 
 void PlaylistManager::ReadFileTags(const std::wstring& filePath, SongInfo& info) {
@@ -57,21 +60,7 @@ void PlaylistManager::ReadFileTags(const std::wstring& filePath, SongInfo& info)
     if (!tags.title.empty())  info.title  = Utf8OrAnsiToWide(tags.title);
     if (!tags.artist.empty()) info.artist = Utf8OrAnsiToWide(tags.artist);
     if (!tags.album.empty())  info.album  = Utf8OrAnsiToWide(tags.album);
-    if (info.title.empty()) info.title = GetDisplayNameFromPath(filePath);
-}
-
-std::wstring PlaylistManager::GetDisplayNameFromPath(const std::wstring& path) {
-    size_t pos = path.rfind(L'\\');
-    if (pos == std::wstring::npos) pos = path.rfind(L'/');
-    std::wstring file = (pos == std::wstring::npos) ? path : path.substr(pos + 1);
-    size_t dot = file.rfind(L'.');
-    if (dot != std::wstring::npos) {
-        std::wstring ext = file.substr(dot);
-        for (auto& c : ext) c = towlower(c);
-        if (ext == L".mp3" || ext == L".flac" || ext == L".wav")
-            file = file.substr(0, dot);
-    }
-    return file;
+    if (info.title.empty()) info.title = PathUtil::DisplayName(filePath);
 }
 
 void PlaylistManager::AddFile(const std::wstring& filePath) {
@@ -122,14 +111,10 @@ void PlaylistManager::UpdateMetadata(int index, const std::wstring& artist,
 }
 
 void PlaylistManager::Sort(int column, bool ascending) {
-    std::sort(m_songs.begin(), m_songs.end(),
+    std::stable_sort(m_songs.begin(), m_songs.end(),
         [column, ascending](const SongInfo& a, const SongInfo& b) {
             int cmp = 0;
-            auto cmpStr = [](const std::wstring& x, const std::wstring& y) -> int {
-                return CompareStringW(LOCALE_USER_DEFAULT,
-                    NORM_LINGUISTIC_CASING | SORT_DIGITSASNUMBERS,
-                    x.c_str(), -1, y.c_str(), -1) - 2;
-            };
+            auto cmpStr = PlaylistOrder::Compare;
             switch (column) {
                 case 1: // 标题
                     cmp = cmpStr(a.title, b.title);

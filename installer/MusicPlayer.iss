@@ -27,8 +27,11 @@
   #error 未找到 dist\MusicPlayer.exe, 请先执行 cmake --install <build> --prefix dist
 #endif
 #define FullVersion GetVersionNumbersString(AddBackslash(SourcePath) + DistDir + "\" + AppExe)
-; RemoveFileExt 砍掉最后一段, 把 "2.1.0.0" 变成 "2.1.0"
-#define AppVersion  RemoveFileExt(FullVersion)
+; 四段数字用于 PE 版本，显示版本保留预发布后缀。
+#define AppVersion GetStringFileInfo(AddBackslash(SourcePath) + DistDir + "\" + AppExe, "ProductVersion")
+#if AppVersion == ""
+  #error 无法读取目标程序的 ProductVersion
+#endif
 
 [Setup]
 AppId={{8E2A5C41-6F3B-4D2E-9A17-5C8B0D4E7F31}
@@ -54,6 +57,8 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 VersionInfoVersion={#FullVersion}
+VersionInfoTextVersion={#AppVersion}
+VersionInfoProductTextVersion={#AppVersion}
 ; 安装前展示 GPL 第 3 版全文
 InfoBeforeFile=..\LICENSE
 ; 程序运行中时提示先关闭 (与 WinMain 里的单实例互斥体同名)

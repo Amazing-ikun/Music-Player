@@ -34,6 +34,7 @@ struct StatsData {
 
 // 倍速输入对话框: 返回输入值, 取消返回 -1
 double ShowSpeedInputDialog(HINSTANCE hInst, HWND owner, double current);
+unsigned ShowSleepMinutesDialog(HINSTANCE hInst, HWND owner, unsigned current);
 
 // 歌词设置对话框: 返回 true 表示确定 (style 为 in/out), false 表示取消
 bool ShowLyricsSettingsDialog(HINSTANCE hInst, HWND owner, LyricsStyle& style, std::function<void(HWND)> matching);

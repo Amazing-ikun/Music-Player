@@ -6,6 +6,8 @@
 #include "Settings.h"
 #include "Hotkey.h"
 #include "PlaylistManager.h"
+#include "PlaylistOrder.h"
+#include "SongImport.h"
 #include "ListeningHistory.h"
 #include "AnnualReport.h"
 #include <ctime>
@@ -15,9 +17,16 @@
 #include "StateStore.h"
 #include "TextFile.h"
 #include "PlaybackController.h"
+#include "SleepTimer.h"
+#include "StatusBadges.h"
 #include "AudioEngine.h"
+#include "Decoder.h"
+#include "ResourceMonitor.h"
+#include "Logger.h"
 #include "AudioResampler.h"
 #include "MetadataParser.h"
+#include "EmbeddedCover.h"
+#include "ArtworkLoader.h"
 #include "LoudnessCache.h"
 #include "TimeFormat.h"
 #include "LoudnessAnalyzer.h"
@@ -133,7 +142,7 @@ void TestAppInfo() {
     const std::string expected =
         std::to_string(APP_VERSION_MAJOR) + "." +
         std::to_string(APP_VERSION_MINOR) + "." +
-        std::to_string(APP_VERSION_PATCH);
+        std::to_string(APP_VERSION_PATCH) + APP_VERSION_PRERELEASE;
     CHECK(std::string(APP_VERSION_STRING) == expected);
     CHECK_W_EQ(std::wstring(APP_VERSION ? APP_VERSION : L""),
                std::wstring(APP_VERSION_STRING_W));
@@ -170,6 +179,7 @@ void TestAudioExtension() {
     CHECK(PlaylistManager::IsAudioExtension(L".MP3"));
     CHECK(PlaylistManager::IsAudioExtension(L".flac"));
     CHECK(PlaylistManager::IsAudioExtension(L".wav"));
+    CHECK(PlaylistManager::IsAudioExtension(L".M4A"));
     CHECK(!PlaylistManager::IsAudioExtension(L".ogg"));
     CHECK(!PlaylistManager::IsAudioExtension(L"mp3"));
     CHECK(!PlaylistManager::IsAudioExtension(L""));
@@ -198,6 +208,53 @@ void RemoveTestDir(const std::wstring& dir) {
     };
     for (const wchar_t* name : stateFiles)
         DeleteFileW((dir + L"\\" + name).c_str());
+    RemoveDirectoryW(dir.c_str());
+}
+
+void TestSongImport() {
+    const auto filter = AudioFormats::FileFilter();
+    constexpr wchar_t expected[] = L"音频文件 (*.mp3;*.flac;*.wav;*.m4a)\0*.mp3;*.flac;*.wav;*.m4a\0所有文件 (*.*)\0*.*\0";
+    CHECK(filter == std::wstring(expected, sizeof(expected) / sizeof(wchar_t) - 1));
+    SongPaths paths{L"C:\\A.mp3"};
+    SongImport rejected(paths);
+    rejected.Append(L"C:\\未支持.OPUS");
+    rejected.Append(L"C:\\dir.mp3\\noextension");
+    CHECK(rejected.unsupported == 2 && rejected.added == 0 && paths.size() == 1);
+    CHECK(rejected.Summary().find(L"未支持.OPUS") != std::wstring::npos);
+    SongImport mixed(paths);
+    mixed.Append(L"C:\\a.MP3");
+    mixed.Append(L"C:\\B.flac");
+    mixed.Append(L"C:\\b.FLAC");
+    mixed.Append(L"C:\\C.opus");
+    CHECK(mixed.added == 1 && mixed.duplicates == 2 && mixed.unsupported == 1);
+    CHECK(paths.size() == 2 && paths.back() == L"C:\\B.flac");
+    CHECK(!mixed.Summary().empty());
+    SongImport repeated(paths);
+    repeated.Append(paths.front());
+    CHECK(repeated.duplicates == 1 && !repeated.Summary().empty());
+    SongImport clean(paths);
+    clean.Append(L"C:\\D.Wav");
+    CHECK(clean.added == 1 && clean.Summary().empty());
+
+    const auto dir = MakeTempDir();
+    CHECK(!dir.empty());
+    if (dir.empty()) return;
+    const auto wav = dir + L"\\测试.WAV";
+    const auto m4a = dir + L"\\测试.m4a";
+    const auto opus = dir + L"\\测试.opus";
+    TouchFile(opus);
+    PlaylistManager list;
+    list.ScanFolder(dir);
+    CHECK(list.IsEmpty());
+    TouchFile(m4a);
+    list.ScanFolder(dir);
+    CHECK(list.GetCount() == 1 && list.GetSong(0).title == L"测试");
+    DeleteFileW(m4a.c_str());
+    TouchFile(wav);
+    list.ScanFolder(dir);
+    CHECK(list.GetCount() == 1 && list.GetSong(0).title == L"测试");
+    DeleteFileW(wav.c_str());
+    DeleteFileW(opus.c_str());
     RemoveDirectoryW(dir.c_str());
 }
 
@@ -533,6 +590,19 @@ void TestThemePalette() {
 
     Theme::Palette ph = Theme::Build(light, 0, true);
     CHECK(ph.highContrast);
+    auto wallpaper = pc;
+    wallpaper.barText = RGB(255, 255, 255);
+    const auto hint = Theme::VolumeHintColors(wallpaper, false);
+    CHECK(hint.background == pc.barBg && hint.text != wallpaper.barText);
+    for (const auto& palette : {wallpaper, pd}) {
+        for (bool record : {false, true}) {
+            auto colors = Theme::VolumeHintColors(palette, record);
+            double a = Theme::Luminance(colors.background), b = Theme::Luminance(colors.text);
+            CHECK((std::max(a,b) + 0.05) / (std::min(a,b) + 0.05) >= 4.5);
+        }
+    }
+    CHECK(Theme::VolumeHintColors(ph, false).text == GetSysColor(COLOR_INFOTEXT));
+    CHECK(Theme::VolumeHintColors(ph, true).background == GetSysColor(COLOR_INFOBK));
     CHECK(ph.windowBg == GetSysColor(COLOR_WINDOW));
     CHECK(ph.text == GetSysColor(COLOR_WINDOWTEXT));
     CHECK(ph.accent == GetSysColor(COLOR_HIGHLIGHT));
@@ -967,6 +1037,37 @@ void TestQueueSnapshot() {
     SongPaths clips;
     for (int i=0; i<3; ++i) clips.push_back(std::wstring(dir)+L"\\"+std::to_wstring(i)+L".wav");
     if (!audio.Initialize(nullptr)) { CHECK(false); return; }
+    CHECK(player.PlayQueue(6, clips, 0));
+    player.SetMode(PlayMode::Sequential);
+    CHECK(player.TryScheduleStop(clips[2]) && player.ScheduledPath().empty());
+    for (auto mode : {PlayMode::RepeatOne, PlayMode::Shuffle}) {
+        player.SetMode(mode);
+        CHECK(player.PlayFromList(0));
+        CHECK(player.TryScheduleStop(clips[0]) && player.ScheduledPath().empty());
+        CHECK(player.TryScheduleStop(clips[2]) && player.ScheduledPath() == clips[2]);
+        player.RestoreQueueOrder(clips);
+        player.ClearStopReservation();
+        CHECK(player.ScheduledPath().empty());
+        player.SchedulePath(clips[1]);
+        CHECK(player.TryScheduleStop(clips[1]));
+        player.ClearStopReservation();
+        CHECK(player.ScheduledPath() == clips[1]);
+        CHECK(!player.TryScheduleStop(clips[2]) && player.ScheduledPath() == clips[1]);
+        CHECK(player.TryScheduleStop(clips[2], true) && player.ScheduledPath() == clips[2]);
+        player.SchedulePath(L"");
+        player.SchedulePath(clips[2]);
+        player.ClearStopReservation();
+        CHECK(player.ScheduledPath() == clips[2]);
+        player.SchedulePath(L"");
+        CHECK(player.TryScheduleStop(clips[2]));
+        CHECK(player.PlayFromList(2) && player.ScheduledPath().empty());
+        CHECK(player.TryScheduleStop(clips[1]));
+        player.HandleSongEnded();
+        CHECK(player.CurrentPath() == clips[1] && player.ScheduledPath().empty());
+        player.HandleSongEnded(true);
+        CHECK(audio.IsPaused() && player.CurrentPath() == clips[1]);
+    }
+    player.SetMode(PlayMode::Sequential);
     CHECK(player.PlayQueue(7,{clips[0],clips[1]},0));
     CHECK(!player.PlayQueue(8,{L"nonexistent.wav"},0));
     CHECK(audio.IsPlaying() && player.CurrentPath()==clips[0] && player.Origin()==7);
@@ -1120,6 +1221,128 @@ void TestDurationScanService() {
     CHECK(!service.IsFullScanRunning());
     playlist.AddFile(L"new.mp3");
     CHECK(service.StartFullRescan());
+}
+
+void TestStatusBadges() {
+    Theme::Palette p{};
+    for (auto bg : {COLORREF(CLR_INVALID), RGB(34,76,174), RGB(252,244,234), RGB(8,8,8)}) {
+        auto colors = StatusBadges::Choose(p, bg);
+        for (auto styles : {colors.normal, colors.selected}) {
+            CHECK(styles[0].ink != styles[1].ink);
+            for (int i = 0; i < 2; ++i) {
+                double a = Theme::Luminance(styles[i].ink) + .05;
+                double b = Theme::Luminance(styles[i].fill) + .05;
+                CHECK(std::max(a,b) / std::min(a,b) >= 4.5);
+                if (bg == RGB(34,76,174)) CHECK(StatusBadges::Similarity(styles[i].ink, bg) < .75);
+            }
+        }
+    }
+    p.highContrast = true;
+    auto hc = StatusBadges::Choose(p, RGB(34,76,174));
+    CHECK(hc.normal[0].ink == p.text && hc.selected[1].fill == p.rowSelectedBg);
+    HDC dc = CreateCompatibleDC(nullptr);
+    CHECK(dc != nullptr);
+    if (!dc) return;
+    auto font = CreateFontW(-16,0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,0,0,L"Microsoft YaHei UI");
+    auto old = SelectObject(dc, font);
+    for (int width : {108, 160, 320}) {
+        RECT area{0,0,width,30};
+        auto pair = StatusBadges::Measure(dc, area, true, true);
+        CHECK(pair.width[0] && pair.width[1] && pair.reserved <= width - 24);
+        if (width == 320) CHECK(lstrlenW(pair.label[0]) == 3 && lstrlenW(pair.label[1]) == 4);
+        CHECK(!StatusBadges::Measure(dc, area, false, false).reserved);
+    }
+    SelectObject(dc, old);
+    DeleteObject(font);
+    DeleteDC(dc);
+}
+
+void TestSleepTimer() {
+    for (auto bad : {L"", L"0", L"-1", L"1.5", L"60s", L"1441", L"10000000000000"})
+        CHECK(SleepTimer::ParseMinutes(bad) == 0);
+    CHECK(SleepTimer::ParseMinutes(L"001") == 1);
+    CHECK(SleepTimer::ParseMinutes(L"1440") == 1440);
+    SleepTimer timer;
+    constexpr uint64_t now = 0xfffffff0ULL;
+    CHECK(!timer.Consume(now, L"other.m4a"));
+    for (unsigned n : {1u, 15u, 30u, 60u, 1440u}) {
+        CHECK(timer.Start(n, now));
+        CHECK(!timer.Consume(now + 100, L"other.m4a"));
+        CHECK(timer.Remaining(now + n * 60000 - 1) == 1);
+        CHECK(timer.Consume(now + n * 60000));
+        CHECK(!timer.Consume(now + n * 60000, L"other.m4a"));
+    }
+    timer.Start(15, now);
+    CHECK(!timer.Start(0, now) && !timer.Start(1441, now));
+    CHECK(timer.Consume(now + 900000, L"other.m4a"));
+    timer.Start(15, now);
+    timer.StopAfter(L"song.mp3");
+    CHECK(timer.Counting() && !timer.Consume(now + 100));
+    CHECK(!timer.Consume(now, L"other.m4a"));
+    CHECK(timer.Consume(now, L"song.mp3") && !timer.AfterTrack() && !timer.Counting());
+    timer.StopAfter(L"one.wav");
+    timer.StopAfter(L"two.flac");
+    CHECK(!timer.Consume(now, L"one.wav"));
+    timer.Start(30, now);
+    CHECK(timer.AfterTrack() && timer.Counting());
+    CHECK(timer.Consume(now + 1800000) && !timer.AfterTrack());
+    timer.Start(30, now);
+    timer.StopAfter(L"one.wav");
+    timer.ClearTrack();
+    CHECK(!timer.AfterTrack() && timer.Counting());
+    timer.Cancel();
+    CHECK(!timer.Consume(now + 3600000));
+    AudioEngine audio;
+    PlaybackController playback(audio);
+    for (auto mode : {PlayMode::Sequential, PlayMode::RepeatOne, PlayMode::Shuffle}) {
+        playback.SetQueue(0, {L"one.wav", L"two.flac"});
+        playback.SetMode(mode);
+        playback.SchedulePath(L"two.flac");
+        playback.HandleSongEnded(true);
+        CHECK(playback.CurrentIndex() == -1);
+        CHECK(playback.ScheduledPath() == L"two.flac");
+    }
+}
+
+void TestPlaylistOrder() {
+    using PlaylistOrder::Compare;
+    CHECK(Compare(L"Song 2", L"song 10") < 0);
+    CHECK(Compare(L"あ", L"ア") == 0);
+    CHECK(Compare(L"あ", L"カ") < 0);
+    CHECK(Compare(L"サ", L"た") < 0);
+    CHECK(Compare(L"晴天", L"暗号") > 0);
+    CHECK(Compare(L"海阔天空", L"潮流季") > 0);
+    CHECK(Compare(L"那天下雨了", L"霍元甲") > 0);
+    CHECK(Compare(L"青花瓷", L"青柠") < 0);
+    std::vector<SongInfo> songs;
+    for (auto name : {L"晴天", L"暗号", L"暧昧", L"最伟大的作品", L"有何不可",
+                      L"木偶人", L"未完成的歌", L"本草纲目", L"10", L"2",
+                      L"ア", L"か", L"Z", L"a", L"#", L"!"}) {
+        SongInfo song{};
+        song.title = song.artist = song.album = name;
+        songs.push_back(song);
+    }
+    std::vector<int> order;
+    for (int column : {1,2,3}) {
+        PlaylistOrder::Build(order, songs, column, true);
+        CHECK(order == std::vector<int>({9,8,13,12,10,11,2,1,7,5,0,6,4,3,14,15}));
+        PlaylistOrder::Build(order, songs, column, false);
+        CHECK(order == std::vector<int>({14,15,3,4,6,0,5,7,1,2,11,10,12,13,8,9}));
+    }
+    PlaylistOrder::Build(order, songs, 0, true);
+    CHECK(order.front() == 0 && order.back() == 15);
+}
+
+void TestStopReservation() {
+    AudioEngine audio;
+    PlaybackController player(audio);
+    player.SetQueue(0, {L"a.mp3", L"b.mp3", L"c.mp3"});
+    player.SetMode(PlayMode::Shuffle);
+    CHECK(player.TryScheduleStop(L"b.mp3") && player.ScheduledPath().empty());
+    // An unloaded queue still supports explicit manual reservations.
+    player.SchedulePath(L"b.mp3");
+    player.ClearStopReservation();
+    CHECK(player.ScheduledPath() == L"b.mp3");
 }
 
 void TestPlaybackControllerState() {
@@ -1812,6 +2035,201 @@ void TestAudioFixturesAndDecode() {
     RemoveDirectoryW(tmp.c_str());
 }
 
+void TestFolderAppend() {
+    auto root = MakeTempDir();
+    CHECK(!root.empty());
+    if (root.empty()) return;
+    auto child = root + L"\\专辑";
+    CHECK(CreateDirectoryW(child.c_str(), nullptr));
+    auto first = root + L"\\song.MP3";
+    auto next = child + L"\\song.M4A";
+    auto other = child + L"\\notes.txt";
+    for (auto& file : {first, next, other}) TouchFile(file);
+    SongPaths library{L"existing.wav", root + L"\\song.mp3"};
+    for (int pass = 0; pass < 2; ++pass) {
+        SongImport batch(library);
+        const auto errors = PlaylistManager::VisitFiles(root, [&](auto& path) { batch.Append(path); });
+        CHECK(errors == 0);
+        CHECK(batch.unsupported == 1 && batch.added == 1 - pass && batch.duplicates == pass + 1);
+        CHECK(!batch.Summary(true, errors).empty());
+        CHECK(library.size() == 3 && library.front() == L"existing.wav" && library.back() == next);
+    }
+    PlaylistManager replacement;
+    CHECK(replacement.ScanFolder(root) == 0 && replacement.GetCount() == 2);
+    CHECK(replacement.ScanFolder(root + L"\\missing") == 1);
+    for (auto& file : {first, next, other}) CHECK(DeleteFileW(file.c_str()));
+    CHECK(RemoveDirectoryW(child.c_str()));
+    CHECK(RemoveDirectoryW(root.c_str()));
+}
+
+void TestArtworkWorker() {
+    auto root = MakeTempDir();
+    CHECK(!root.empty());
+    if (root.empty()) return;
+    ArtworkLoader loader;
+    auto wait = [&]() -> std::unique_ptr<ArtworkLoader::Result> {
+        for (int i = 0; i < 500; ++i) {
+            if (auto result = loader.Take()) return result;
+            Sleep(10);
+        }
+        return {};
+    };
+    auto path = root + L"\\测试.m4a";
+    TouchFile(path);
+    loader.Request(nullptr, path);
+    auto first = wait();
+    CHECK(first && !first->bitmap && !first->cached);
+    loader.Request(nullptr, path);
+    auto second = wait();
+    CHECK(second && !second->bitmap && second->cached);
+    CHECK(CopyFileW(AudioFixturePath(L"tagged.m4a").c_str(), path.c_str(), FALSE));
+    loader.Request(nullptr, path);
+    auto changed = wait();
+    CHECK(changed && changed->bitmap && !changed->cached);
+    for (int i = 0; i < 20; ++i) {
+        loader.Request(nullptr, path);
+        loader.Request(nullptr, root + L"\\missing.m4a");
+    }
+    auto last = wait();
+    CHECK(last && !last->bitmap);
+    loader.Request(nullptr, path);
+    loader.Request(nullptr, {});
+    loader.Stop();
+    CHECK(!loader.Take());
+    CHECK(DeleteFileW(path.c_str()));
+    CHECK(RemoveDirectoryW(root.c_str()));
+}
+
+void TestMp4Metadata() {
+    const auto path = AudioFixturePath(L"tagged.m4a");
+    PlaylistManager list;
+    list.AddFile(path);
+    auto& song = list.GetSong(0);
+    CHECK(song.title == L"星光 테스트");
+    CHECK(song.artist == L"测试歌手");
+    CHECK(song.album == L"Beta 1 测试专辑");
+    MetadataParser::TrackTags existing;
+    existing.artist = "Existing";
+    CHECK(MetadataParser::ParseFileTags(path, existing));
+    CHECK(existing.artist == "Existing");
+    CHECK(MetadataParser::ReadMp4Cover(path).size() == 46401);
+    CHECK(MetadataParser::ReadMp4Cover(AudioFixturePath(L"tone_aac.m4a")).empty());
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    CHECK(SUCCEEDED(init));
+    HBITMAP art = LoadEmbeddedCover(path, 160);
+    BITMAP bm{};
+    CHECK(art && GetObjectW(art, sizeof(bm), &bm) && bm.bmWidth == 160 && bm.bmHeight == 160);
+    if (art) DeleteObject(art);
+    if (SUCCEEDED(init)) CoUninitialize();
+
+    const auto dir = MakeTempDir();
+    CHECK(!dir.empty());
+    if (dir.empty()) return;
+    const auto lrc = dir + L"\\测试歌手 - 星光 테스트.lrc";
+    CHECK(WriteTextUtf8(lrc, L"[00:00.00]测试"));
+    auto result = LyricMatch::Scan({{dir}}, {{path, song.title, song.artist}}, {});
+    CHECK(result.matches.count(path) && result.matches.at(path).file == lrc);
+    DeleteFileW(lrc.c_str());
+    const auto bad = dir + L"\\bad.m4a";
+    // The 64-bit moov size is larger than the enclosing file.
+    const BYTE bytes[] = {0,0,0,8,'f','t','y','p',0,0,0,1,'m','o','o','v',255,255,255,255,255,255,255,255};
+    HANDLE file = CreateFileW(bad.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    DWORD written = 0;
+    CHECK(file != INVALID_HANDLE_VALUE && WriteFile(file, bytes, sizeof(bytes), &written, nullptr));
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    MetadataParser::TrackTags tags;
+    CHECK(!MetadataParser::ParseFileTags(bad, tags));
+    CHECK(MetadataParser::ReadMp4Cover(bad).empty());
+    DeleteFileW(bad.c_str());
+    RemoveDirectoryW(dir.c_str());
+}
+
+void TestMediaFoundation() {
+    AudioEngine eng;
+    CHECK(eng.InitializeOfflineForTesting());
+    AudioTestCapture cap;
+    CHECK(cap.Create(&eng));
+    eng.SetNotifyWindow(cap.hwnd, cap.endMsg);
+    eng.SetVolume(80);
+    eng.SetBalanceEnabled(true);
+    auto exercise = [&](const std::wstring& path, double expected) {
+        const double duration = AudioEngine::ProbeDuration(path);
+        CHECK(std::fabs(duration - expected) < 0.02);
+        ma_decoder decoder{};
+        auto cfg = ma_decoder_config_init(ma_format_f32, 2, 0);
+        const auto result = OpenAudioFile(path, cfg, &decoder);
+        CHECK(result == MA_SUCCESS);
+        if (result != MA_SUCCESS) return;
+        ma_uint64 length = 0, total = 0, got = 0;
+        CHECK(ma_decoder_get_length_in_pcm_frames(&decoder, &length) == MA_SUCCESS);
+        float buf[2048]{}, reference[2048]{};
+        ma_result status;
+        do {
+            status = ma_decoder_read_pcm_frames(&decoder, buf, 1024, &got);
+            if (total == 100 * 1024) std::memcpy(reference, buf, sizeof(buf));
+            total += got;
+        } while (status == MA_SUCCESS && got);
+        CHECK(status == MA_AT_END && total == length);
+        for (ma_uint64 target : {length * 9 / 10, length / 3, ma_uint64(12345), ma_uint64(0)}) {
+            CHECK(ma_decoder_seek_to_pcm_frame(&decoder, target) == MA_SUCCESS);
+            CHECK(ma_decoder_read_pcm_frames(&decoder, buf, 1024, &got) == MA_SUCCESS && got == 1024);
+        }
+        CHECK(ma_decoder_seek_to_pcm_frame(&decoder, 100 * 1024 + 137) == MA_SUCCESS);
+        CHECK(ma_decoder_read_pcm_frames(&decoder, buf, 512, &got) == MA_SUCCESS && got == 512);
+        double error = 0;
+        for (int j = 0; j < 1024; ++j) error += std::fabs(buf[j] - reference[j + 274]);
+        std::printf("M4A %.3fs frames=%llu seek MAE=%.7f\n", duration, total, error / 1024);
+        CHECK(error / 1024 < 0.002);
+        CloseAudioFile(&decoder);
+        CHECK(eng.Load(path));
+        eng.ApplyBalance();
+        eng.SetPosition(2.35);
+        PrimeAudioEngine(eng, 150);
+        eng.Play();
+        auto st = RenderAudio(eng, cap, 0.4, 480, 5, true);
+        CHECK(st.finite && st.peak > 0.0001);
+        CHECK(eng.GetPosition() > 2.5 && eng.GetPosition() < 3.0);
+        eng.Pause();
+        const auto before = cap.endCount;
+        eng.SetSpeed(1.25);
+        eng.SetPosition(duration - 0.5);
+        PrimeAudioEngine(eng, 150);
+        eng.Play();
+        auto tail = RenderAudio(eng, cap, 1.2, 480, 6, true);
+        CHECK(tail.finite && cap.endCount == before + 1 && cap.lastEndValid);
+        CHECK(std::fabs(cap.lastEndPos - duration) < 0.05);
+        eng.SetSpeed(1.0);
+    };
+    const auto temp = MakeTempDir();
+    CHECK(!temp.empty());
+    if (!temp.empty()) {
+        const auto bad = temp + L"\\损坏.M4A";
+        TouchFile(bad);
+        CHECK(AudioEngine::ProbeDuration(bad) == 0.0);
+        CHECK(!eng.Load(bad));
+        CHECK(DeleteFileW(bad.c_str()));
+        CHECK(RemoveDirectoryW(temp.c_str()));
+    }
+    exercise(AudioFixturePath(L"tone_aac.m4a"), 8);
+    exercise(AudioFixturePath(L"tone_alac.m4a"), 8);
+    exercise(AudioFixturePath(L"tagged.m4a"), 8);
+    wchar_t dir[MAX_PATH]{};
+    DWORD size = GetEnvironmentVariableW(L"MUSICPLAYER_TEST_MUSIC", dir, MAX_PATH);
+    if (size && size < MAX_PATH) {
+        PlaylistManager real;
+        real.AddFile(std::wstring(dir) + L"\\Gee (Without Main Vocal).m4a");
+        real.AddFile(std::wstring(dir) + L"\\平凡之路.m4a");
+        CHECK(real.GetSong(0).artist == L"소녀시대" && real.GetSong(0).album == L"Gee");
+        CHECK(real.GetSong(0).title == L"Gee (Without Main Vocal)");
+        CHECK(real.GetSong(1).artist == L"朴树" && real.GetSong(1).album == L"猎户星座");
+        CHECK(real.GetSong(1).title == L"平凡之路");
+        exercise(std::wstring(dir) + L"\\Gee (Without Main Vocal).m4a", 201.46);
+        exercise(std::wstring(dir) + L"\\平凡之路.m4a", 302.18);
+    }
+    CHECK(eng.Load(AudioFixturePath(L"tone_44k_stereo.wav")));
+    eng.Cleanup();
+}
+
 void TestAudioSpeedMatrix() {
     AudioEngine eng;
     CHECK(eng.InitializeOfflineForTesting());
@@ -2413,6 +2831,7 @@ int main() {
     TestHotkeyEncoding();
     TestAppInfo();
     TestPathUtil();
+    TestSongImport();
     TestAudioExtension();
     TestStateStore();
     TestMetadataParser();
@@ -2429,8 +2848,35 @@ int main() {
     TestQueueSnapshot();
     TestUserPlaylists();
     TestDurationScanService();
+    TestStatusBadges();
+    TestSleepTimer();
+    TestPlaylistOrder();
+    TestStopReservation();
     TestPlaybackControllerState();
     TestAudioFixturesAndDecode();
+    TestFolderAppend();
+    TestArtworkWorker();
+    TestMp4Metadata();
+    const auto beforeMF = GetDecoderCounts();
+    CHECK(KeepMediaTiming(64, true, 0, 1, 2));
+    CHECK(!KeepMediaTiming(65, true, 0, 49.99, -1));
+    CHECK(KeepMediaTiming(65, true, 0, 50, -1));
+    CHECK(KeepMediaTiming(100, true, 0, 2, 51));
+    CHECK(KeepMediaTiming(100, false, 0, 0, -1));
+    LogPlaybackEvent(L"test", L"C:\\private\\测试.M4A", 1.25, 8.0);
+    TestMediaFoundation();
+    const auto afterMF = GetDecoderCounts();
+    CHECK(afterMF.opened > beforeMF.opened);
+    CHECK(afterMF.opened - beforeMF.opened == afterMF.closed - beforeMF.closed);
+    ResourceMonitor monitor;
+    monitor.Sample(L"test", 2, true, false, nullptr);
+    monitor.enter.Add(ResourceMonitor::Clock::now());
+    monitor.Sample(L"test", 2, false, true, nullptr);
+#ifdef MUSICPLAYER_DIAGNOSTICS
+    if (monitor.Enabled()) CHECK(monitor.enter.count == 0);
+#else
+    CHECK(!monitor.Enabled());
+#endif
     TestAudioSpeedMatrix();
     TestAudioPauseFadeSeekAndStale();
     TestAudioBalanceAndReplay();

@@ -7,6 +7,7 @@
 #include "Theme.h"
 #include <commctrl.h>
 #include "NowPlayingView.h"
+#include "RecordTiming.h"
 
 #include <windows.h>
 #include <gdiplus.h>
@@ -298,6 +299,7 @@ struct NowPlayingView::Impl {
     }
 
     void EnsureBuffers() {
+        RecordTiming::Scope stageTime(RecordTiming::buffer);
         if (width <= 0 || height <= 0) return;
         // Only the disc and needle need a second surface. Lyrics are static
         // between scroll ticks and can be copied straight to the window.
@@ -427,6 +429,7 @@ struct NowPlayingView::Impl {
     // ========================================================
     UiDpi px{96};
     void RecalcLayout() {
+        RecordTiming::Scope stageTime(RecordTiming::geometry);
         if (width <= 0 || height <= 0) return;
         bool wasFull = fullLayout;
         // fullLayout 由宿主根据主窗口客户区阈值设置; 此处仅按尺寸计算几何
@@ -673,6 +676,7 @@ struct NowPlayingView::Impl {
     }
 
     void GenerateBarBackground() {
+        RecordTiming::Scope stageTime(RecordTiming::barBackground);
         barBgDirty = false;
         int bw = std::max(1, width);
         int bh = std::max(1, barHeight);
@@ -753,6 +757,7 @@ struct NowPlayingView::Impl {
                 GP::PointF(cx - radius, cy - radius), GP::PointF(cx + radius, cy + radius),
                 GP::Color(255, 34, 94, 226), GP::Color(255, 12, 48, 140));
             g.FillEllipse(&grad, cx - radius, cy - radius, radius * 2, radius * 2);
+            RecordTiming::Scope fontTime(RecordTiming::symbol);
             GP::FontFamily sym(L"Segoe UI Symbol");
             GP::Font font(&sym, radius * 1.05f, GP::FontStyleRegular, GP::UnitPixel);
             GP::StringFormat fmt;
@@ -784,6 +789,7 @@ struct NowPlayingView::Impl {
     }
 
     void BuildRecord(int targetSize) {
+        RecordTiming::Scope stageTime(RecordTiming::record);
         recordDirty = false;
         if (!EnsureGdiplus()) { centerPixels.clear(); centerSize = 0; return; }
         const int S = std::clamp(targetSize, 32, 512);
@@ -890,8 +896,35 @@ struct NowPlayingView::Impl {
     // ========================================================
     // Static layer drawing
     // ========================================================
+    // Borrow the graphics DC only for text. Keep the original GDI+ path on failure.
+    bool DrawButtonText(GP::Graphics& g, RECT rect, const wchar_t* label,
+                        COLORREF color, RecordTiming::TextTimer& detail) {
+        HFONT font = CreateFontW(-px(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 ANTIALIASED_QUALITY, DEFAULT_PITCH, UiFontFamily());
+        detail.Finish(RecordTiming::Part::Font);
+        if (!font) return false;
+        bool drawn = false;
+        if (HDC dc = g.GetHDC()) {
+            const int saved = SaveDC(dc);
+            if (saved) {
+                if (SelectObject(dc, font) && SetBkMode(dc, TRANSPARENT) &&
+                    SetTextColor(dc, color) != CLR_INVALID) {
+                    detail.Finish(RecordTiming::Part::Format);
+                    drawn = DrawTextW(dc, label, -1, &rect,
+                                      DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX) > 0;
+                    detail.Finish(RecordTiming::Part::Draw);
+                }
+                RestoreDC(dc, saved);
+            }
+            g.ReleaseHDC(dc);
+        }
+        DeleteObject(font);
+        return drawn;
+    }
+
     void DrawPillButton(GP::Graphics& g, const RECT& rect, const wchar_t* label,
-                        bool pressed, bool hover, bool hc) {
+                        RecordTiming::TextTarget button, bool pressed, bool hover, bool hc) {
         float x = (float)rect.left, y = (float)rect.top;
         float w = (float)(rect.right - rect.left);
         float h = (float)(rect.bottom - rect.top);
@@ -908,18 +941,31 @@ struct NowPlayingView::Impl {
         g.FillPath(&brush, &path);
         GP::Pen pen(border, 1.0f);
         g.DrawPath(&pen, &path);
+        RecordTiming::Scope fontTime(RecordTiming::font);
+        RecordTiming::TextTimer detail(button);
+        const COLORREF color = hc ? GetSysColor(pressed ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT)
+                                  : RGB(245, 248, 255);
+        if (RecordTiming::GdiButtons() && DrawButtonText(g, rect, label, color, detail)) {
+            detail.MarkGdi();
+            return;
+        }
         GP::FontFamily family(UiFontFamily());
+        detail.Finish(RecordTiming::Part::Family);
         GP::Font font(&family, (float)px(14), GP::FontStyleRegular, GP::UnitPixel);
+        detail.Finish(RecordTiming::Part::Font);
         GP::StringFormat fmt;
         fmt.SetAlignment(GP::StringAlignmentCenter);
         fmt.SetLineAlignment(GP::StringAlignmentCenter);
+        detail.Finish(RecordTiming::Part::Format);
         GP::SolidBrush text(hc ? ToColor(GetSysColor(pressed ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT))
                                : GP::Color(255, 245, 248, 255));
+        detail.Finish(RecordTiming::Part::Brush);
         g.DrawString(label, -1, &font, GP::RectF(x, y, w, h), &fmt, &text);
+        detail.Finish(RecordTiming::Part::Draw);
     }
 
     void DrawBackButton(GP::Graphics& g, bool hc) {
-        DrawPillButton(g, backRect, L"← 返回", backPressed, hoverBack, hc);
+        DrawPillButton(g, backRect, L"← 返回", RecordTiming::TextTarget::Back, backPressed, hoverBack, hc);
     }
 
     void UpdateTips(bool add) {
@@ -1034,14 +1080,19 @@ struct NowPlayingView::Impl {
     void DrawTranslateButton(GP::Graphics& g, bool hc) {
         DrawPillButton(g, transRect,
                        showTranslation ? L"隐藏歌词译文" : L"显示歌词译文",
-                       transPressed, hoverTrans, hc);
+                       RecordTiming::TextTarget::Translate, transPressed, hoverTrans, hc);
     }
 
-    void DrawTitleAndArtist(GP::Graphics& g, bool hc) {
-        if (titleRect.right <= titleRect.left) return;
+    static bool PaintHeading(GP::Graphics& g, bool hc, UiDpi px, RECT titleRect, RECT artistRect,
+                             const std::wstring& trackTitle, const std::wstring& trackArtist, bool hasSong) {
+        RecordTiming::Scope stageTime(RecordTiming::title);
+        if (titleRect.right <= titleRect.left) return false;
+        RecordTiming::TextTimer detail(RecordTiming::TextTarget::Heading);
         GP::FontFamily family(UiFontFamily());
+        detail.Finish(RecordTiming::Part::Family);
         GP::Font titleFont(&family, (float)px(28), GP::FontStyleBold, GP::UnitPixel);
         GP::Font artistFont(&family, (float)px(15), GP::FontStyleRegular, GP::UnitPixel);
+        detail.Finish(RecordTiming::Part::Font);
         GP::StringFormat fmt;
         fmt.SetAlignment(GP::StringAlignmentNear);
         fmt.SetLineAlignment(GP::StringAlignmentCenter);
@@ -1050,24 +1101,34 @@ struct NowPlayingView::Impl {
 
         std::wstring title = trackTitle;
         if (title.empty()) title = hasSong ? L"" : L"就绪";
+        detail.Finish(RecordTiming::Part::Format);
         std::wstring artist = trackArtist;
         GP::SolidBrush titleBrush(hc ? ToColor(GetSysColor(COLOR_WINDOWTEXT))
                                      : GP::Color(255, 246, 249, 255));
         GP::SolidBrush artistBrush(hc ? ToColor(GetSysColor(COLOR_WINDOWTEXT))
                                      : GP::Color(255, 180, 191, 208));
-        g.DrawString(title.c_str(), (INT)title.size(), &titleFont,
+        detail.Finish(RecordTiming::Part::Brush);
+        const auto titleStatus = g.DrawString(title.c_str(), (INT)title.size(), &titleFont,
                      GP::RectF((float)titleRect.left, (float)titleRect.top,
                                (float)(titleRect.right - titleRect.left),
                                (float)(titleRect.bottom - titleRect.top)),
                      &fmt, &titleBrush);
-        g.DrawString(artist.c_str(), (INT)artist.size(), &artistFont,
+        detail.FinishHeading(false);
+        const auto artistStatus = g.DrawString(artist.c_str(), (INT)artist.size(), &artistFont,
                      GP::RectF((float)artistRect.left, (float)artistRect.top,
                                (float)(artistRect.right - artistRect.left),
                                (float)(artistRect.bottom - artistRect.top)),
                      &fmt, &artistBrush);
+        detail.FinishHeading(true);
+        return (title.empty() || titleStatus == GP::Ok) && (artist.empty() || artistStatus == GP::Ok);
+    }
+
+    void DrawTitleAndArtist(GP::Graphics& g, bool hc) {
+        PaintHeading(g, hc, px, titleRect, artistRect, trackTitle, trackArtist, hasSong);
     }
 
     void DrawLyrics(GP::Graphics& g, bool hc) {
+        RecordTiming::Scope stageTime(RecordTiming::lyricDraw);
         if (width <= 0 || height <= 0) return;
         if (lyricsDirty) RelayoutLyrics();
         GP::GraphicsState saved = g.Save();
@@ -1170,6 +1231,7 @@ struct NowPlayingView::Impl {
     }
 
     void BuildStatic() {
+        RecordTiming::Scope stageTime(RecordTiming::staticPage);
         bool hc = IsHighContrast();
         if (!EnsureGdiplus()) return;
         const bool lyricsOnly = !staticDirty;
@@ -1193,26 +1255,29 @@ struct NowPlayingView::Impl {
             DrawLyrics(g, hc);
             return;
         }
-        if (hc) {
-            GP::SolidBrush bg(ToColor(GetSysColor(COLOR_WINDOW)));
-            g.FillRectangle(&bg, 0.0f, 0.0f, (GP::REAL)width, (GP::REAL)height);
-        } else if (hasCover) {
-            // Transparent artwork and filtered bitmap edges must never blend
-            // over a previous frame's text or decorations.
-            GP::SolidBrush base(GP::Color(255, 18, 20, 27));
-            g.FillRectangle(&base, 0, 0, width, height);
-            if (bgDirty || !backgroundBmp) GenerateBackground();
-            if (backgroundBmp) {
-                if (bgW > 0 && bgH > 0 && (bgW != width || bgH != height))
-                    g.DrawImage(backgroundBmp.get(), GP::RectF(0, 0, (GP::REAL)width, (GP::REAL)height));
-                else
-                    g.DrawImage(backgroundBmp.get(), 0, 0);
+        {
+            RecordTiming::Scope background(RecordTiming::background);
+            if (hc) {
+                GP::SolidBrush bg(ToColor(GetSysColor(COLOR_WINDOW)));
+                g.FillRectangle(&bg, 0.0f, 0.0f, (GP::REAL)width, (GP::REAL)height);
+            } else if (hasCover) {
+                // Transparent artwork and filtered bitmap edges must never blend
+                // over a previous frame's text or decorations.
+                GP::SolidBrush base(GP::Color(255, 18, 20, 27));
+                g.FillRectangle(&base, 0, 0, width, height);
+                if (bgDirty || !backgroundBmp) GenerateBackground();
+                if (backgroundBmp) {
+                    if (bgW > 0 && bgH > 0 && (bgW != width || bgH != height))
+                        g.DrawImage(backgroundBmp.get(), GP::RectF(0, 0, (GP::REAL)width, (GP::REAL)height));
+                    else
+                        g.DrawImage(backgroundBmp.get(), 0, 0);
+                }
+            } else {
+                GP::LinearGradientBrush bg(
+                    GP::PointF(0, 0), GP::PointF(0, (GP::REAL)height),
+                    GP::Color(255, 28, 32, 43), GP::Color(255, 11, 13, 18));
+                g.FillRectangle(&bg, 0.0f, 0.0f, (GP::REAL)width, (GP::REAL)height);
             }
-        } else {
-            GP::LinearGradientBrush bg(
-                GP::PointF(0, 0), GP::PointF(0, (GP::REAL)height),
-                GP::Color(255, 28, 32, 43), GP::Color(255, 11, 13, 18));
-            g.FillRectangle(&bg, 0.0f, 0.0f, (GP::REAL)width, (GP::REAL)height);
         }
 
         if (!lyricsOnly && !hc && hasCover && backgroundBmp && !resizeBgPending &&
@@ -1231,7 +1296,10 @@ struct NowPlayingView::Impl {
             }
         }
         if (!lyricsOnly) {
-            if (fullLayout && recR > 0.0f) DrawVinylDisc(g);
+            if (fullLayout && recR > 0.0f) {
+                RecordTiming::Scope disc(RecordTiming::disc);
+                DrawVinylDisc(g);
+            }
             DrawBackButton(g, hc);
             DrawTranslateButton(g, hc);
             if (fullLayout) DrawTitleAndArtist(g, hc);
@@ -1298,6 +1366,7 @@ struct NowPlayingView::Impl {
     }
 
     void Paint(HDC hdc, const RECT& paintRc) {
+        RecordTiming::Scope stageTime(RecordTiming::paint);
         PaintBase(hdc, paintRc);
         DrawOffset(hdc, paintRc);
     }
@@ -1631,6 +1700,39 @@ struct NowPlayingView::Impl {
 // ========================================================
 // NowPlayingView implementation
 // ========================================================
+NowPlayingView::WarmRequest NowPlayingView::SnapshotHeading(int dpi, int width) const {
+    if (!m_impl || !m_impl->hasSong) return {};
+    UiDpi scale(dpi);
+    const int logical = scale.logical(width);
+    // Same horizontal bounds as the full page: disc, gap, heading, translation button.
+    const int left = std::max(300, int(logical * 0.46f)) + 16;
+    const int right = logical - 24 - 128 - 16;
+    return {m_impl->trackTitle, m_impl->trackArtist, dpi, scale(right) - scale(left)};
+}
+
+// Only immutable copies cross threads. Never share a Graphics or Font with the UI.
+bool NowPlayingView::WarmText(const WarmRequest& request) {
+    if (!EnsureGdiplus()) return false;
+    UiDpi scale(request.dpi);
+    const int width = std::clamp(request.width, scale(128), 2048);
+    GP::Bitmap bitmap(width, scale(108), PixelFormat32bppPARGB);
+    if (bitmap.GetLastStatus() != GP::Ok) return false;
+    GP::Graphics graphics(&bitmap);
+    graphics.SetTextRenderingHint(GP::TextRenderingHintAntiAliasGridFit);
+    GP::FontFamily family(UiFontFamily());
+    GP::Font font(&family, float(scale(14)), GP::FontStyleRegular, GP::UnitPixel);
+    GP::SolidBrush ink(GP::Color(255, 245, 248, 255));
+    GP::StringFormat fmt;
+    fmt.SetAlignment(GP::StringAlignmentCenter);
+    fmt.SetLineAlignment(GP::StringAlignmentCenter);
+    if (graphics.DrawString(L"← 返回", -1, &font,
+            GP::RectF(0, 0, float(scale(92)), float(scale(34))), &fmt, &ink) != GP::Ok)
+        return false;
+    const RECT title{0, scale(38), width, scale(76)};
+    const RECT artist{0, scale(78), width, scale(104)};
+    return Impl::PaintHeading(graphics, false, scale, title, artist, request.title, request.artist, true);
+}
+
 NowPlayingView::NowPlayingView() : m_impl(std::make_unique<Impl>()) {}
 NowPlayingView::~NowPlayingView() { Destroy(); }
 

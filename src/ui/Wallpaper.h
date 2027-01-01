@@ -46,6 +46,7 @@ public:
     void ReleaseCaches();           // 释放像素缓存, 保留配置
     void Reset();                   // 清空配置与缓存
     bool PaintRegion(HDC dc, int dstX, int dstY, int w, int h, int clientX, int clientY);
+    COLORREF AverageColor(RECT region) const;
     COLORREF Foreground(RECT region, const Theme::Prefs& prefs,
                         COLORREF tint = 0, BYTE alpha = 0) const;
     int LogicalWidth() const { return m_logicalW; }

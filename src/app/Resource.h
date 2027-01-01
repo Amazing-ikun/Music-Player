@@ -21,7 +21,7 @@ constexpr int IDC_BTN_RESTART      = 1016;
 constexpr int IDC_STAT_ARTIST      = 1037;
 
 // Menu Command IDs
-constexpr int ID_FILE_OPENFOLDER   = 2001;
+constexpr int ID_FILE_REPLACE_LIBRARY   = 2001;
 constexpr int ID_FILE_EXIT         = 2002;
 constexpr int ID_PLAY_SEQUENTIAL   = 2003;
 constexpr int ID_PLAY_REPEATONE    = 2004;
@@ -58,6 +58,15 @@ constexpr int ID_FILE_MATCH_LYRICS        = 2034;
 constexpr int ID_SETTINGS_LYRICS_OPTIONS  = 2035;
 constexpr int ID_SETTINGS_PERSONALIZE     = 2036;
 
+constexpr int ID_FILE_ADD_FOLDER = 2037;
+constexpr int ID_SLEEP_STATUS = 2038;
+constexpr int ID_SLEEP_15 = 2039;
+constexpr int ID_SLEEP_30 = 2040;
+constexpr int ID_SLEEP_60 = 2041;
+constexpr int ID_SLEEP_CUSTOM = 2042;
+constexpr int ID_SLEEP_TRACK = 2043;
+constexpr int ID_SLEEP_CANCEL = 2044;
+
 // Custom Window Messages
 constexpr UINT WM_USER_SONG_END    = WM_USER + 100;
 constexpr UINT WM_APP_TRAY         = WM_USER + 101;
@@ -73,6 +82,10 @@ constexpr UINT_PTR TIMER_ID_MARQUEE = 3005;
 constexpr UINT_PTR TIMER_ID_WALLPAPER = 3006;
 constexpr UINT_PTR TIMER_ID_LYRIC_CLOCK = 3007;
 constexpr UINT_PTR TIMER_ID_LYRIC_SAVE = 3008;
+constexpr UINT_PTR TIMER_ID_RESOURCE_SAMPLE = 3009;
+constexpr UINT_PTR TIMER_ID_RELEASE_WALLPAPER = 3010;
+constexpr UINT_PTR TIMER_ID_FONT_WARMUP = 3011;
+constexpr UINT_PTR TIMER_ID_SLEEP = 3012;
 
 // Resource ID (must be #define — RC compiler doesn't understand constexpr)
 #define IDI_APP_ICON 101

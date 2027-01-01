@@ -7,6 +7,7 @@
 #include "AnnualReport.h"
 #include "PathUtil.h"
 #include "MetadataParser.h"
+#include "EmbeddedCover.h"
 #include "TextFile.h"
 #include "UiDpi.h"
 #include <commctrl.h>
@@ -83,8 +84,8 @@ struct ReportWindow {
                 if (GetDriveTypeW(path.substr(0,3).c_str())!=DRIVE_FIXED) return;
                 if (FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED))) return;
                 IShellItemImageFactory* factory=nullptr;
-                HBITMAP art=nullptr;
-                if (!weak.expired() && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(),nullptr,IID_PPV_ARGS(&factory)))) {
+                HBITMAP art=weak.expired() ? nullptr : LoadEmbeddedCover(path,160);
+                if (!art && !weak.expired() && SUCCEEDED(SHCreateItemFromParsingName(path.c_str(),nullptr,IID_PPV_ARGS(&factory)))) {
                     factory->GetImage({160,160},SIIGBF_THUMBNAILONLY,&art);
                     factory->Release();
                 }

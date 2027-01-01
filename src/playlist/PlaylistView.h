@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include "StatusBadges.h"
 #include "UiDpi.h"
 #include <windows.h>
 #include <commctrl.h>
@@ -47,7 +48,7 @@ public:
     // 主题与壁纸外观: 壁纸回调参数为 (dc, dstX, dstY, w, h, mainClientX, mainClientY)
     using WallpaperPainter = std::function<bool(HDC, int, int, int, int, int, int)>;
     void SetAppearance(const Theme::Palette& palette, bool wallpaper,
-                       WallpaperPainter painter, Theme::LocalForeground foreground);
+                       WallpaperPainter painter, Theme::LocalForeground foreground, COLORREF background);
     void RefreshAppearance();
 
     // 处理 WM_NOTIFY; 返回应由父窗口返回的通知结果 (通常为 0)
@@ -55,8 +56,9 @@ public:
 
     void Refresh();
     std::vector<int> Selected() const;
+    const std::vector<int>& PlaybackOrder() const { return m_order; }
     const std::vector<int>& Visible() const { return m_filterMap; }
-    void Mark(int index, bool paused, int scheduled);
+    void Mark(int index, bool paused, int scheduled, int stopAfter);
     void Select(const std::vector<int>& indices);
     void SetFilterQuery(const std::wstring& query);
     const std::wstring& FilterQuery() const { return m_query; }
@@ -104,8 +106,8 @@ private:
     HWND m_header = nullptr;
     HINSTANCE m_hInst = nullptr;
     std::wstring m_query;
-    std::vector<int> m_filterMap;
-    int m_playing = -1, m_scheduled = -1;
+    std::vector<int> m_order, m_filterMap;
+    int m_playing = -1, m_scheduled = -1, m_stopAfter = -1;
     bool m_paused = false;
     int m_sortColumn = -1;
     bool m_sortAscending = true;
@@ -132,6 +134,7 @@ private:
     static LRESULT CALLBACK VScrollProc(HWND, UINT, WPARAM, LPARAM);
     Theme::Palette m_palette;
     bool m_useWallpaper = false;
+    StatusBadges::Palette m_badges{};
     WallpaperPainter m_wallpaperPainter;
     Theme::LocalForeground localForeground;
     double m_weight[COLUMN_COUNT] = {0.0, 461.0, 247.0, 292.0, 0.0};

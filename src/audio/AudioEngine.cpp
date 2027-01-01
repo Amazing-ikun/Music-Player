@@ -16,7 +16,7 @@
 #include "MetadataParser.h"
 #include "TextFile.h"
 
-#include "miniaudio.h"
+#include "Decoder.h"
 #include "signalsmith-stretch.h"
 
 #include <algorithm>
@@ -78,8 +78,6 @@ struct FadeCmdSlot {
 
 struct DecoderProbe {
     uint32_t sampleRate = 0;
-    uint32_t nativeChannels = 0;
-    uint32_t decoderChannels = 2;
     uint64_t totalFrames = 0;
 };
 
@@ -455,7 +453,7 @@ struct AudioEngine::Impl {
 
     bool OpenDecoder(WorkerState& w, const std::wstring& path) {
         ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, kOutChannels, 0);
-        if (ma_decoder_init_file_w(path.c_str(), &cfg, &w.decoder) != MA_SUCCESS) {
+        if (OpenAudioFile(path, cfg, &w.decoder) != MA_SUCCESS) {
             w.decoderOpen = false;
             return false;
         }
@@ -463,7 +461,7 @@ struct AudioEngine::Impl {
         ma_format fmt = ma_format_unknown;
         ma_uint32 ch = 0, sr = 0;
         if (ma_decoder_get_data_format(&w.decoder, &fmt, &ch, &sr, nullptr, 0) != MA_SUCCESS || sr == 0) {
-            ma_decoder_uninit(&w.decoder);
+            CloseAudioFile(&w.decoder);
             w.decoderOpen = false;
             return false;
         }
@@ -478,7 +476,7 @@ struct AudioEngine::Impl {
 
     void ReleaseWorker(WorkerState& w) {
         if (w.decoderOpen) {
-            ma_decoder_uninit(&w.decoder);
+            CloseAudioFile(&w.decoder);
             w.decoderOpen = false;
         }
         w.stretch.reset();
@@ -1129,28 +1127,21 @@ struct AudioEngine::Impl {
 namespace {
 
 bool ProbeDecoderFile(const std::wstring& path, DecoderProbe& info) {
-    ma_decoder probe;
-    ma_decoder_config pcfg = ma_decoder_config_init_default();
-    if (ma_decoder_init_file_w(path.c_str(), &pcfg, &probe) != MA_SUCCESS) return false;
-    ma_format fmt = ma_format_unknown;
-    ma_uint32 ch = 0, sr = 0;
-    ma_result r = ma_decoder_get_data_format(&probe, &fmt, &ch, &sr, nullptr, 0);
-    ma_decoder_uninit(&probe);
-    if (r != MA_SUCCESS || sr == 0 || ch == 0) return false;
-    info.sampleRate = sr;
-    info.nativeChannels = ch;
-    info.decoderChannels = ch == 1 ? 1 : 2;
-
     ma_decoder dec;
-    ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 2, 0);
-    if (ma_decoder_init_file_w(path.c_str(), &cfg, &dec) != MA_SUCCESS) return false;
+    auto cfg = ma_decoder_config_init(ma_format_f32, 2, 0);
+    if (OpenAudioFile(path, cfg, &dec) != MA_SUCCESS) return false;
+    info.sampleRate = dec.outputSampleRate;
+    if (!info.sampleRate) {
+        CloseAudioFile(&dec);
+        return false;
+    }
     ma_uint64 len = 0;
     if (ma_decoder_get_length_in_pcm_frames(&dec, &len) != MA_SUCCESS) len = 0;
 
     float tmp[512 * 2];
     ma_uint64 got = 0;
     ma_result rr = ma_decoder_read_pcm_frames(&dec, tmp, 512, &got);
-    ma_decoder_uninit(&dec);
+    CloseAudioFile(&dec);
     if (rr != MA_SUCCESS && rr != MA_AT_END) return false;
     if (got == 0) return false;
     info.totalFrames = len;
@@ -1158,25 +1149,20 @@ bool ProbeDecoderFile(const std::wstring& path, DecoderProbe& info) {
 }
 
 double MeasureLoudnessLUFS(const std::wstring& filePath) {
-    ma_decoder probe;
-    ma_decoder_config pcfg = ma_decoder_config_init_default();
-    if (ma_decoder_init_file_w(filePath.c_str(), &pcfg, &probe) != MA_SUCCESS) return -70.0;
-    ma_format pfmt = ma_format_unknown;
-    ma_uint32 pch = 0, psr = 0;
-    ma_result pr = ma_decoder_get_data_format(&probe, &pfmt, &pch, &psr, nullptr, 0);
-    ma_decoder_uninit(&probe);
-    if (pr != MA_SUCCESS || psr == 0 || pch == 0) return -70.0;
-
-    int fs = (int)psr;
-    int chans = pch > 2 ? 2 : (int)pch;
+    // Preserve mono/stereo. Only multichannel inputs require a second open for downmix.
     ma_decoder dec;
-    ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, (ma_uint32)chans, 0);
-    if (ma_decoder_init_file_w(filePath.c_str(), &cfg, &dec) != MA_SUCCESS) return -70.0;
-    ma_format dfmt = ma_format_unknown;
-    ma_uint32 dch = 0, dsr = 0;
-    if (ma_decoder_get_data_format(&dec, &dfmt, &dch, &dsr, nullptr, 0) == MA_SUCCESS && dsr > 0) {
-        fs = (int)dsr;
-        if (dch > 0 && (int)dch <= 2) chans = (int)dch;
+    auto cfg = ma_decoder_config_init(ma_format_f32, 0, 0);
+    if (OpenAudioFile(filePath, cfg, &dec) != MA_SUCCESS) return -70.0;
+    if (dec.outputChannels > 2) {
+        CloseAudioFile(&dec);
+        cfg = ma_decoder_config_init(ma_format_f32, 2, 0);
+        if (OpenAudioFile(filePath, cfg, &dec) != MA_SUCCESS) return -70.0;
+    }
+    const int fs = int(dec.outputSampleRate);
+    const int chans = int(dec.outputChannels);
+    if (fs < 3 || chans < 1 || chans > 2) {
+        CloseAudioFile(&dec);
+        return -70.0;
     }
 
     LoudnessAnalyzer analyzer;
@@ -1189,7 +1175,7 @@ double MeasureLoudnessLUFS(const std::wstring& filePath) {
         if (got > 0) analyzer.AddFrames(pcm.data(), (int)got);
         if (rr != MA_SUCCESS || got == 0) break;
     }
-    ma_decoder_uninit(&dec);
+    CloseAudioFile(&dec);
     return analyzer.Result();
 }
 
@@ -1724,16 +1710,16 @@ void AudioEngine::SetPosition(double seconds) {
 double AudioEngine::ProbeDuration(const std::wstring& filePath) {
     ma_decoder dec;
     ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 2, 0);
-    if (ma_decoder_init_file_w(filePath.c_str(), &cfg, &dec) != MA_SUCCESS) return 0.0;
+    if (OpenAudioFile(filePath, cfg, &dec) != MA_SUCCESS) return 0.0;
     ma_format fmt = ma_format_unknown;
     ma_uint32 ch = 0, sr = 0;
     if (ma_decoder_get_data_format(&dec, &fmt, &ch, &sr, nullptr, 0) != MA_SUCCESS || sr == 0) {
-        ma_decoder_uninit(&dec);
+        CloseAudioFile(&dec);
         return 0.0;
     }
     ma_uint64 frames = 0;
     ma_result r = ma_decoder_get_length_in_pcm_frames(&dec, &frames);
-    ma_decoder_uninit(&dec);
+    CloseAudioFile(&dec);
     if (r != MA_SUCCESS || frames == 0) return 0.0;
     double secs = (double)frames / (double)sr;
     return secs > 0.0 ? secs : 0.0;

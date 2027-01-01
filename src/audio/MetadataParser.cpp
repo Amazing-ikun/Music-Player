@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -159,6 +160,92 @@ std::string TrimBytes(std::string s) {
     return s.substr(b);
 }
 
+// Only follow moov/[udta/]meta/ilst. Skip mdat and unrelated tracks by size.
+struct Mp4Reader {
+    HANDLE file;
+    TrackTags* tags;
+    std::vector<uint8_t>* cover;
+    std::string albumArtist;
+    unsigned remaining = 4096;
+
+    static uint32_t Big32(const BYTE* p) {
+        return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
+    }
+
+    void Data(std::string_view key, uint64_t start, uint64_t size) {
+        BYTE header[8];
+        if (size <= 8 || !ReadAt(file, start, header, 8)) return;
+        const auto type = Big32(header) & 0xffffff;
+        start += 8;
+        size -= 8;
+        if (cover) {
+            if (key != "covr" || size > 8 * 1024 * 1024 || size < 8) return;
+            BYTE sig[8];
+            if (!ReadAt(file, start, sig, 8)) return;
+            const bool jpeg = type == 13 && !memcmp(sig, "\xff\xd8\xff", 3);
+            const bool png = type == 14 && !memcmp(sig, "\x89PNG\r\n\x1a\n", 8);
+            if (!jpeg && !png) return;
+            cover->resize(size);
+            if (!ReadAt(file, start, cover->data(), DWORD(size))) cover->clear();
+            return;
+        }
+        if (size > 65536 || (type != 1 && type != 2)) return;
+        std::string* field = nullptr;
+        if (key == "\xa9nam") field = &tags->title;
+        if (key == "\xa9" "ART") field = &tags->artist;
+        if (key == "\xa9" "alb") field = &tags->album;
+        if (key == "aART") field = &albumArtist;
+        if (!field || !field->empty()) return;
+        std::string value(size, '\0');
+        if (!ReadAt(file, start, value.data(), DWORD(size))) return;
+        if (type == 2) {
+            if (size % 2) return;
+            const bool le = size >= 2 && !memcmp(value.data(), "\xff\xfe", 2);
+            std::wstring wide;
+            for (size_t i = 0; i < size; i += 2) {
+                auto a = BYTE(value[i]), b = BYTE(value[i + 1]);
+                wchar_t ch = le ? (b << 8 | a) : (a << 8 | b);
+                if (!ch) break;
+                if (i || ch != 0xfeff) wide += ch;
+            }
+            value = WideToUtf8(wide);
+        } else {
+            if (value.starts_with("\xef\xbb\xbf")) value.erase(0, 3);
+            if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), int(value.size()), nullptr, 0))
+                return;
+        }
+        *field = TrimBytes(value.substr(0, value.find('\0')));
+    }
+
+    enum class Level { Root, Movie, UserData, Meta, List, Item };
+    void Walk(uint64_t at, uint64_t end, Level level, std::string_view key = {}) {
+        while (end - at >= 8 && remaining && (!cover || cover->empty())) {
+            --remaining;
+            BYTE header[16];
+            if (!ReadAt(file, at, header, 8)) return;
+            const std::string_view name(reinterpret_cast<char*>(header + 4), 4);
+            uint64_t size = Big32(header);
+            unsigned prefix = 8;
+            if (size == 1) {
+                if (end - at < 16 || !ReadAt(file, at + 8, header + 8, 8)) return;
+                size = uint64_t(Big32(header + 8)) << 32 | Big32(header + 12);
+                prefix = 16;
+            } else if (!size) size = end - at;
+            if (size < prefix || size > end - at) return;
+            const auto body = at + prefix;
+            at += size;
+            if (level == Level::Root && name == "moov") Walk(body, at, Level::Movie);
+            else if (level == Level::Movie && name == "udta") Walk(body, at, Level::UserData);
+            else if ((level == Level::Movie || level == Level::UserData) && name == "meta" && at - body >= 4)
+                Walk(body + 4, at, Level::Meta);
+            else if (level == Level::Meta && name == "ilst") Walk(body, at, Level::List);
+            else if (level == Level::List && (name == "covr") == (cover != nullptr))
+                Walk(body, at, Level::Item, name);
+            else if (level == Level::Item && name == "data") Data(key, body, at - body);
+        }
+    }
+};
+
 void ParseVorbisBlock(const BYTE* block, DWORD size, TrackTags& tags) {
     if (!block || size < 8) return;
     DWORD pos = 0;
@@ -258,6 +345,18 @@ bool ParseWavFile(HANDLE h, unsigned long long fileSize, TrackTags& tags) {
 
 }  // namespace
 
+std::vector<uint8_t> ReadMp4Cover(const std::wstring& path) {
+    std::vector<uint8_t> bytes;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        Mp4Reader reader{h, nullptr, &bytes};
+        reader.Walk(0, FileSizeOf(h), Mp4Reader::Level::Root);
+        CloseHandle(h);
+    }
+    return bytes;
+}
+
 bool ParseFileTags(const std::wstring& path, TrackTags& tags) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -266,6 +365,17 @@ bool ParseFileTags(const std::wstring& path, TrackTags& tags) {
     BYTE head[12]{};
     bool any = false;
     if (fileSize >= 12 && ReadAt(h, 0, head, 12)) {
+        if (!memcmp(head + 4, "ftyp", 4)) {
+            TrackTags parsed;
+            Mp4Reader reader{h, &parsed, nullptr};
+            reader.Walk(0, fileSize, Mp4Reader::Level::Root);
+            CloseHandle(h);
+            if (parsed.artist.empty()) parsed.artist = reader.albumArtist;
+            if (tags.title.empty()) tags.title = parsed.title;
+            if (tags.artist.empty()) tags.artist = parsed.artist;
+            if (tags.album.empty()) tags.album = parsed.album;
+            return !parsed.title.empty() || !parsed.artist.empty() || !parsed.album.empty();
+        }
         if (memcmp(head, "fLaC", 4) == 0) {
             any = ParseFlacFile(h, fileSize, tags);
         } else if (memcmp(head, "ID3", 3) == 0) {

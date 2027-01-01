@@ -2,6 +2,7 @@
 #define UNICODE
 #define _UNICODE
 #include "PlaylistView.h"
+#include "PlaylistOrder.h"
 #include "PathUtil.h"
 #include "PlaylistManager.h"
 #include "Resource.h"
@@ -339,7 +340,8 @@ LRESULT CALLBACK PlaylistView::LvProc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
 }
 
 void PlaylistView::SetAppearance(const Theme::Palette& palette, bool wallpaper,
-                                 WallpaperPainter painter, Theme::LocalForeground foreground) {
+                                 WallpaperPainter painter, Theme::LocalForeground foreground, COLORREF background) {
+    m_badges = StatusBadges::Choose(palette, background);
     m_palette = palette;
     m_useWallpaper = wallpaper;
     m_wallpaperPainter = std::move(painter);
@@ -805,7 +807,7 @@ void PlaylistView::DrawThemedItem(NMLVCUSTOMDRAW* d, int row, int subItem) {
         text = FormatDuration(song.duration);
         if (!selected && !playing) color = m_palette.textSecondary;
     }
-    if (text.empty()) { RestoreDC(dc, saved); return; }
+    if (text.empty() && subItem != 1) { RestoreDC(dc, saved); return; }
 
     HFONT font = (HFONT)SendMessageW(m_lv, WM_GETFONT, 0, 0);
     HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
@@ -820,6 +822,12 @@ void PlaylistView::DrawThemedItem(NMLVCUSTOMDRAW* d, int row, int subItem) {
 
     SIZE sz{};
     GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
+    if (subItem == 1) {
+        auto badges = StatusBadges::Measure(dc, tr, playlistIdx == m_scheduled, playlistIdx == m_stopAfter);
+        tr.right -= badges.reserved;
+        badges.Draw(dc, cell, std::min(tr.left + sz.cx, tr.right),
+                    selected ? m_badges.selected : m_badges.normal);
+    }
     if (localForeground && !selected && !playing) {
         RECT ink = tr;
         if (fmt & DT_RIGHT) ink.left = std::max(tr.left, tr.right - sz.cx);
@@ -828,13 +836,13 @@ void PlaylistView::DrawThemedItem(NMLVCUSTOMDRAW* d, int row, int subItem) {
         ink.bottom = std::min(tr.bottom, ink.top + sz.cy);
         SetTextColor(dc, localForeground(m_lv, ink, color));
     }
-    const int view = (int)(cell.right - cell.left) - pad * 2;
+    const int view = tr.right - tr.left;
     const bool marqueeHover = subItem >= 1 && subItem <= 3 &&
         row == m_marqueeHoverRow && subItem == m_marqueeHoverSubItem;
     const int style = selected || (playing && subItem == 0) ? 0 : m_palette.textStyle;
     if (marqueeHover && view > 0 && sz.cx > view) {
         int clipSaved = SaveDC(dc);
-        IntersectClipRect(dc, cell.left, cell.top, cell.right, cell.bottom);
+        IntersectClipRect(dc, cell.left, cell.top, tr.right, cell.bottom);
         const int x = Marquee::OffsetAt((unsigned long long)(m_marqueeSeconds * 1000.0),
                                         (int)sz.cx, view, false);
         RECT draw = cell;
@@ -877,7 +885,6 @@ std::wstring PlaylistView::CellText(int playlistIndex, int column) const {
     if (column == 1) {
         std::wstring display = song.title;
         if (song.missing) display += L" · 文件缺失";
-        if (playlistIndex == m_scheduled) display += L" · 下一首";
         return display;
     }
     if (column == 2) return song.artist;
@@ -897,11 +904,15 @@ bool PlaylistView::CellMetrics(int row, int subItem, RECT& cell, int& textWidth,
     HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
     SIZE sz{};
     GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
+    RECT area = cell;
+    InflateRect(&area, -6, 0);
+    view = area.right - area.left;
+    if (subItem == 1)
+        view -= StatusBadges::Measure(dc, area, m_filterMap[row] == m_scheduled,
+                                     m_filterMap[row] == m_stopAfter).reserved;
     if (oldFont) SelectObject(dc, oldFont);
     ReleaseDC(m_lv, dc);
-    constexpr int pad = 6;
     textWidth = (int)sz.cx;
-    view = (int)(cell.right - cell.left) - pad * 2;
     return view > 0;
 }
 
@@ -1389,42 +1400,23 @@ void PlaylistView::Select(const std::vector<int>& indices) {
         if (selected.contains(m_filterMap[i]))
             ListView_SetItemState(m_lv, i, LVIS_SELECTED, LVIS_SELECTED);
 }
-void PlaylistView::Mark(int index, bool paused, int scheduled) {
-    if (index == m_playing && paused == m_paused && scheduled == m_scheduled) return;
+void PlaylistView::Mark(int index, bool paused, int scheduled, int stopAfter) {
+    if (index == m_playing && paused == m_paused && scheduled == m_scheduled && stopAfter == m_stopAfter) return;
+    int oldStop = m_stopAfter;
+    m_stopAfter = stopAfter;
     int old = m_playing, oldNext = m_scheduled;
     m_playing = index;
     m_scheduled = scheduled;
     m_paused = paused;
-    for (int i : {old, oldNext, index, scheduled}) if (i >= 0 && i < m_playlist.GetCount()) UpdateRow(i);
+    for (int i : {old, oldNext, oldStop, index, scheduled, stopAfter}) if (i >= 0 && i < m_playlist.GetCount()) UpdateRow(i);
 }
 
 void PlaylistView::RebuildFilter() {
+    PlaylistOrder::Build(m_order, m_playlist.GetSongs(), m_sortColumn, m_sortAscending);
     m_filterMap.clear();
-    m_filterMap.reserve(m_playlist.GetCount());
-    for (int i = 0; i < m_playlist.GetCount(); i++)
-        m_filterMap.push_back(i);
-
-    if (!m_query.empty()) {
-        std::vector<int> filtered;
-        filtered.reserve(m_filterMap.size());
-        for (int idx : m_filterMap) {
-            if (SearchMatches(idx)) filtered.push_back(idx);
-        }
-        m_filterMap.swap(filtered);
-    }
-    if (m_sortColumn < 0) return;
-    std::stable_sort(m_filterMap.begin(), m_filterMap.end(), [&](int i, int j) {
-        if (!m_sortAscending) std::swap(i, j);
-        auto& a = m_playlist.GetSong(i);
-        auto& b = m_playlist.GetSong(j);
-        switch (m_sortColumn) {
-        case 1: return _wcsicmp(a.title.c_str(), b.title.c_str()) < 0;
-        case 2: return _wcsicmp(a.artist.c_str(), b.artist.c_str()) < 0;
-        case 3: return _wcsicmp(a.album.c_str(), b.album.c_str()) < 0;
-        case 4: return a.duration < b.duration;
-        default: return i < j;
-        }
-    });
+    m_filterMap.reserve(m_order.size());
+    for (int index : m_order)
+        if (m_query.empty() || SearchMatches(index)) m_filterMap.push_back(index);
 }
 
 bool PlaylistView::SearchMatches(int playlistIndex) const {
@@ -1485,6 +1477,7 @@ void PlaylistView::UpdateRowAtRow(int displayRow) {
     std::wstring display = song.title;
     if (song.missing) display += L" · 文件缺失";
     if (playlistIdx == m_scheduled) display += L" · 下一首";
+    if (playlistIdx == m_stopAfter) display += L" · 播完暂停";
     ListView_SetItemText(m_lv, displayRow, 1, display.data());
     ListView_SetItemText(m_lv, displayRow, 2, const_cast<wchar_t*>(song.artist.c_str()));
     ListView_SetItemText(m_lv, displayRow, 3, const_cast<wchar_t*>(song.album.c_str()));

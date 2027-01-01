@@ -52,6 +52,9 @@ public:
     std::wstring CurrentPath() const;
     void SchedulePath(const std::wstring& path);
     std::wstring ScheduledPath() const;
+    // False leaves the queue unchanged until the user confirms the conflicting reservation.
+    bool TryScheduleStop(const std::wstring& path, bool replace = false);
+    void ClearStopReservation();
     void RemovePaths(const SongPaths& removed);
     void RestoreQueueOrder(SongPaths paths);
     unsigned Generation() const { return m_generation; }
@@ -66,7 +69,7 @@ public:
     void Restart();
     void Next();
     void Prev();
-    void HandleSongEnded();
+    void HandleSongEnded(bool stopAfterTrack = false);
     void HandleFadeComplete();
 
     // ---- 播放模式 ----
@@ -110,4 +113,6 @@ private:
     std::vector<std::wstring> m_playHistory;
     std::vector<std::wstring> m_forwardHistory;
     int m_nextScheduled = -1;
+    bool m_stopReservation = false;
+    void SetReservation(const std::wstring& path, bool automatic);
 };

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "Settings.h"
+#include "TextFile.h"
 #include "WallpaperCrop.h"
 #include <algorithm>
 #include <cmath>
@@ -122,6 +123,8 @@ void Settings::Load(const std::wstring& path) {
     CloseHandle(hFile);
     if (content.empty()) return;
 
+    appRules.clear();
+    int shared = 0, smart = 0;
     int iRemember = 0, iTray = 0, iSidebar = 0, iBalance = 0, iLyricsShow = 0, iLyricsLocked = 0, iLyricsTranslation = 0;
     int iThemeMode = 0, iAccentPreset = 0, iWallpaperEnabled = 0, iWallpaperBar = 0;
     int visibilityVersion = 1, color = 0;
@@ -146,8 +149,21 @@ void Settings::Load(const std::wstring& path) {
         if (strncmp(p, "hk_", 3) == 0) continue;
 
         if (sscanf(p, "autoplay=%d", &autoplay) == 1) {}
+        else if (sscanf(p, "smart_shuffle=%d", &smart) == 1) smartShuffle = smart == 1;
+        else if (sscanf(p, "settings_page=%d", &settingsPage) == 1) {}
+        else if (line.starts_with("app_rule=") && line.size() > 11 &&
+                 p[9] >= '0' && p[9] <= '2' && p[10] == '|') {
+            auto path = Utf8ToWide(line.substr(11));
+            if (!path.empty() && path.find_first_of(L"\r\n|") == std::wstring::npos &&
+                path.find(L'\0') == std::wstring::npos)
+                appRules[path] = static_cast<SharedPlayback>(p[9] - '0');
+        }
         else if (sscanf(p, "remember_progress=%d", &iRemember) == 1) { rememberProgress = (iRemember != 0); }
         else if (sscanf(p, "tray_minimize=%d", &iTray) == 1) { trayMinimize = (iTray != 0); }
+        else if (sscanf(p, "shared_playback=%d", &shared) == 1) {
+            sharedPlayback = shared == 1 ? SharedPlayback::Pause :
+                             shared == 2 ? SharedPlayback::Mute : SharedPlayback::Allow;
+        }
         else if (sscanf(p, "sidebar_collapsed=%d", &iSidebar) == 1) { sidebarCollapsed = (iSidebar != 0); }
         else if (sscanf(p, "loudness_balance=%d", &iBalance) == 1) { balanceEnabled = (iBalance != 0); }
         else if (sscanf(p, "lyrics_show=%d", &iLyricsShow) == 1) { lyricsShow = (iLyricsShow != 0); }
@@ -271,8 +287,13 @@ bool Settings::Save(const std::wstring& path) const {
     AppendInt(out, "autoplay", autoplay);
     AppendInt(out, "remember_progress", rememberProgress ? 1 : 0);
     AppendInt(out, "tray_minimize", trayMinimize ? 1 : 0);
+    AppendInt(out, "shared_playback", static_cast<int>(sharedPlayback));
+    AppendInt(out, "settings_page", settingsPage);
+    for (const auto& [path, mode] : appRules)
+        AppendString(out, "app_rule", std::to_string(static_cast<int>(mode)) + "|" + WideToUtf8(path));
     AppendInt(out, "sidebar_collapsed", sidebarCollapsed ? 1 : 0);
     AppendInt(out, "play_mode", playMode);
+    AppendInt(out, "smart_shuffle", smartShuffle);
     {
         char buf[64];
         int n = snprintf(buf, sizeof(buf), "play_speed=%.2f\n", speed);

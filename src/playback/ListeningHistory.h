@@ -15,6 +15,7 @@ public:
     bool Save();
     void Begin(const std::wstring& path, double length, double rendered);
     bool Update(double rendered, time_t now);
+    std::map<std::wstring, double> ShuffleWeights(time_t now) const;
     std::vector<std::pair<std::wstring, int>> TopSongs(
         const std::string& from, const std::string& to, bool all,
         bool* includesLegacy = nullptr) const;

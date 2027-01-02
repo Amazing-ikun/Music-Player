@@ -113,6 +113,7 @@ struct AudioEngine::Impl {
     std::atomic<bool> m_fading{false};
     std::atomic<bool> m_balanceEnabled{false};
     std::atomic<int> m_volume{80};
+    std::atomic<bool> m_externalMute{false};
     std::atomic<float> m_songGain{1.0f};
     std::atomic<double> m_speed{1.0};
     std::atomic<double> m_positionSec{0.0};
@@ -315,7 +316,8 @@ struct AudioEngine::Impl {
             return;
         }
 
-        const float baseGain = (float)(m_volume.load(std::memory_order_relaxed) / 100.0) *
+        const float baseGain = m_externalMute.load(std::memory_order_relaxed) ? 0.f :
+                               (float)(m_volume.load(std::memory_order_relaxed) / 100.0) *
                                m_songGain.load(std::memory_order_relaxed);
         uint32_t outIndex = 0;
         uint64_t consumed = 0;
@@ -1634,6 +1636,10 @@ bool AudioEngine::IsFadeStuck() const {
     Impl& d = *m_impl;
     return d.m_fading.load(std::memory_order_acquire) &&
            d.m_fadeDeadline != 0 && GetTickCount64() >= d.m_fadeDeadline;
+}
+
+void AudioEngine::SetExternalMute(bool muted) {
+    m_impl->m_externalMute.store(muted, std::memory_order_relaxed);
 }
 
 void AudioEngine::SetVolume(int volume) {

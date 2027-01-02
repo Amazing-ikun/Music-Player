@@ -130,16 +130,13 @@ LRESULT CALLBACK AboutDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         }
     }
-    if (msg == WM_CLOSE) { DestroyWindow(hDlg); return 0; }
-    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) { DestroyWindow(hDlg); return 0; }
+    if (msg == WM_CLOSE) { CloseModelessDialog(hDlg); return 0; }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) { CloseModelessDialog(hDlg); return 0; }
     if (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
-        DestroyWindow(hDlg);
+        CloseModelessDialog(hDlg);
         return 0;
     }
     if (msg == WM_DESTROY) {
-        HWND hOwner = GetWindow(hDlg, GW_OWNER);
-        if (hOwner && IsWindow(hOwner))
-            PostMessage(hOwner, WM_APP_BRING_TO_TOP, 0, 0);
         if (ctx) {
             if (ctx->hIcon) {
                 SendMessageW(ctx->hIcon, STM_SETICON, 0, 0);

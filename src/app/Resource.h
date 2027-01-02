@@ -66,12 +66,15 @@ constexpr int ID_SLEEP_60 = 2041;
 constexpr int ID_SLEEP_CUSTOM = 2042;
 constexpr int ID_SLEEP_TRACK = 2043;
 constexpr int ID_SLEEP_CANCEL = 2044;
+constexpr int ID_SETTINGS_WINDOW = 2050;
+constexpr int ID_SHUFFLE_CYCLE = 2051;
+constexpr int ID_SHUFFLE_SMART = 2052;
+constexpr int ID_RESHUFFLE = 2053;
 
 // Custom Window Messages
 constexpr UINT WM_USER_SONG_END    = WM_USER + 100;
 constexpr UINT WM_APP_TRAY         = WM_USER + 101;
 constexpr UINT WM_APP_FADE_DONE    = WM_USER + 102;
-constexpr UINT WM_APP_BRING_TO_TOP = WM_USER + 103;
 
 // Timer IDs
 constexpr UINT_PTR TIMER_ID_SEEK   = 3001;

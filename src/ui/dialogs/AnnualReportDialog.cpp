@@ -515,10 +515,11 @@ LRESULT CALLBACK ReportProc(HWND h,UINT msg,WPARAM wp,LPARAM lp) {
         return 0;
     }
     case WM_DRAWITEM: DialogUi::DrawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(lp)); return TRUE;
+    case WM_CLOSE: CloseModelessDialog(h); return 0;
     case WM_MOUSEWHEEL: return SendMessageW(w.body,msg,wp,lp);
     case WM_COMMAND:
         switch(LOWORD(wp)) {
-        case IDCANCEL: DestroyWindow(h); return 0;
+        case IDCANCEL: CloseModelessDialog(h); return 0;
         case Refresh: RefreshReport(w,w.report.year); return 0;
         case YearButton: {
             HMENU menu=CreatePopupMenu();

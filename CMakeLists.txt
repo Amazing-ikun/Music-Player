@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 # 版本号唯一来源: 正式版清空 MUSICPLAYER_PRERELEASE，预发布版同时更新后缀
-project(MusicPlayer VERSION 3.0.0 LANGUAGES C CXX)
+project(MusicPlayer VERSION 3.1.0 LANGUAGES C CXX)
 
 set(MUSICPLAYER_PRERELEASE "")
 option(MUSICPLAYER_DIAGNOSTICS "Allow local performance diagnostics and experiment markers" OFF)
@@ -72,6 +72,7 @@ set(SOURCES
     src/playlist/PlaylistOrder.h
     src/ui/SleepMenu.h
     src/playback/PlaybackController.cpp
+    src/playback/ShuffleRounds.cpp
     src/playback/PlayMode.h
     src/playback/ListeningHistory.h
     src/playback/ListeningHistory.cpp
@@ -138,6 +139,7 @@ set(SOURCES
     src/ui/dialogs/SpeedDialog.cpp
     src/ui/dialogs/LyricsSettingsDialog.cpp
     src/ui/dialogs/AboutDialog.cpp
+    src/ui/dialogs/SettingsWindow.cpp
     src/ui/dialogs/StatsDialog.cpp
     src/ui/dialogs/AnnualReportDialog.cpp
     src/ui/dialogs/HotkeyDialog.cpp
@@ -226,6 +228,7 @@ if (MUSICPLAYER_BUILD_TESTS)
         src/playback/ListeningHistory.cpp
         src/playback/AnnualReport.cpp
         src/playback/PlaybackController.cpp
+        src/playback/ShuffleRounds.cpp
         src/audio/AudioEngine.cpp
         src/audio/Decoder.cpp
         src/audio/AudioResampler.cpp

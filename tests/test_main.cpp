@@ -696,6 +696,14 @@ void TestThemeSettings() {
     if (dir.empty()) return;
     std::wstring file = dir + L"\\settings.mpdf";
     Settings s;
+    CHECK(s.sharedPlayback == Settings::SharedPlayback::Allow);
+    s.sharedPlayback = Settings::SharedPlayback::Mute;
+    using Policy = Settings::SharedPlayback;
+    s.appRules[L"D:\\游戏\\Game.exe"] = Policy::Allow;
+    s.appRules[L"C:\\Browser.exe"] = Policy::Pause;
+    s.settingsPage = 3;
+    CHECK(!s.smartShuffle);
+    s.smartShuffle = true;
     s.themeMode = 2;
     s.accentPreset = 4;
     s.accentCustom = RGB(12, 34, 56);
@@ -715,6 +723,15 @@ void TestThemeSettings() {
     CHECK(s.Save(file));
     Settings loaded;
     loaded.Load(file);
+    CHECK(loaded.sharedPlayback == Settings::SharedPlayback::Mute);
+    CHECK(loaded.settingsPage == 3);
+    CHECK(loaded.smartShuffle);
+    CHECK(loaded.ResolvePlayback(L"d:\\游戏\\GAME.exe") == Policy::Allow);
+    CHECK(loaded.ResolvePlayback(L"C:\\Browser.exe") == Policy::Pause);
+    CHECK(loaded.ResolvePlayback(L"D:\\Browser.exe") == Policy::Mute);
+    CHECK(Settings::Combine(Policy::Mute, Policy::Pause) == Policy::Pause);
+    CHECK(Settings::Combine(Policy::Allow, Policy::Mute) == Policy::Mute);
+    CHECK(Settings::Combine(Policy::Pause, Policy::Allow) == Policy::Pause);
     CHECK(loaded.themeMode == 2);
     CHECK(loaded.accentPreset == 4);
     CHECK(loaded.accentCustom == RGB(12, 34, 56));
@@ -2230,6 +2247,121 @@ void TestMediaFoundation() {
     eng.Cleanup();
 }
 
+void TestShuffleRounds() {
+    const auto dir = MakeTempDir();
+    CHECK(!dir.empty());
+    if (dir.empty()) return;
+    const auto file = dir + L"\\shuffle.mpdf";
+    const auto stats = dir + L"\\plays.mpdf";
+    const auto now = time(nullptr);
+    CHECK(WriteTextUtf8(stats, Utf8ToWide(ListeningHistory::DateOfTime(now)) + L"\t1\trecent\n"));
+    PlayHistory history;
+    history.Load(stats, {{L"old",1}, {L"popular",100}});
+    auto weights = history.ShuffleWeights(now);
+    CHECK(weights[L"old"] > weights[L"recent"]);
+    CHECK(weights[L"old"] > weights[L"popular"]);
+    CHECK(weights[L"popular"] > 0 && weights[L"old"] < 1);
+
+    SongPaths paths{L"甲", L"乙", L"丙", L"丁", L"戊"};
+    ShuffleRounds rounds;
+    rounds.Load(file, false, &history);
+    rounds.Sync(1,paths);
+    rounds.Visit(1,L"甲");
+    rounds.Visit(1,L"甲");
+    rounds.Sync(2,paths);
+    rounds.Visit(2,L"乙");
+    rounds.Visit(2,L"戊");
+    CHECK(rounds.Save());
+    ShuffleRounds restored;
+    restored.Load(file,false,&history);
+    std::reverse(paths.begin(),paths.end());
+    restored.Sync(1,paths);
+    CHECK(restored.Played(1)==1 && restored.Played(2)==2);
+    for (int i=0; i<4; ++i) {
+        auto path = restored.Next(1,paths,L"");
+        CHECK(path == rounds.Next(1,paths,L"") && path != L"甲");
+        rounds.Visit(1,path);
+        restored.Visit(1,path);
+    }
+    restored.SetSmart(true);
+    CHECK(restored.Played(2)==2);
+    restored.Sync(2,{L"乙",L"丙",L"甲",L"新增"});
+    CHECK(restored.Played(2)==1);
+    std::set<std::wstring> remaining;
+    for (int i=0; i<3; ++i) {
+        auto path = restored.Next(2,paths,L"");
+        remaining.insert(path);
+        restored.Visit(2,path);
+    }
+    CHECK(remaining == std::set<std::wstring>({L"甲",L"丙",L"新增"}));
+    CHECK(restored.Played(1)==5);
+    restored.Prune(PlaylistCatalog{},2);
+    CHECK(restored.Played(1)==0 && restored.Played(2)==4);
+
+    AudioEngine audio;
+    CHECK(audio.InitializeOfflineForTesting());
+    PlaybackController player(audio);
+    SongPaths clips{AudioFixturePath(L"tone_44k_mono.wav"),AudioFixturePath(L"tone_44k_stereo.wav"),
+                    AudioFixturePath(L"tone_44k_stereo.flac")};
+    player.SetMode(PlayMode::Shuffle);
+    player.Rounds().Load(file,false,&history);
+    player.StartQueue(8,clips);
+    CHECK(player.ShufflePlayed()==1);
+    for (int pass=0; pass<6; ++pass) {
+        std::set<std::wstring> seen{player.CurrentPath()};
+        player.SetMode(PlayMode::Shuffle);
+        player.Rounds().SetSmart(pass%2==0);
+        player.Next();
+        seen.insert(player.CurrentPath());
+        player.HandleSongEnded();
+        seen.insert(player.CurrentPath());
+        CHECK(seen.size()==3 && player.ShufflePlayed()==3);
+        auto last = player.CurrentPath();
+        player.Next();
+        CHECK(player.CurrentPath()!=last && player.ShufflePlayed()==1);
+    }
+    CHECK(player.PlayFromList(player.CurrentIndex()));
+    CHECK(player.ShufflePlayed()==1);
+    player.Next();
+    CHECK(player.ShufflePlayed()==2);
+    auto current = player.CurrentIndex();
+    auto expected = player.Rounds().Next(8,clips,player.CurrentPath());
+    CHECK(player.Rounds().Save());
+    player.Reset();
+    player.Rounds().Load(file,false,&history);
+    player.SetQueue(8,clips);
+    CHECK(player.Restore(current,0,false));
+    CHECK(player.ShufflePlayed()==2);
+    player.Next();
+    CHECK(player.CurrentPath()==expected);
+    player.Reshuffle();
+    CHECK(player.ShufflePlayed()==1);
+    player.Reset();
+    audio.Cleanup();
+    DeleteFileW(file.c_str());
+    DeleteFileW(stats.c_str());
+    RemoveDirectoryW(dir.c_str());
+}
+
+void TestExternalMute() {
+    AudioEngine eng;
+    CHECK(eng.InitializeOfflineForTesting());
+    AudioTestCapture cap;
+    CHECK(cap.Create(&eng));
+    CHECK(eng.Load(AudioFixturePath(L"tone_44k_stereo.wav")));
+    PrimeAudioEngine(eng);
+    eng.SetExternalMute(true);
+    eng.Play();
+    eng.SetVolume(62);
+    auto silent = RenderAudio(eng, cap, 0.10, 480, 5, false);
+    CHECK(silent.peak == 0.0);
+    CHECK(eng.GetPosition() > 0 && eng.IsPlaying());
+    eng.SetExternalMute(false);
+    CHECK(eng.GetVolume() == 62);
+    CHECK(RenderAudio(eng, cap, 0.10, 480, 5, false).peak > 0.01);
+    eng.Cleanup();
+}
+
 void TestAudioSpeedMatrix() {
     AudioEngine eng;
     CHECK(eng.InitializeOfflineForTesting());
@@ -2877,6 +3009,8 @@ int main() {
 #else
     CHECK(!monitor.Enabled());
 #endif
+    TestShuffleRounds();
+    TestExternalMute();
     TestAudioSpeedMatrix();
     TestAudioPauseFadeSeekAndStale();
     TestAudioBalanceAndReplay();

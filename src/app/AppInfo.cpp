@@ -7,6 +7,12 @@ const wchar_t* APP_VERSION = APP_VERSION_STRING_W;
 
 // Changelog — shown in the About dialog
 const wchar_t* CHANGELOG =
+    L"v3.1.0\r\n"
+    L"  - 新增独立设置窗口，按 Alt+S 打开。齿轮菜单保留常用播放操作。\r\n"
+    L"  - 其他应用发声时，可继续播放、暂停或仅静音，并为指定程序设置例外。\r\n"
+    L"  - 新增循环随机和智能随机。每个歌单独立保存本轮进度，支持查看进度和重新洗牌。\r\n"
+    L"  - 智能随机优先安排播放次数少或近期没听过的歌曲。\r\n"
+    L"  - 改进关闭对话框后的焦点恢复，减少连续点击误关主窗口的情况。\r\n\r\n"
     L"v3.0.0\r\n"
     L"  - 新增 M4A（AAC、ALAC）播放、标签和内嵌封面支持，依赖 Windows 系统媒体组件。\r\n"
     L"  - 新增“添加文件夹”，按路径去重并保留已有歌曲。“打开文件夹”更名为“替换音乐库”。\r\n"

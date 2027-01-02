@@ -69,6 +69,7 @@ public:
 
     // 音量 (0-100)
     void SetVolume(int volume);
+    void SetExternalMute(bool muted);
     int GetVolume() const;
 
     // 音量平衡

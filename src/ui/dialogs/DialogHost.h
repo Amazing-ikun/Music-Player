@@ -27,6 +27,8 @@ void MoveDialogControl(HWND child, int x, int y, int w, int h, BOOL repaint);
 
 HWND CreateDialogWindow(const DialogWindowSpec& spec);
 void UnregisterDialogClass(HINSTANCE hInst, const wchar_t* className);
+bool IsRepeatedCaptionClose(HWND window, UINT msg, WPARAM wp, LPARAM lp);
+void CloseModelessDialog(HWND dialog);
 
 // 模态消息循环: 禁用 owner(和可选 alsoDisable), 直到对话框销毁, 然后恢复。
 // filter 返回 true 表示该消息已被消费, 不再 Translate/Dispatch。

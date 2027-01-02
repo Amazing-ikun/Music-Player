@@ -4,10 +4,24 @@
 #include "Resource.h"
 #include <algorithm>
 #include <commctrl.h>
+#include <windowsx.h>
 #include <vector>
 #include "UiDpi.h"
 
 namespace {
+// A second click can land on the owner's caption after the first window disappears.
+struct CaptionClose {
+    HWND owner{};
+    DWORD time{};
+    POINT point{};
+};
+thread_local CaptionClose lastClose;
+
+bool IsCloseClick(UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCLBUTTONDOWN || msg == WM_NCLBUTTONDBLCLK) return wp == HTCLOSE;
+    return msg == WM_SYSCOMMAND && (wp & 0xfff0) == SC_CLOSE && lp != 0 && lp != -1;
+}
+
 RECT WorkArea(HWND owner) {
     MONITORINFO info{sizeof(info)};
     if (GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &info))
@@ -52,6 +66,15 @@ struct DialogScale {
 };
 
 LRESULT CALLBACK DialogDpiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+    if (IsCloseClick(msg, wp, lp)) {
+        if (IsRepeatedCaptionClose(h, msg, wp, lp)) return 0;
+        CaptionClose click{GetWindow(h, GW_OWNER), DWORD(GetMessageTime()),
+                           {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}};
+        auto result = DefSubclassProc(h, msg, wp, lp);
+        // The caption tracking loop can be cancelled by dragging off the button.
+        if (!IsWindow(h)) lastClose = click;
+        return result;
+    }
     auto* state = reinterpret_cast<DialogScale*>(data);
     if (msg == WM_DPICHANGED) {
         RECT r = *reinterpret_cast<RECT*>(lp);
@@ -77,6 +100,23 @@ LRESULT CALLBACK DialogDpiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR 
     }
     return DefSubclassProc(h, msg, wp, lp);
 }
+}
+
+bool IsRepeatedCaptionClose(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
+    if (!IsCloseClick(msg, wp, lp) || lastClose.owner != window) return false;
+    auto previous = lastClose;
+    lastClose = {};
+    return DWORD(GetMessageTime()) - previous.time <= GetDoubleClickTime() &&
+           std::abs(GET_X_LPARAM(lp) - previous.point.x) <= GetSystemMetrics(SM_CXDOUBLECLK) / 2 &&
+           std::abs(GET_Y_LPARAM(lp) - previous.point.y) <= GetSystemMetrics(SM_CYDOUBLECLK) / 2;
+}
+
+void CloseModelessDialog(HWND dialog) {
+    HWND owner = GetWindow(dialog, GW_OWNER);
+    if (GetActiveWindow() == dialog && IsWindowVisible(owner) &&
+        IsWindowEnabled(owner) && !IsIconic(owner))
+        SetActiveWindow(owner);
+    DestroyWindow(dialog);
 }
 
 void InitDialogDpi(HWND dlg, bool dynamicLayout, int contentHeight) {

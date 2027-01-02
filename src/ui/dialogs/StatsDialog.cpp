@@ -613,7 +613,7 @@ static LRESULT CALLBACK StatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) 
         }
     }
     if (!c) return DefWindowProcW(hDlg, msg, wp, lp);
-    if (msg == WM_CLOSE) { DestroyWindow(hDlg); return 0; }
+    if (msg == WM_CLOSE) { CloseModelessDialog(hDlg); return 0; }
     if (msg == WM_NCDESTROY) {
         auto* ctx = (StatsDlgCtx*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
         if (ctx) {
@@ -657,7 +657,7 @@ static LRESULT CALLBACK StatsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) 
     if (msg == WM_COMMAND) {
         int id = LOWORD(wp);
         int code = HIWORD(wp);
-        if (id == IDCANCEL) { DestroyWindow(hDlg); return 0; }
+        if (id == IDCANCEL) { CloseModelessDialog(hDlg); return 0; }
         if (id == IDC_STATS_REFRESH && code == BN_CLICKED) {
             if (DialogUi::IsChecked(c->hRadioAll)) {
                 c->useAllRange = true;

@@ -2,6 +2,7 @@
 #pragma once
 #include <windows.h>
 #include <string>
+#include <map>
 
 // ============================================
 // 设置持久化 (Data\settings.mpdf)
@@ -20,9 +21,27 @@ struct Settings {
     int  autoplay = 1;             // 0=不进行操作, 1=自动播放
     bool rememberProgress = true;
     bool trayMinimize = true;
+    enum class SharedPlayback { Allow, Pause, Mute };
+    SharedPlayback sharedPlayback = SharedPlayback::Allow;
+    struct PathLess {
+        bool operator()(const std::wstring& a, const std::wstring& b) const {
+            return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+        }
+    };
+    std::map<std::wstring, SharedPlayback, PathLess> appRules;
+    int settingsPage = 0;
+    SharedPlayback ResolvePlayback(const std::wstring& path) const {
+        auto it = appRules.find(path);
+        return it == appRules.end() ? sharedPlayback : it->second;
+    }
+    static SharedPlayback Combine(SharedPlayback a, SharedPlayback b) {
+        if (a == SharedPlayback::Pause || b == SharedPlayback::Pause) return SharedPlayback::Pause;
+        return a == SharedPlayback::Mute ? a : b;
+    }
     bool sidebarCollapsed = false;
     bool balanceEnabled = true;
     int  playMode = 0;             // 0=顺序 1=单曲 2=随机
+    bool smartShuffle = false;
     double playSpeed = 1.0;
 
     // ---- 桌面歌词 ----

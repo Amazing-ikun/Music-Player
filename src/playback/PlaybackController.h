@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "PlayMode.h"
+#include "ShuffleRounds.h"
 #include "UserPlaylistStore.h"
 
 class AudioEngine;
@@ -76,6 +77,10 @@ public:
     void SetMode(PlayMode mode);
     PlayMode Mode() const { return m_mode; }
     void CycleMode();
+    ShuffleRounds& Rounds() { return m_rounds; }
+    int ShufflePlayed() const { return m_rounds.Played(m_origin); }
+    void Reshuffle();
+    void StartQueue(PlaylistId origin, SongPaths paths);
 
     void Reset();
     void ClearHistory();
@@ -89,10 +94,9 @@ public:
 
 private:
     int IndexOfPath(const std::wstring& path) const;
-    void Reshuffle();
+    bool PlayShuffled(bool autoplay = true);
     void PushPlayHistory(const std::wstring& path);
     void RecordHistory(int newIndex);
-    void MoveNextInShuffle(int index, int previous);
 
     AudioEngine& m_audio;
     SongPaths m_paths;
@@ -106,8 +110,7 @@ private:
     int m_currentIndex = -1;
     PlayMode m_mode = PlayMode::Sequential;
 
-    std::vector<int> m_shuffleOrder;
-    int m_shufflePos = 0;
+    ShuffleRounds m_rounds;
 
     // 浏览器式前进/后退: 存路径, 歌单重排/删歌后依然有效
     std::vector<std::wstring> m_playHistory;

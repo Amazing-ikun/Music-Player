@@ -36,6 +36,25 @@ void PlayHistory::Load(const std::wstring& file, Counts legacy) {
     }
 }
 
+std::map<std::wstring, double> PlayHistory::ShuffleWeights(time_t now) const {
+    // Valid plays are recorded by local calendar day, not by timestamp.
+    const auto today = ListeningHistory::DateOfTime(now);
+    const auto week = ListeningHistory::DateOfTime(now - 7 * 86400);
+    const auto month = ListeningHistory::DateOfTime(now - 30 * 86400);
+    std::map<std::wstring, double> totals, recency;
+    for (const auto& [path, count] : m_legacy)
+        if (count > 0) totals[path] = count;
+    for (const auto& [day, songs] : m_daily) {
+        for (const auto& [path, count] : songs) {
+            totals[path] += count;
+            recency[path] = day >= today ? 4 : day >= week ? 2 : day >= month ? 1.25 : 1;
+        }
+    }
+    for (auto& [path, count] : totals)
+        count = 1.0 / (std::sqrt(1 + count) * (std::max)(1.0, recency[path]));
+    return totals;
+}
+
 bool PlayHistory::Save() {
     if (!m_dirty) return true;
     std::string bytes;
